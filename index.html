@@ -10,8 +10,8 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="CRM Адвоката">
 <link rel="manifest" id="manifest-placeholder">
-<meta name="build" content="29.11.2026 23:08 · 13e623f">
-<meta name="build-no" content="320">
+<meta name="build" content="30.11.2026 00:50 · 8f61cd9">
+<meta name="build-no" content="321">
 <meta name="theme-color" content="#172c48">
 <title>CRM Адвоката</title>
 <style>
@@ -21913,8 +21913,31 @@ async function openClientSheet(id, mode) {
     <div class="section-label">Дела · ${cases.length}</div>${cases.length ? `<div class="list-rows">${cases.map(x => `<button type="button" class="list-btn" onclick="openCaseSheet('${jsq(x.id)}')"><span>${esc([x.number, x.subject].filter(Boolean).join(' · '))}</span><span class="muted">${esc([x.status, x.court].filter(Boolean).join(' · '))}</span></button>`).join('')}</div>` : '<p class="small muted">Дел пока нет.</p>'}
     ${typeof clientWaitBlockHtml === 'function' ? clientWaitBlockHtml(await getAll('tasks'), cases) : ''}
     ${typeof poaBlockHtml === 'function' ? poaBlockHtml((await getAll('poa')).filter(p => p.clientId === c.id), { clientId: c.id }) : ''}
+    ${clientMoneyMailHtml(clientMoneyMail(c, cases, await getAll('finance'), await getAll('mail')))}
     <div class="form-actions"><button type="button" class="button danger push-right" onclick="openDeleteSheet('clients', '${jsq(c.id)}')">${icon('trash-2')}Удалить</button></div>`;
   openSheet(c.name, body, mode || (UI.cur ? true : 'panel'));
+}
+// сборка 321 (O-146 этап 5, G2): счета, долг и переписка доверителя. Счёт — его, если связан с карточкой (clientId), записан на его имя без
+// связи или относится к его делу; письмо — по делу доверителя (caseId, у старых — номер дела). Условные гонорары в долг не входят.
+function clientMoneyMail(c, cases, finance, mail) {
+  const ids = new Set((cases || []).map(x => x.id)), nums = new Set((cases || []).map(x => x.number).filter(Boolean));
+  const ofCase = x => x.caseId ? ids.has(x.caseId) : (!!x.caseNum && nums.has(x.caseNum));
+  const bills = (finance || []).filter(f => f && !f._deleted && (f.clientId ? f.clientId === c.id : ((!!f.client && clientKey(f.client) === clientKey(c.name)) || ofCase(f))))
+    .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+  const real = bills.filter(f => !f.pending), r = n => Math.round(n * 100) / 100;
+  const billed = r(real.reduce((a, f) => a + Number(f.amount || 0), 0)), paid = r(real.reduce((a, f) => a + finPaidOf(f), 0)), debt = r(real.reduce((a, f) => a + finDebtOf(f), 0));
+  const letters = (mail || []).filter(m => m && !m._deleted && ofCase(m)).sort((a, b) => (b._upd || b.createdAt || 0) - (a._upd || a.createdAt || 0));
+  return { bills, billed, paid, debt, pending: bills.length - real.length, mail: letters };
+}
+function clientMoneyMailHtml(d) {
+  const today = todayISO(), more = (n, shown) => n > shown ? `<p class="small muted">и ещё ${n - shown} — в разделе «${shown === 10 ? 'Финансы' : 'Переписка'}»</p>` : '';
+  const bill = f => { const st = finStateOf(f, today), meta = FIN_STATE_META[st] || ['', ''], debt = finDebtOf(f);
+    return `<button type="button" class="list-btn" onclick="openFinanceSheet('${jsq(f.id)}')"><span>${esc([f.service || 'Счёт', f.caseNum].filter(Boolean).join(' · '))}</span><span class="muted">${esc(fmtMoney(f.amount || 0))}${debt > 0 ? ' · долг ' + esc(fmtMoney(debt)) : ''} · ${esc(meta[0])}</span></button>`; };
+  const letter = m => { const k = mailStatusKind(m), meta = MAIL_KIND_META[k] || ['', ''];
+    return `<button type="button" class="list-btn" onclick="openMailSheet('${jsq(m.id)}')"><span>${esc(m.title || m.barcode || 'Без названия')}</span><span class="muted">${esc([m.caseNum, (m.dir || 'out') === 'in' ? 'входящее' : 'исходящее', meta[0]].filter(Boolean).join(' · '))}</span></button>`; };
+  const sum = d.bills.length ? `<p class="small" id="cl-money-sum">Начислено ${esc(fmtMoney(d.billed))} · оплачено ${esc(fmtMoney(d.paid))} · <b>долг ${esc(fmtMoney(d.debt))}</b>${d.pending ? ` · условных гонораров: ${d.pending}` : ''}</p>` : '';
+  return `<div class="section-label" id="cl-money">Счета · ${d.bills.length}</div>${sum}${d.bills.length ? `<div class="list-rows">${d.bills.slice(0, 10).map(bill).join('')}</div>${more(d.bills.length, 10)}` : '<p class="small muted">Счетов пока нет.</p>'}
+    <div class="section-label" id="cl-mail">Переписка · ${d.mail.length}</div>${d.mail.length ? `<div class="list-rows">${d.mail.slice(0, 8).map(letter).join('')}</div>${more(d.mail.length, 8)}` : '<p class="small muted">Писем и отправлений по делам доверителя нет.</p>'}`;
 }
 function clientPreset(name) { const el = document.getElementById('cf-client'); if (el && !el.value) { el.value = name; el.dispatchEvent(new Event('change', { bubbles: true })); } }
 // ── форма ──
@@ -29846,6 +29869,7 @@ ${typeof helpFig === 'function' ? helpFig('clients2') : ''}
 ${typeof helpFig === 'function' ? helpFig('clients3') : ''}
 <p><b>Присоединить дело</b>. Если по одному спору заведено два дела — например, раньше на каждого доверителя своё, — их можно соединить: в карточке дела, которое остаётся, «Ещё» → «Присоединить дело», выберите второе дело. До нажатия «Присоединить» видно, что перейдёт. Доверитель второго дела становится вторым доверителем этого со своим соглашением (номер, дата, подпись); переходят участники, сроки, рассмотрения и материалы, заседания, задачи, встречи, документы и файлы, переписка, заметки ленты, счета (плательщик прежний), расходы, деньги на расходы, ордера, доверенности и события с сайта суда. Второе дело не удаляется: оно уходит в архив с отметкой «Объединено с делом …» и кнопкой, которая открывает первое дело. Номер дела, суд и судья первого дела не меняются; ссылки на сайт суда второго дела остаются в его карточке. Так — для дел всех видов.</p>
 ${typeof helpFig === 'function' ? helpFig('casejoin') : ''}
+<p><b>Счета, долг и переписка доверителя.</b> «Доверители» → карточка доверителя: под делами и доверенностями — «Счета» (строка «Начислено … · оплачено … · долг …» и до десяти последних счетов) и «Переписка» (письма и отправления по его делам). Сюда входят счета, выставленные на этого доверителя, и счета по его делам — по делам всех видов; условный гонорар в долг не входит. Нажмите строку, чтобы открыть счёт или письмо.</p>
 <p><b>Доверитель ждёт ответа</b> — вид задачи (поле «Вид» в форме задачи). Кнопка «Ждёт ответа» в карточке дела и в карточке доверителя открывает такую задачу на завтра с названием «Ответить доверителю: …». Со следующего дня на «Сегодня» — строка «Ждёт ответа N дней», даже если срок задачи ещё не наступил; в карточке доверителя — список «Ждёт ответа». Выполненная задача из списков уходит.</p>
 <p><b>Сообщить доверителю</b> — кнопка в карточке дела (есть, когда указан доверитель), в форме заседания и в листе события с сайта суда. Из карточки дела программа спрашивает повод: ближайшее заседание (назначено, отложено, отменено), итог проведённого заседания, документ или событие с сайта суда, свой текст. Текст готовится с обращением по имени и отчеству, номером дела, датой, временем, судом и залом; при судебном акте — со сроком на обжалование, если он записан в деле. Подпись — из «Реквизитов адвоката» (Документы → «Реквизиты адвоката»). Текст правится прямо в листе. Программа ничего не отправляет сама: «WhatsApp», «SMS» и «Письмо» открывают приложение с готовым текстом, отправляете вы; Telegram не принимает текст в ссылке — программа копирует текст и открывает чат, остаётся вставить. «Отметить: сообщил» записывает в журнал дела строку «Сообщение доверителю» с началом текста — её видно в ленте дела (фильтр «Журнал»).</p>
 ${typeof helpFig === 'function' ? helpFig('clientmsg') : ''}
