@@ -10,8 +10,8 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="CRM Адвоката">
 <link rel="manifest" id="manifest-placeholder">
-<meta name="build" content="30.11.2026 09:35 · e59205e">
-<meta name="build-no" content="325">
+<meta name="build" content="30.11.2026 11:24 · 3082658">
+<meta name="build-no" content="326">
 <meta name="theme-color" content="#172c48">
 <title>CRM Адвоката</title>
 <style>
@@ -466,6 +466,7 @@ table.grid.gc-fixed td{max-width:none;overflow:hidden;text-overflow:ellipsis}
 /* сборка 276 (O-167): строка второго доверителя в карточке дела — роль над именем (на 360 в одну строку имя рвалось посреди слова),
    справа «Убрать» */
 .list-rows>.client-extra{align-items:center}
+.list-rows>.pm-row{align-items:center;flex-wrap:wrap}
 .client-extra>.list-btn{flex:1;min-width:0;display:flex;flex-direction:column;align-items:flex-start;gap:var(--sp-1);padding:0;text-align:left;color:inherit;min-height:44px;cursor:pointer}
 .client-extra>.list-btn>span:first-child{font-size:var(--fs-sm)}
 .client-extra>.list-btn>span:last-child{overflow-wrap:break-word;max-width:100%}
@@ -8476,6 +8477,7 @@ function openBackupSheet(sub) {
     <p class="small muted" id="bk-files"></p>
     <div class="info-box warning" id="bk-nofiles" hidden>Эта копия больше, чем программа может открыть на этом устройстве (на телефоне — 120 МБ, на компьютере — 400 МБ). Сохраните ещё копию без файлов документов — её программа откроет; файлы останутся на устройстве и в хранилище сервера.<div class="form-actions"><button type="button" class="button" id="bk-save-nofiles" onclick="backupSaveNow(true)">${icon('hard-drive')}Сохранить копию без файлов документов</button></div></div>
     ${last ? `<p class="small muted">Последнее скачивание копии с этого устройства: ${esc(new Date(last).toLocaleString('ru-RU'))}${checked ? '; последняя проверенная копия (открыта и расшифрована): ' + esc(new Date(checked).toLocaleString('ru-RU')) : ''}.</p>` : ''}
+    <div id="bk-premerge"></div>
     ${typeof snapRbUndoBox === 'function' ? snapRbUndoBox() : ''}
     ${typeof archiveBlockHtml === 'function' ? archiveBlockHtml() : ''}
     ${typeof drillEntryHtml === 'function' ? drillEntryHtml() : ''}
@@ -8485,6 +8487,8 @@ function openBackupSheet(sub) {
     <div class="info-box warning" id="form-error" role="alert" hidden></div>
     <div class="form-actions"><button type="button" class="button" id="bk-check" onclick="backupCheckFile()">${icon('shield-check')}Проверить файл</button></div>
     <div id="bk-preview"></div>`, sub === 'replace' ? 'replace' : (sheetIsOpen() ? true : undefined));
+  // сборка 326 (O-49): «Копии перед объединением» — список читается из локальной базы устройства после открытия листа
+  if (typeof premergeBoxFill === 'function') premergeBoxFill();
 }
 async function backupSaveNow(noFiles, share) {
   const bad = backupPassCheck(fv('bk-p1'), fv('bk-p2')); if (bad) { fErr(bad); return null; }
@@ -8556,6 +8560,8 @@ async function backupApply(mode) {
   const b = document.getElementById('bk-apply'); if (b) { if (b.disabled) return null; b.disabled = true; }
   if (typeof NEXT_SYNC === 'object') { NEXT_SYNC.busy = true; if (typeof syncStatusRender === 'function') syncStatusRender(); }
   try {
+    // сборка 326 (O-49): перед объединением — копия записей устройства (sync/premerge.js)
+    if (typeof premergeSave === 'function') await premergeSave('объединение с копией из файла');
     const r = await mergeIncoming(safe ? JSON.parse(JSON.stringify(safe.plan)) : m.parsed, false, backupMergeOpts({ allowLoss: true }));
     // записанное из файла должно дойти до серверов: записи слияния ревизию не двигают — отметка «есть что отправить» каждому серверу
     if ((r.added || r.updated || r.settingsChanged || r.purgedMerged) && typeof srvFwdMark === 'function') srvFwdMark(-1);
@@ -8771,12 +8777,12 @@ async function openFileRollback() {
   if (m.block) { toast('Контрольные суммы копии не сошлись — вернуть базу к этой копии нельзя', true); return null; }
   return openSnapRbSheet('file', Number(m.exportedAt) || 0, m.parsed.data);
 }
-async function openSnapRbSheet(src, at, data) {
+async function openSnapRbSheet(src, at, data, why) {
   const local = {};
   try { for (const st of snapRbStores()) local[st] = await getAllRaw(st); }
   catch (e) { logErr('snaprb:read', e); toast('Не удалось прочитать базу на устройстве: ' + ((e && e.message) || e), true); return null; }
   const plan = snapRbPlan(local, data || {});
-  SNAPRB = { src, at: Number(at) || 0, plan };
+  SNAPRB = { src, at: Number(at) || 0, plan, why: String(why || '') };
   snapRbRender();
   return plan;
 }
@@ -8796,7 +8802,8 @@ function snapRbRender() {
   };
   const undoSize = snapRbUndoText(p.back.concat(p.changed, p.extra).map(it => [it.store, it.id, it.cur ? snapRbClone(it.cur) : null]), Date.now()).length, undoFits = undoSize <= SNAPRB_UNDO_MAX;
   // снимок ui_check 13.10.2026: «Копия … от без даты сравнён» — род и дата без даты
-  const srv = s.src === 'server', what = (srv ? 'Снимок базы на сервере' : 'Копия базы из файла') + (s.at ? ' от ' + snapRbWhen(s.at) : ' (дата создания не указана)');
+  // сборка 326 (O-49): копия, которую программа сохранила сама перед объединением (sync/premerge.js)
+  const srv = s.src === 'server', what = (srv ? 'Снимок базы на сервере' : s.src === 'premerge' ? 'Копия базы перед объединением' + (s.why ? ' (' + s.why + ')' : '') : 'Копия базы из файла') + (s.at ? ' от ' + snapRbWhen(s.at) : ' (дата создания не указана)');
   const body = total ? `<div class="info-box">${esc(what)} ${srv ? 'сравнён' : 'сравнена'} с базой на этом устройстве. Ничего ещё не записано.</div>
     ${group('back', 'Вернуть удалённые после снимка', true, it => it.cur ? 'сейчас в корзине' : 'удалено окончательно')}
     ${group('changed', 'Вернуть изменённые к состоянию снимка', true, it => 'изменено: ' + snapRbFieldsText(it.store, it.fields))}
@@ -8878,6 +8885,65 @@ async function snapRbUndo() {
   toast('Возврат отменён: записей ' + r.n + '. На другие устройства уйдёт при обмене');
   closeSheet(); if (UI.ready) nav(UI.screen);
   return r;
+}
+
+// ▼▼▼ sync/premerge.js
+// ═══ sync/premerge.js — сборка 326 (O-49): копия базы перед объединением ═══
+// Внешний аудит сборки 162: «не сделано… локальная копия перед «Объединить»». Поручение пользователя 29.11.2026 (O-49/O-53 в плане) —
+// «работай до понедельника… все выполняй сам без дополнительного одобрения, план утверждаю».
+// Перед объединением, которое пользователь запускает сам («Объединить с базой» из файла, «Загрузить базу с сервера», подключение к серверу,
+// «Включить обмен»), программа сохраняет записи базы на этом устройстве; три последние копии видны в «Копии базы» → «Копии перед
+// объединением», «Вернуть базу к этой копии…» открывает тот же лист возврата, что и для файла копии (sync/snaprb.js): что вернуть — выбирает
+// пользователь, отменить возврат можно.
+// Хранение — локальная база устройства crm_advocate_local (core/kv.js, ключ PREMERGE_KEY): в обмен, копии и на сервер не уходит; стирается
+// вместе с остальным при «Утерянном устройстве» (security/lostdev.js, LOST_DBS); в учебной и демонстрационной базе — своя (next/isolation*.js).
+// В копии — только записи разделов, которые возвращает лист возврата (snapRbStores): без настроек, паролей и файлов документов.
+// Автоматический обмен копий не делает: он идёт каждые несколько секунд и сливает только изменения.
+const PREMERGE_KEY = 'premerge', PREMERGE_MAX = 3, PREMERGE_CAP = 40000000;
+// подпись состояния базы: число записей и самая поздняя правка — копия, совпадающая с последней сохранённой, не пишется повторно
+// (три нажатия «Загрузить» подряд не вытесняют копию, сделанную перед настоящим объединением)
+function premergeSig(data) {
+  let n = 0, last = 0;
+  for (const st of Object.keys(data || {})) for (const r of data[st] || []) { n++; const u = Number(r && (r._upd || r.updatedAt) || 0); if (u > last) last = u; }
+  return n + ':' + last;
+}
+async function premergeSave(why) {
+  try {
+    const data = {}; let n = 0;
+    for (const st of snapRbStores()) { data[st] = await getAllRaw(st); n += data[st].length; }
+    if (!n) return { ok: true, empty: true };
+    const sig = premergeSig(data), list = (await kvGet(PREMERGE_KEY)) || [];
+    if (list[0] && list[0].sig === sig) return { ok: true, same: true };
+    const size = JSON.stringify(data).length;
+    if (size > PREMERGE_CAP) return { ok: false, big: true };
+    // время копии — её ключ в списке («Вернуть…» ищет по нему): всегда больше времени предыдущей, даже в ту же миллисекунду
+    const at = Math.max(Date.now(), (Number(list[0] && list[0].at) || 0) + 1);
+    const ok = await kvSet(PREMERGE_KEY, [{ at, why: String(why || ''), n, size, sig, data }].concat(list).slice(0, PREMERGE_MAX));
+    if (!ok) logErr('premerge:save', new Error('kv'));
+    return { ok: !!ok, n };
+  } catch (e) { logErr('premerge:save', e); return { ok: false }; }
+}
+// список без самих записей — для листа «Копии базы»
+async function premergeList() {
+  try { const list = (await kvGet(PREMERGE_KEY)) || []; return list.map(c => ({ at: c.at, why: c.why, n: c.n })); }
+  catch (e) { logErr('premerge:list', e); return []; }
+}
+async function premergeOpen(at) {
+  let c = null;
+  try { c = ((await kvGet(PREMERGE_KEY)) || []).find(x => Number(x.at) === Number(at)) || null; } catch (e) { logErr('premerge:open', e); }
+  if (!c || !c.data) { toast('Этой копии на устройстве уже нет', true); return null; }
+  return openSnapRbSheet('premerge', c.at, c.data, c.why);
+}
+function premergeBoxHtml(list) {
+  if (!list || !list.length) return '';
+  const when = t => new Date(t).toLocaleString('ru-RU', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+  return `<div class="section-label step-label">Копии перед объединением</div>
+    <p class="small muted">Перед «Объединить с базой», загрузкой базы с сервера, подключением к серверу и «Включить обмен» программа сама сохраняет записи этого устройства (три последние копии, только здесь: на сервер и в другие устройства они не уходят). Если после объединения что-то не так — верните базу к копии: программа покажет, что изменилось, и вернёт выбранное.</p>
+    <div class="list-rows" id="bk-premerge-rows">${list.map(c => `<div class="pm-row"><span>${esc(when(c.at))} · ${esc(c.why || 'объединение')} · записей ${Number(c.n) || 0}</span><button type="button" class="button" onclick="premergeOpen(${Number(c.at)})">${icon('rotate-ccw')}Вернуть базу к этой копии…</button></div>`).join('')}</div>`;
+}
+async function premergeBoxFill() {
+  const el = document.getElementById('bk-premerge'); if (!el) return;
+  el.innerHTML = premergeBoxHtml(await premergeList());
 }
 
 // ▼▼▼ sync/fsync.js
@@ -14804,6 +14870,8 @@ async function pairApplyConn(c, pass) {
   const r = await nextServerCheck();
   if (!r.ok) return { ok: false, text: 'Код принят, но связи с сервером нет: ' + r.error + '. Адрес и код сохранены — когда связь появится, «Синхронизация» → «Сохранить и проверить связь».' };
   if (!r.dbVer) return { ok: true, text: 'Подключено: сервер версии ' + r.srvVer + '. Базы на сервере пока нет. Если это ваше первое устройство — шаг 4 «Отправить изменения на сервер». Если второе — сначала отправьте базу с первого, затем здесь шаг 2 «Загрузить базу с сервера».' };
+  // сборка 326 (O-49): перед объединением с базой сервера — копия записей устройства
+  if (typeof premergeSave === 'function') await premergeSave('подключение к серверу');
   const g = await nextServerPull();
   if (!g.ok) return { ok: false, text: 'Подключено, но база не загрузилась: ' + g.error + '.' };
   return { ok: true, text: 'Подключено. С сервера: новых записей — ' + (g.added || 0) + ', обновлено — ' + (g.updated || 0) + '. Дальше: шаг 5 «Автоматический обмен» — после первой отправки по кнопке.' };
@@ -16214,6 +16282,8 @@ async function syncEnableGo() {
   const b = document.getElementById('sy-enable-go'); if (b) { if (b.disabled) return; b.disabled = true; }
   fErr(''); const done = []; let cur = '';
   try {
+    // сборка 326 (O-49): перед первым объединением с сервером — копия записей устройства
+    if (typeof premergeSave === 'function') await premergeSave('включение обмена');
     const r = await syncEnableCore(k => { if (cur) done.push(cur); cur = k; syncOneRender(done, k); });
     if (r.ok) { sheetBack(true); openSyncSheet('replace', { text: 'Обмен включён: база объединена и отправлена, дальше программа обменивается сама.' }); return r; }
     syncOneRender(done, r.step, r.error);
@@ -16266,6 +16336,8 @@ function syncCmdResult(kind, r) {
 }
 async function syncPullNow() {
   const b = document.getElementById('sy-pull'); if (b) b.disabled = true;
+  // сборка 326 (O-49): перед загрузкой базы с сервера — копия записей устройства (sync/premerge.js)
+  if (typeof premergeSave === 'function') await premergeSave('загрузка базы с сервера');
   const r = await nextServerPull();
   // сборка 319 (O-105): общий итог «Сделано N · не удалось M» — блок в «Синхронизации» и лист «Итоги команд»
   if (typeof cmdResultDone === 'function') cmdResultDone('sync', syncCmdResult('pull', r), { silent: true, note: 'загрузка с сервера' });
@@ -30169,6 +30241,7 @@ ${typeof helpFig === 'function' ? helpFig('tgbot') : ''}
 <p>Настройки → «Копии базы»: копия в файл (зашифрована паролем), загрузка из файла с предпросмотром, копии на сервере. Делайте копию перед крупными изменениями. Копия с 16.10.2026 несёт контрольные суммы — число записей по разделам и содержимое каждого файла документа; «Проверить файл» пересчитывает их и предупреждает, если файл повреждён или неполон. Там же — проверка структуры копии (в памяти, база устройства не меняется): сколько записей восстановится, нет ли записей, привязанных к делу, которого в копии нет, и у скольких версий документов файл есть в самой копии. Копию с несошедшимися суммами программа не объединяет и не даёт вернуть к ней базу; если повреждены только файлы документов — можно «Объединить без повреждённых файлов», файлы на устройстве останутся прежними. Объединение добавляет и обновляет записи: более новые записи из копии заменяют здешние. Если в копии есть то, что программа не примет целиком (файл документа больше 8 МБ, текст длиннее 2 млн знаков, список длиннее 10 000 элементов), «Проверить файл» перечисляет это до записи: «Объединить с базой» запишет остальное без них, а чтобы отказаться — закройте лист, ничего не нажимая. Обмен с сервером, папкой или другим устройством такой пакет не принимает и называет причину — данные на устройстве не меняются. Отметки времени «из будущего» в копии (с устройства, у которого спешили часы) исправляются до записи, программа говорит, сколько их было.</p>
 <p><b>Учебное восстановление.</b> Настройки → «Копии базы» → «Открыть учебную базу»: откроется отдельная пустая учебная база (в браузере — в новой вкладке) с полосой «Учебная база» вверху. Нажмите «Восстановить из файла», выберите файл копии, введите пароль копии, «Проверить файл» → «Объединить с базой» — и посмотрите дела, заседания, сроки так, как они восстановились. Рабочая база в учебной не открыта и не меняется; личный сервер, коллектор, Telegram, DaData, ИИ, уведомления и календарь устройства в учебной отключены — восстановленная копия никуда не уходит. Закончив, нажмите «Выйти и удалить учебную базу»: учебная база удаляется, программа возвращается к вашей. Закрыли вкладку без кнопки — учебная база удалится сама при следующем входе в неё или через 15 минут, когда откроете программу.</p>
 <p><b>Вернуть базу к снимку.</b> «Синхронизация» → «Снимки на сервере» (откроется лист «Снимки базы на сервере») → «Вернуть…» у нужного снимка (или «Копии базы» → проверить файл → «Вернуть базу к копии…»). Программа сравнит снимок с базой на устройстве и покажет три группы: удалённое после снимка — вернётся; изменённое после снимка — вернётся к значениям снимка; созданное после снимка — по желанию уйдёт в корзину (по умолчанию не отмечено). Снимите отметки с того, что возвращать не нужно, и нажмите «Вернуть выбранное». Возврат записывается как новые правки и при обмене уходит на остальные устройства; перед возвратом получите изменения с сервера, чтобы учесть правки других устройств. Не меняются настройки, файлы документов, события судов и история изменений дел. Возврат можно отменить: «Отменить возврат…» в тех же листах — записи получат версии, которые были до возврата. Отменить можно только последний возврат и только если прежние версии поместились в память устройства — программа скажет об этом сразу после возврата; иначе вернуть прежнее можно из копии базы.</p>
+<p><b>Копии перед объединением.</b> Перед «Объединить с базой» (загрузка из файла), «Загрузить базу с сервера», подключением к серверу и «Включить обмен» программа сама сохраняет записи этого устройства. Три последние копии — в «Копии базы» → «Копии перед объединением»: дата, что запускалось и сколько записей. «Вернуть базу к этой копии…» открывает тот же лист возврата: программа покажет удалённое, изменённое и созданное после копии и вернёт то, что вы отметите. Копии хранятся только на этом устройстве — на сервер, в другие устройства и в файл копии они не уходят, а при «Пометить утерянным» стираются вместе с базой. Настроек, паролей и файлов документов в них нет. Обычный автоматический обмен копий не делает. Копия не заменяет файл копии базы: файл можно унести с устройства.</p>
 <p>Смена сервера или пароля шифрования: если часть файлов документов лежит только в хранилище прежнего подключения, программа предложит «Перенести» — скачает их на это устройство прежним подключением, затем сменит подключение; в новое хранилище файлы уйдут при ближайшей отправке на сервер. Если скачать удалось не всё, подключение не меняется: «Повторить перенос» докачает остальное, «Сменить без переноса» сменит подключение, а нескачанные файлы откроются только с прежним подключением. «Синхронизация» → «Файлы документов» показывает, где лежат файлы, и скачивает недостающие.</p>
 <p>«Поделиться» там же — отправить файл копии в Telegram, почту или облако через меню телефона (в приложении для Android — с версии 1.22, в браузере телефона — если браузер умеет делиться файлами). Где такого меню нет, копия сохраняется в загрузки, и программа об этом говорит. Файл зашифрован паролем копии — без пароля его не прочитать.</p>
 <p>В приложении для компьютера (версия 1.4 и новее) копия, снимок с сервера, файл обмена, документ из шаблона, «Скачать для Word» и таблицы CSV сохраняются окном «Сохранить как» — в выбранную папку (облака, флешки, дела); документ для правки после сохранения сразу открывается в программе для таких файлов (обычно Word). Файл письма (PDF, документ, изображение) открывается программой просмотра.</p>
