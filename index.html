@@ -10,8 +10,8 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="CRM Адвоката">
 <link rel="manifest" id="manifest-placeholder">
-<meta name="build" content="01.12.2026 12:28 · 7a65542">
-<meta name="build-no" content="330">
+<meta name="build" content="01.12.2026 14:57 · 662b4ba">
+<meta name="build-no" content="331">
 <meta name="theme-color" content="#172c48">
 <title>CRM Адвоката</title>
 <style>
@@ -5987,6 +5987,8 @@ function nextSrvError(j) {
   if (e === 'invalid_url') return 'адрес сервера указан неверно';
   if (e === 'decrypt') return 'пароль шифрования не подошёл';
   if (e === 'format') return 'на сервере файл другого формата';
+  // сборка 331 (O-49)
+  if (e === 'sums') return 'снимок на сервере не принят: контрольные суммы не сошлись';
   if (/^http_/.test(e)) return 'сервер ответил ошибкой ' + e.slice(5);
   if (e) return e.slice(0, 80);
   // жалоба пользователя 02.10.2026: «сервер не ответил» при отправке базы. Ответ без поля error даёт не наш сервер, а само
@@ -6046,6 +6048,9 @@ async function srvdbMergeSnapshot(snapshot, silent, slot) {
   let dump = snapshot.dump || null;
   if (!dump) { try { dump = slot ? await decryptDump(snapshot.data, SRVDB.pass) : await nextSrvDecrypt(snapshot.data); } catch (e) { return { ok: false, error: nextDecryptWhy(e) }; } }
   if (!dump || dump._fmt !== SYNC_FMT || !dump.data) return { ok: false, error: 'format' };
+  // сборка 331 (O-49): снимок с несошедшимися контрольными суммами не вливается (copySumsCheck, sync/files.js); изменения сервера 186
+  // (snapshot.dump) сумм не несут — проверяются расшифровкой
+  if (!snapshot.dump && typeof copySumsCheck === 'function') { const sc = await copySumsCheck(dump, slot ? 'srv2' : 'srv'); if (sc.block) return { ok: false, error: 'sums', text: sc.text }; }
   // аудит 14.10.2026 (свой): при неотправленных правках устройства база коллизий не сдвигается. Иначе следующее слияние сочтёт
   // правку «старше базы», запись с сервера победит целиком, и правка поля, не дошедшая до сервера, пропадёт (отправка сорвалась после
   // слияния, загрузка по кнопке без отправки). Базу сдвигает подтверждённая отправка — на время сборки отправленного снимка (sync/push.js)
@@ -6157,6 +6162,8 @@ async function nextMergePreview() {
     if (!g.exists || !g.data) return { ok: true, empty: true };
     let dump; try { dump = await nextSrvDecrypt(g.data); } catch (e) { return { ok: false, error: nextSrvError({ error: nextDecryptWhy(e) }) }; }
     if (!dump || dump._fmt !== SYNC_FMT || !dump.data) return { ok: false, error: nextSrvError({ error: 'format' }) };
+    // сборка 331 (O-49): предпросмотр того же снимка — та же сверка сумм, что при слиянии
+    if (typeof copySumsCheck === 'function') { const sc = await copySumsCheck(dump, 'srv'); if (sc.block) return { ok: false, error: nextSrvError({ error: 'sums' }) + ' (' + sc.text + ')' }; }
     const local = {}; for (const s of STORES) local[s] = await getAllRaw(s);
     const model = mergePreviewModel(local, dump.data, Number(localStorage.getItem('crm_merge_base') || 0));
     const dry = await mergeIncoming(JSON.parse(JSON.stringify(dump)), false, { dryRun: true });
@@ -6473,6 +6480,8 @@ async function nextServerPush(slot) {
         // at — время сборки снимка: после подтверждения всё, что правилось до него, есть на сервере (база коллизий, sync/pull.js)
         const revision = syncRevision(), at = Date.now();
         const dump = typeof collectForSync === 'function' ? await collectForSync() : await collectAll();
+        // сборка 331 (O-49): контрольные суммы снимка — по тому же содержимому, что уходит в шифр; изменения (syncDeltaOf) их не берут
+        if (typeof backupSums === 'function') dump._sums = await backupSums(dump);
         const enc = await encryptDump(dump, SRVDB.pass), omitted = dump._blobsOmitted || 0;
         // Д6: изменения этой отправки относительно снимка сервера, с которого шли (сервер 186 хранит их для других устройств)
         let encDelta = null, deltaN = 0;
@@ -8422,6 +8431,21 @@ function backupVerifyText(v, files) {
   }
   return 'Контрольные суммы НЕ сошлись — файл повреждён или неполон: ' + [v.countBad.length ? 'записей не хватает или раздел не учтён (' + v.countBad.join(', ') + ')' : '', v.blobMissing.length ? 'нет файлов документов: ' + v.blobMissing.length : '', v.blobBad.length ? 'изменено содержимое файлов: ' + v.blobBad.length : '', (v.blobUnlisted || []).length ? 'файлов без контрольной суммы: ' + v.blobUnlisted.length : ''].filter(Boolean).join('; ') + (v.countBad.length ? '. Объединять такую копию нельзя: более новые записи из неё заменили бы здешние. Возьмите другую копию.' : '. Обычное объединение закрыто: повреждённый файл заменил бы исправный. Можно объединить без повреждённых файлов — остальное из копии будет принято, а файлы на этом устройстве останутся прежними вместе со сведениями о них; отметки окончательного удаления из такой копии не принимаются.');
 }
+// сборка 331 (O-49, общий манифест копий; внешний аудит сборки 162): те же суммы (_sums, backupSums) пишут снимок базы на сервере (sync/push.js,
+// sync/server.js) и файл в облаке (sync/fsync.js); при получении они сверяются (copySumsCheck). Не сошлись — снимок или файл не вливается в
+// базу и к нему нельзя вернуться: правило копии в файл (backupBlockOf), для обмена закрыто и при повреждённых файлах документов. Без сумм
+// (прежние сборки, прежняя программа, изменения с сервера 186) — принимается как раньше. Итог последней сверки по каждому источнику —
+// в «Состоянии данных» (copySumsState). where: 'srv', 'srv2', 'fs', 'snap'
+const COPY_SUMS_KEY = 'crm_copy_sums';
+function copySumsState() { try { const o = JSON.parse(localStorage.getItem(COPY_SUMS_KEY) || '{}'); return o && typeof o === 'object' && !Array.isArray(o) ? o : {}; } catch (e) { return {}; } }
+async function copySumsCheck(dump, where) {
+  let v; try { v = await backupVerify(dump); } catch (e) { logErr('sums:' + where, e); v = { error: true }; }
+  const block = backupBlockOf(v) || (v && !v.none && !v.ok ? 'blobs' : '');
+  const state = v && v.none ? 'none' : block ? 'bad' : 'ok', text = block ? backupVerifyText(v).split('. ')[0].replace('файл повреждён или неполон', 'копия повреждена или неполна') : '';
+  try { const o = copySumsState(); o[where] = { at: Date.now(), state, text: text.slice(0, 200) }; localStorage.setItem(COPY_SUMS_KEY, JSON.stringify(o)); } catch (e) { logErr('sums:note', e); }
+  if (block) logErr('sums:' + where, new Error(text || 'контрольные суммы не сошлись'));
+  return { verify: v, block, state, text };
+}
 // 25.10.2026 (аудит сборки 194, 6.4; план п. 3в): проверка структуры копии — в памяти, база устройства не меняется. Контрольные суммы
 // подтверждают, что файл не повреждён; этот отчёт — связи внутри копии: сколько записей, все ли записи, привязанные к делу, ссылаются на
 // дело из той же копии, у каждой ли версии документа есть документ, у скольких версий есть файл в копии. Чистая функция (тест next_133).
@@ -8787,6 +8811,8 @@ async function openSnapRollback(ver) {
   if (!g.exists || !g.data) { toast('Такого снимка на сервере уже нет', true); return null; }
   let dump; try { dump = typeof nextSrvDecrypt === 'function' ? await nextSrvDecrypt(g.data, { persist: false }) : await decryptDump(g.data, SRVDB.pass); } catch (e) { toast('Снимок не открыт: ' + nextSrvError({ error: nextDecryptWhy(e) }), true); return null; }
   const checked = validateBackup(dump); if (!checked.ok) { toast('Снимок не прочитан: ' + checked.error, true); return null; }
+  // сборка 331 (O-49): к снимку, контрольные суммы которого не сошлись, базу не возвращать — как к копии в файл (openFileRollback)
+  if (typeof copySumsCheck === 'function') { const sc = await copySumsCheck(dump, 'snap'); if (sc.block) { toast('Вернуть базу к этому снимку нельзя: ' + sc.text, true); return null; } }
   return openSnapRbSheet('server', Number(ver) || Number(g.ver) || 0, checked.parsed.data);
 }
 // файл копии, проверенный в «Копии базы» (BACKUP_PENDING — расшифрован и проверен)
@@ -9048,6 +9074,8 @@ async function fsyncDecrypt(text, pass) {
   const p = pass != null ? pass : fsyncPass(); if (!p) return { ok: false, error: 'нужен пароль файла', badPass: true };
   let dump; try { dump = await decryptDump(text, p); } catch (e) { const w = nextDecryptWhy(e); return w === 'decrypt' ? { ok: false, error: 'пароль файла не подошёл или файл повреждён', badPass: true } : { ok: false, error: w }; }
   if (!dump || dump._fmt !== SYNC_FMT || !dump.data) return { ok: false, error: 'в файле нет базы CRM' };
+  // сборка 331 (O-49): суммы не сошлись — файл не вливается (copySumsCheck, sync/files.js); без сумм — как раньше
+  if (typeof copySumsCheck === 'function') { const sc = await copySumsCheck(dump, 'fs'); if (sc.block) return { ok: false, error: 'файл в облаке не принят: ' + sc.text.charAt(0).toLowerCase() + sc.text.slice(1), sums: true }; }
   return { ok: true, dump };
 }
 // влить базу из файла: своя база коллизий; записанное ждёт отправки на серверы
@@ -9178,6 +9206,8 @@ async function fsyncBuild(ctx) {
   const dump = await collectAll(), stamp = Math.max(Date.now(), Number(localStorage.getItem(FS_K.mine) || 0) + 1);
   dump._fsync = { v: 1, map: Object.assign({}, lsJSON(FS_K.map, {}), { [fsyncDev()]: stamp }) };
   const files = fsyncFilesMark(dump, Object.assign({ server: fsyncSrvOn() }, ctx || {})); dump._files = files;
+  // сборка 331 (O-49): контрольные суммы файла — после всех правок содержимого, прямо перед шифрованием
+  if (typeof backupSums === 'function') dump._sums = await backupSums(dump);
   return { text: await encryptDump(dump, pass), stamp, map: dump._fsync.map, files };
 }
 // записать главный файл. Отметка «есть что записать» снимается до сборки (урок 73): данные, пришедшие во время записи, поставят её снова.
@@ -16680,6 +16710,20 @@ function dsOutRow(inp) {
   const v = dsWhen(out.at) + ' — ' + out.how + (days >= 1 ? ', ' + days + ' ' + plural(days, 'день', 'дня', 'дней') + ' назад' : '') + (inp.lastUpd ? (inp.lastUpd > out.at ? '; после этого записи менялись' : '; после этого записи не менялись') : '');
   return days >= stale && inp.cases > 0 ? { id, k, v, cls: 'warn', hint: 'Сохраните копию («Копии базы») или отправьте изменения на сервер («Синхронизация»).' } : { id, k, v, cls: 'good' };
 }
+// сборка 331 (O-49): итог последней сверки контрольных сумм по каждому источнику — s из copySumsState (sync/files.js):
+// { srv|srv2|fs|snap: { at, state: 'ok'|'none'|'bad', text } }
+const DSTATE_SUMS_SRC = [['srv', 'основной сервер'], ['srv2', 'запасной сервер'], ['fs', 'файл в облаке'], ['snap', 'снимок для возврата']];
+function dsSumsRow(s) {
+  const k = 'Контрольные суммы копий', id = 'ds-sums', p = []; let bad = false;
+  for (const [key, name] of DSTATE_SUMS_SRC) {
+    const x = s && s[key]; if (!x || !x.at) continue;
+    // снимок для возврата — разовый выбор старого снимка: его итог показывается, но замечанием не считается (база устройства не задета)
+    if (x.state === 'bad' && key !== 'snap') bad = true;
+    p.push(name + ': ' + (x.state === 'ok' ? 'сошлись' : x.state === 'none' ? 'сумм нет (записан прежней сборкой или прежней программой)' : 'НЕ сошлись — не принят' + (x.text ? ' (' + x.text + ')' : '')) + ' ' + dsWhen(x.at));
+  }
+  if (!p.length) return { id, k, v: 'ещё не сверялись — сверяются при каждом получении базы с сервера и из файла в облаке', cls: '' };
+  return { id, k, v: p.join(' · '), cls: bad ? 'bad' : '', hint: bad ? 'Повреждённый снимок или файл не влит в базу — данные на устройстве не тронуты. Подробности — «Журнал ошибок».' : '' };
+}
 // inp — всё, что собрал dataStateGather (ниже); ответ — { level, head, notes, total, counts, groups: [{ id, title, rows: [{ id, k, v, cls, hint }] }] }
 function dataStateModel(inp) {
   inp = inp || {};
@@ -16694,7 +16738,8 @@ function dataStateModel(inp) {
   if (srv.s2) out.push(dsSrvRow('ds-srv2', 'Запасной сервер', srv.s2, !!inp.auto));
   out.push(dsFsRow(inp.fsync), dsBlobRow(inp.blobs, !!(srv.main && srv.main.state !== 'off')), dsOutRow(inp));
   const copies = [{ id: 'ds-backup', k: 'Копия в файл', v: bk.at ? 'сохранена ' + dsWhen(bk.at) + (bk.checked ? ' · последняя проверенная копия ' + dsWhen(bk.checked) : '') : 'ещё не сохранялась', cls: '' },
-    { id: 'ds-premerge', k: 'Копии перед объединением', v: pm.length ? pm.length + ' · последняя ' + dsWhen(pm[0].at) + ' — ' + (pm[0].why || 'объединение') + ', ' + dsRecs(Number(pm[0].n) || 0) : 'нет — программа делает их сама перед объединением баз', cls: '' }];
+    { id: 'ds-premerge', k: 'Копии перед объединением', v: pm.length ? pm.length + ' · последняя ' + dsWhen(pm[0].at) + ' — ' + (pm[0].why || 'объединение') + ', ' + dsRecs(Number(pm[0].n) || 0) : 'нет — программа делает их сама перед объединением баз', cls: '' },
+    dsSumsRow(inp.sums)];
   const f = inp.findings, check = [f == null ? { id: 'ds-findings', k: 'Проверка данных', v: 'не удалось проверить', cls: 'bad', hint: 'Подробности — «Журнал ошибок».' }
     : { id: 'ds-findings', k: 'Проверка данных', v: f ? 'находок: ' + f : 'неточностей не найдено', cls: '', hint: f ? 'Список — кнопка «Проверка данных» ниже.' : '' },
     { id: 'ds-conflicts', k: 'Журнал коллизий', v: inp.conflicts ? 'записей: ' + inp.conflicts + ' — одну и ту же запись правили на двух устройствах' : 'пусто', cls: '' },
@@ -16739,6 +16784,7 @@ async function dataStateGather() {
   try { const st = typeof fsyncState === 'function' ? fsyncState() : 'off'; inp.fsync = { state: st, text: st === 'off' ? '' : fsyncStateText(now), bound: typeof fsyncBound === 'function' && !!fsyncBound() }; } catch (e) { logErr('datastate:fsync', e); inp.fsync = null; }
   try { inp.blobs = typeof blobAuditModel === 'function' ? blobAuditModel(live.docVersions, raw.docBlobs, typeof nextBlobSrv === 'function' ? nextBlobSrv() : '', typeof nextBlobKey === 'function' ? await nextBlobKey(SRVDB.pass) : '') : null; } catch (e) { logErr('datastate:blobs', e); inp.blobs = null; }
   try { const o = backupLastOut(now, backupRemindState()); inp.out = o ? { how: o[0], at: o[1] } : null; } catch (e) { logErr('datastate:out', e); inp.out = null; }
+  inp.sums = typeof copySumsState === 'function' ? copySumsState() : {};
   inp.backup = { at: Number(localStorage.getItem('crm_next_backup_at') || 0), checked: Number(localStorage.getItem('crm_next_backup_checked') || 0) };
   try { inp.premerge = typeof premergeList === 'function' ? await premergeList() : []; } catch (e) { logErr('datastate:premerge', e); inp.premerge = []; }
   // находки — те же, что покажет лист «Проверка данных» (ui/integrity.js: записи без надгробий, заседания — ещё и с ними)
@@ -30648,7 +30694,7 @@ ${typeof helpFig === 'function' ? helpFig('tgbot') : ''}
 <p><b>Вернуть базу к снимку.</b> «Синхронизация» → «Снимки на сервере» (откроется лист «Снимки базы на сервере») → «Вернуть…» у нужного снимка (или «Копии базы» → проверить файл → «Вернуть базу к копии…»). Программа сравнит снимок с базой на устройстве и покажет три группы: удалённое после снимка — вернётся; изменённое после снимка — вернётся к значениям снимка; созданное после снимка — по желанию уйдёт в корзину (по умолчанию не отмечено). Снимите отметки с того, что возвращать не нужно, и нажмите «Вернуть выбранное». Возврат записывается как новые правки и при обмене уходит на остальные устройства; перед возвратом получите изменения с сервера, чтобы учесть правки других устройств. Не меняются настройки, файлы документов, события судов и история изменений дел. Возврат можно отменить: «Отменить возврат…» в тех же листах — записи получат версии, которые были до возврата. Отменить можно только последний возврат и только если прежние версии поместились в память устройства — программа скажет об этом сразу после возврата; иначе вернуть прежнее можно из копии базы.</p>
 <p><b>Копии перед объединением.</b> Перед «Объединить с базой» (загрузка из файла), «Загрузить базу с сервера», подключением к серверу и «Включить обмен» программа сама сохраняет записи этого устройства. Три последние копии — в «Копии базы» → «Копии перед объединением»: дата, что запускалось и сколько записей. «Вернуть базу к этой копии…» открывает тот же лист возврата: программа покажет удалённое, изменённое и созданное после копии и вернёт то, что вы отметите. Копии хранятся только на этом устройстве — на сервер, в другие устройства и в файл копии они не уходят, а при «Пометить утерянным» стираются вместе с базой. Настроек, паролей и файлов документов в них нет. Обычный автоматический обмен копий не делает. Копия не заменяет файл копии базы: файл можно унести с устройства.</p>
 <h3>Что хранится и куда отправлено</h3>
-<p><b>Состояние данных.</b> Настройки → «Состояние данных» (группа «Обмен и сервер»): один лист о том, что хранится на этом устройстве, куда и когда оно отправлено и какие есть копии. Вверху итог — «Замечаний нет» или «Требует внимания» с числом замечаний и их перечнем. «На этом устройстве» — сколько записей в базе (по разделам — «Записей по разделам»), сколько в корзине и сколько отметок в реестре окончательных удалений (из 3000). «Доставка» — каждый получатель своей строкой: основной сервер, запасной сервер, файл в облаке — «получил все правки этого устройства», «ждут отправки» с числом записей или «обмен не удался» с причиной; там же — где лежат файлы документов и когда данные последний раз уходили с устройства (копия в файл, отправка на сервер, файл в облаке). «Копии» — последняя копия в файл и копии перед объединением. «Проверка и журналы» — число находок «Проверки данных», журнал коллизий и журнал ошибок. Замечание выделено цветом, под ним сказано, что нажать; кнопки под каждой группой открывают нужный лист. Лист ничего не меняет и никуда не обращается — он только читает базу устройства и отметки обмена, поэтому о том, что лежит на сервере сейчас, он судит по последнему обмену. «Скопировать итог» — текст листа для сообщения разработчику: состояния, числа и даты, без имён, номеров дел и адресов; если программа не смогла скопировать, она покажет этот текст отдельным листом — выделите его и скопируйте вручную.</p>
+<p><b>Состояние данных.</b> Настройки → «Состояние данных» (группа «Обмен и сервер»): один лист о том, что хранится на этом устройстве, куда и когда оно отправлено и какие есть копии. Вверху итог — «Замечаний нет» или «Требует внимания» с числом замечаний и их перечнем. «На этом устройстве» — сколько записей в базе (по разделам — «Записей по разделам»), сколько в корзине и сколько отметок в реестре окончательных удалений (из 3000). «Доставка» — каждый получатель своей строкой: основной сервер, запасной сервер, файл в облаке — «получил все правки этого устройства», «ждут отправки» с числом записей или «обмен не удался» с причиной; там же — где лежат файлы документов и когда данные последний раз уходили с устройства (копия в файл, отправка на сервер, файл в облаке). «Копии» — последняя копия в файл, копии перед объединением и «Контрольные суммы копий». Снимок базы на сервере и файл в облаке, как и копия в файл, несут контрольные суммы — число записей по разделам и содержимое файлов документов; программа сверяет их при каждом получении и пишет итог по каждому источнику: «сошлись», «сумм нет» (записан прежней сборкой или прежней программой — принимается как раньше) или «НЕ сошлись — не принят». Снимок или файл с несошедшимися суммами в базу не вливается, и вернуть базу к такому снимку нельзя; данные на устройстве при этом не меняются. «Проверка и журналы» — число находок «Проверки данных», журнал коллизий и журнал ошибок. Замечание выделено цветом, под ним сказано, что нажать; кнопки под каждой группой открывают нужный лист. Лист ничего не меняет и никуда не обращается — он только читает базу устройства и отметки обмена, поэтому о том, что лежит на сервере сейчас, он судит по последнему обмену. «Скопировать итог» — текст листа для сообщения разработчику: состояния, числа и даты, без имён, номеров дел и адресов; если программа не смогла скопировать, она покажет этот текст отдельным листом — выделите его и скопируйте вручную.</p>
 ${typeof helpFig === 'function' ? helpFig('datastate') : ''}
 <p>Смена сервера или пароля шифрования: если часть файлов документов лежит только в хранилище прежнего подключения, программа предложит «Перенести» — скачает их на это устройство прежним подключением, затем сменит подключение; в новое хранилище файлы уйдут при ближайшей отправке на сервер. Если скачать удалось не всё, подключение не меняется: «Повторить перенос» докачает остальное, «Сменить без переноса» сменит подключение, а нескачанные файлы откроются только с прежним подключением. «Синхронизация» → «Файлы документов» показывает, где лежат файлы, и скачивает недостающие.</p>
 <h3>Поделиться копией, печать и выгрузка</h3>
