@@ -1,0 +1,104 @@
+# Зеркало сайта в бакет Яндекс Облака (Object Storage). Что и как заливается — .github/scripts/yandex_mirror.sh.
+#
+# Работает, только когда в настройках репозитория задана переменная YC_SA_ID — идентификатор сервисного аккаунта
+# Яндекс Облака (Settings → Secrets and variables → Actions → Variables). Переменной нет — задание ничего не делает.
+# Выключить зеркало — удалить переменную YC_SA_ID; код менять не нужно.
+# Переменная YC_MIRROR_GZIP = 0 отключает сжатие больших страниц перед заливкой (по умолчанию сжатие включено).
+# Секретов у задания нет: вход в Облако — по одноразовому токену GitHub (федерация сервисных аккаунтов).
+# Берётся последнее состояние ветки main на момент запуска, поэтому повтор старого запуска сайт назад не откатит.
+name: yandex-mirror
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Пробный запуск: проверить вход в Облако и показать план; в бакет ничего не писать"
+        type: boolean
+        default: false
+      force:
+        description: "Залить все файлы заново, даже не изменившиеся"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: yandex-mirror
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      MIRROR_BUCKET: my.sanegor.ru
+      YC_AUDIENCE: https://github.com/advocate33
+      YC_SA_ID: ${{ vars.YC_SA_ID }}
+      GZIP_VAR: ${{ vars.YC_MIRROR_GZIP }}
+      DRY_RUN_INPUT: ${{ inputs.dry_run }}
+      FORCE_INPUT: ${{ inputs.force }}
+    steps:
+      - name: Настройка
+        id: cfg
+        run: |
+          if [ -z "$YC_SA_ID" ]; then
+            echo "::notice::Зеркало не настроено: переменная YC_SA_ID не задана. Заливка пропущена."
+            echo "on=0" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          case "$YC_SA_ID" in
+            *[!A-Za-z0-9_-]*) echo "СТОП: в переменной YC_SA_ID недопустимые знаки" >&2; exit 1 ;;
+          esac
+          gz=1; if [ "$GZIP_VAR" = "0" ]; then gz=0; fi
+          force=0; if [ "$FORCE_INPUT" = "true" ]; then force=1; fi
+          echo "MIRROR_GZIP=$gz" >> "$GITHUB_ENV"
+          echo "MIRROR_FORCE=$force" >> "$GITHUB_ENV"
+          echo "on=1" >> "$GITHUB_OUTPUT"
+          echo "бакет: $MIRROR_BUCKET; сжатие больших страниц: $gz; всё заново: $force; пробный запуск: ${DRY_RUN_INPUT:-false}"
+
+      - name: Получить сайт
+        if: steps.cfg.outputs.on == '1'
+        run: |
+          git clone --quiet --depth 1 --branch main "https://github.com/${GITHUB_REPOSITORY}.git" "$RUNNER_TEMP/site"
+          echo "коммит сайта: $(git -C "$RUNNER_TEMP/site" rev-parse HEAD)"
+
+      - name: План
+        if: steps.cfg.outputs.on == '1'
+        run: bash "$RUNNER_TEMP/site/.github/scripts/yandex_mirror.sh" --plan "$RUNNER_TEMP/site"
+
+      - name: Вход в Облако и заливка
+        if: steps.cfg.outputs.on == '1'
+        run: |
+          set -euo pipefail
+          aud=$(jq -rn --arg a "$YC_AUDIENCE" '$a|@uri')
+          jwt=$(curl -sS --fail-with-body -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$aud" | jq -r '.value // empty')
+          if [ -z "$jwt" ]; then echo "СТОП: GitHub не выдал токен задания (нужно permissions: id-token: write)" >&2; exit 1; fi
+          echo "::add-mask::$jwt"
+          resp=$(curl -sS -X POST "https://auth.yandex.cloud/oauth/token" \
+            -H "Content-Type: application/x-www-form-urlencoded" \
+            --data-urlencode "grant_type=urn:ietf:params:oauth:grant-type:token-exchange" \
+            --data-urlencode "requested_token_type=urn:ietf:params:oauth:token-type:access_token" \
+            --data-urlencode "audience=$YC_SA_ID" \
+            --data-urlencode "subject_token=$jwt" \
+            --data-urlencode "subject_token_type=urn:ietf:params:oauth:token-type:id_token")
+          iam=$(printf '%s' "$resp" | jq -r '.access_token // empty' 2>/dev/null || true)
+          if [ -z "$iam" ]; then
+            echo "СТОП: Яндекс Облако не выдало токен сервисного аккаунта. Ответ Облака:" >&2
+            printf '%s' "$resp" | head -c 1500 >&2
+            echo >&2
+            exit 1
+          fi
+          echo "::add-mask::$iam"
+          export YC_IAM_TOKEN="$iam"
+          script="$RUNNER_TEMP/site/.github/scripts/yandex_mirror.sh"
+          bash "$script" --check-auth
+          if [ "$DRY_RUN_INPUT" = "true" ]; then
+            echo "ПРОБНЫЙ ЗАПУСК: вход в Облако работает, в бакет ничего не записано."
+          else
+            bash "$script" --upload "$RUNNER_TEMP/site"
+          fi
