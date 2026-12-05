@@ -10,8 +10,8 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Санегор">
 <link rel="manifest" id="manifest-placeholder">
-<meta name="build" content="05.12.2026 15:13 · 09e0470">
-<meta name="build-no" content="345">
+<meta name="build" content="05.12.2026 21:57 · f846bc2">
+<meta name="build-no" content="346">
 <meta name="theme-color" content="#172c48">
 <title>Санегор</title>
 <style>
@@ -8256,7 +8256,8 @@ function appVersionLine() { const env = appEnv(); return 'программа' + 
 // Файл копии — тот же зашифрованный контейнер, что уходит на сервер (core/crypto.js): его читает и прежняя программа
 // («Восстановить из файла»). Пароль копии задаёт пользователь и вводит его в листе — системных окон нет.
 // Загрузка из файла — всегда объединение с предпросмотром: записи добавляются и обновляются (более новые из файла заменяют здешние).
-// Секреты (коды, токены) из файла в новую версию не применяются.
+// Секреты (коды, токены) из файла применяются только по галочке «Подключить сервер из копии» (сборка 346, O-251, урок 322): копия
+// зашифрована, на устройстве нет другого сервера, это не учебная база; PIN из файла не переносится — он у каждого устройства свой.
 const BACKUP_MIN_PASS = 8;
 // Разбор GPT 06.10.2026, п. 6: пределы восстановления — как в прежней программе (v294/v301): на телефоне разбор большого файла обрушит
 // вкладку — 120 МБ; на компьютере — 400 МБ; больше 50 МБ — предупреждение. Раньше здесь стояли безусловные 60 МБ, а копия
@@ -8345,6 +8346,48 @@ async function backupShareAgain() {
   const s = BACKUP_SHARE; if (!s) return; BACKUP_SHARE = null; const b = document.getElementById('bk-share-go'); if (b) b.hidden = true;
   try { await navigator.share({ files: [s.file], title: 'Копия базы «Санегор»' }); toast('Копия передана в выбранное приложение'); } catch (e) { if (!(e && e.name === 'AbortError')) { logErr('file:share', e); toast('Меню «Поделиться» не открылось — сохраните копию в файл', true); } }
 }
+// сборка 346 (O-251, урок 322): сервер из копии. Жалоба 05.12.2026: после «Загрузить из файла» в приложении на ПК сервер не подключился —
+// новая версия секреты из файла не применяла вовсе (решение ассистента 02.10.2026; прежняя программа их применяла). Теперь: зашифрованная
+// копия с адресом и кодом сервера, а здесь сервера нет — галочка «Подключить сервер из копии» (включена); тот же сервер — сказано, что он
+// уже подключён; другой — не меняется (замена — «Синхронизация» → «Отключить сервер», как у кода подключения, sync/pair.js)
+const BACKUP_SRV_KEYS = ['crm_srv_url', 'crm_srv_secret', 'crm_sync_pass', 'crm_collector_url', 'crm_collector_secret'];
+const BACKUP_PIN_KEYS = ['crm_lock_on', 'crm_lock_hash', 'crm_lock_salt', 'crm_lock_len', 'crm_lock_iter'];
+const backupSrvTail = u => String(u || '').replace(/^https?:\/\/[^/]+\//, '…/');
+function backupSrvModel(parsed, encrypted, here, drill) {
+  const st = parsed && parsed.settings, sec = st && st._secretsIncluded === true && st._secrets && typeof st._secrets === 'object' && !Array.isArray(st._secrets) ? st._secrets : null;
+  const url = sec && typeof sec.crm_srv_url === 'string' ? sec.crm_srv_url.trim().replace(/\/+$/, '') : '';
+  if (!encrypted) return { state: 'plain' };
+  if (!url || !(typeof sec.crm_srv_secret === 'string' && sec.crm_srv_secret)) return { state: 'nosrv' };
+  if (drill) return { state: 'drill', url };
+  const cur = String((here && here.url) || '').trim().replace(/\/+$/, '');
+  if (cur && here.secret) return { state: cur === url ? 'same' : 'other', url, cur };
+  return { state: 'connect', url };
+}
+function backupSrvHtml(s) {
+  if (!s) return '';
+  if (s.state === 'connect') return `<label class="check" id="bk-srv-row"><input type="checkbox" id="bk-srv" checked><span>Подключить сервер из копии (${esc(backupSrvTail(s.url))}). Вместе с ним из копии берутся пароль шифрования базы, коллектор судов, пропуск и ключи сервисов; PIN — нет, он у каждого устройства свой. Связь проверится сразу после объединения.</span></label>`;
+  if (s.state === 'same') return '<p class="small muted" id="bk-srv-note">Сервер из копии уже подключён на этом устройстве.</p>';
+  if (s.state === 'other') return `<div class="info-box" id="bk-srv-note">В копии — другой сервер (${esc(backupSrvTail(s.url))}). Здесь подключён ${esc(backupSrvTail(s.cur))} — он не меняется. Перейти на сервер из копии: «Синхронизация» → «Отключить сервер», затем загрузите файл снова.</div>`;
+  if (s.state === 'plain') return '<p class="small muted" id="bk-srv-note">Копия без пароля: адреса и кода сервера в ней нет. Сервер подключается в «Синхронизации».</p>';
+  return '';
+}
+// разбор для слияния с секретами: без PIN (исходный разбор не меняется — повтор после сбоя начинается с него же)
+function backupNoPin(parsed) {
+  const sec = Object.assign({}, (parsed.settings && parsed.settings._secrets) || {}); BACKUP_PIN_KEYS.forEach(k => { delete sec[k]; });
+  return Object.assign({}, parsed, { settings: Object.assign({}, parsed.settings || {}, { _secrets: sec }) });
+}
+// после объединения: ключи сервера из копии, которых здесь нет, записываются явно (метки секретов могли их не пропустить — например,
+// сервер здесь когда-то отключали); заданное здесь не меняется. Затем проверка связи. База с сервера здесь не загружается: записи только
+// что пришли из файла, обмен — обычным порядком (версия базы сервера сброшена — первый обмен сначала заберёт базу сервера)
+async function backupSrvConnect(parsed) {
+  const sec = (parsed && parsed.settings && parsed.settings._secrets) || {}, put = [];
+  for (const k of BACKUP_SRV_KEYS) { const v = sec[k]; if (typeof v === 'string' && v && !localStorage.getItem(k)) { localStorage.setItem(k, v); put.push(k); } }
+  if (put.length && typeof bumpSecrets === 'function') bumpSecrets(put);
+  if (!SRV.url || !SRV.secret) return { ok: false, text: ' Сервер из копии не подключён: в копии нет адреса или кода сервера.' };
+  localStorage.removeItem('crm_next_srv_checked'); if (typeof SRVDB === 'object') SRVDB.ver = 0;
+  const ck = await nextServerCheck();
+  return ck.ok ? { ok: true, text: ' Сервер из копии подключён.' } : { ok: false, text: ' Сервер из копии записан, но связи с ним нет: ' + ck.error + '. Проверить — «Синхронизация» → «Сохранить и проверить связь».' };
+}
 // что в файле и что изменится — без записи (mergeIncoming в режиме dryRun)
 async function backupPreviewModel(text, pass) {
   let head; try { head = JSON.parse(text); } catch (e) { return { error: 'Это не файл копии программы: его не удалось прочитать' }; }
@@ -8370,7 +8413,9 @@ async function backupPreviewModel(text, pass) {
   if (block === 'blobs') { try { safe = await backupSafePrepare({ parsed: checked.parsed, verify }); const sd = await mergeIncoming(JSON.parse(JSON.stringify(safe.plan)), false, backupMergeOpts({ dryRun: true })); safe.added = sd.added; safe.updated = sd.updated; safe.skipped = sd.skipped; } catch (e) { logErr('backup:safe-preview', e); safe = null; } }
   // 25.10.2026 (аудит сборки 194, 6.4): проверка структуры копии — отчёт о связях и файлах (сборка 199, N5: название по уровню проверки)
   let restore = null; try { restore = backupRestoreReport(checked.parsed.data); } catch (e) { logErr('backup:restore-report', e); }
-  return { ok: true, losses: checked.losses || [], stampsFixed: checked.stampsFixed || 0, encrypted, parsed: checked.parsed, exportedAt: checked.parsed._exportedAt || 0, per, restore, added: dry.added, updated: dry.updated, skipped: dry.skipped, conflicts: dry.conflicts || 0, files, verify, block, safe };
+  // сборка 346 (O-251): подключение сервера из копии — что есть в файле и что здесь
+  const srv = backupSrvModel(checked.parsed, encrypted, typeof SRV === 'object' ? SRV : null, typeof drillOn === 'function' && drillOn());
+  return { ok: true, srv, losses: checked.losses || [], stampsFixed: checked.stampsFixed || 0, encrypted, parsed: checked.parsed, exportedAt: checked.parsed._exportedAt || 0, per, restore, added: dry.added, updated: dry.updated, skipped: dry.skipped, conflicts: dry.conflicts || 0, files, verify, block, safe };
 }
 // v163 (R2): что закрывает применение копии: '' — можно; 'blobs' — не сошлись только файлы документов (можно объединить без них);
 // 'all' — не хватает записей, ошибка проверки или формат сумм новее программы
@@ -8618,6 +8663,7 @@ async function backupCheckFile() {
   if (box) box.innerHTML = `${backupLossHtml(m)}${m.verify && !m.verify.none && !m.verify.ok ? `<div class="info-box warning" id="bk-sums" role="alert">${esc(backupVerifyText(m.verify))}</div>` : ''}<div class="info-box${m.files && m.files.state === 'partial' ? ' warning' : ''}" id="bk-result">Файл проверен, в базу ещё ничего не записано. ${m.exportedAt ? 'Копия создана ' + esc(new Date(m.exportedAt).toLocaleString('ru-RU')) + '. ' : ''}Добавится записей: ${m.added}, обновится: ${m.updated}, без изменений: ${m.skipped}${m.conflicts ? '; правились и здесь, и в файле: ' + m.conflicts : ''}.${esc(filesNote)}${esc(bigNote)}${m.verify && (m.verify.none || m.verify.ok || m.verify.error) ? ' ' + esc(backupVerifyText(m.verify, m.files)) : ''}</div>
     <div class="list-rows">${m.per.map(r => `<div><span>${esc(r.title)}</span><span class="muted num">${r.count}</span></div>`).join('')}</div>
     ${m.restore ? `<div class="info-box${m.restore.orphanTotal || m.restore.docMissing ? ' warning' : ''}" id="bk-restore">${esc(backupRestoreText(m.restore))}</div>` : ''}
+    ${m.block === 'all' ? '' : backupSrvHtml(m.srv)}
     <div class="form-actions">${m.block === 'all' ? '<span class="small muted">Объединение и возврат к этой копии закрыты — см. предупреждение выше.</span>' : m.block === 'blobs' ? `${m.safe ? `<p class="small" id="bk-safe-plan">Без повреждённых файлов добавится записей: ${m.safe.added}, обновится: ${m.safe.updated}${esc(backupSafeNote(m.safe))}.</p>` : ''}<button type="button" class="button primary" id="bk-apply-safe" onclick="backupApply('safe')">${icon('check')}Объединить без повреждённых файлов</button>` : m.added + m.updated ? `<button type="button" class="button primary" id="bk-apply" onclick="backupApply()">${icon('check')}Объединить с базой</button>` : '<span class="small muted">В базе уже есть всё, что есть в файле.</span>'}${typeof openFileRollback === 'function' && !m.block ? `<button type="button" class="button" id="bk-rollback" onclick="openFileRollback()">${icon('rotate-ccw')}Вернуть базу к копии…</button>` : ''}</div>
     ${typeof openFileRollback === 'function' && !m.block ? '<p class="small muted">«Объединить» добавляет и обновляет: более новые записи из копии заменят здешние. «Вернуть базу к копии…» покажет, что изменилось после копии, и вернёт выбранное к её состоянию — в том числе правки, сделанные позже.</p>' : ''}`;
   return m;
@@ -8635,20 +8681,27 @@ async function backupApply(mode) {
   // разбор GPT 05.10.2026 (3), п. 4: загрузка из файла — та же очередь, что обмен с сервером: одновременно два слияния не идут
   if (typeof NEXT_SYNC === 'object' && NEXT_SYNC.busy) { fErr('Идёт обмен с сервером — дождитесь его окончания и нажмите ещё раз'); return null; }
   const b = document.getElementById('bk-apply'); if (b) { if (b.disabled) return null; b.disabled = true; }
+  // сборка 346 (O-251): секреты из копии — только по галочке и только если сервера здесь по-прежнему нет (состояние — заново, не из предпросмотра)
+  const srvNow = m.srv && m.srv.state === 'connect' ? backupSrvModel(m.parsed, m.encrypted, SRV, typeof drillOn === 'function' && drillOn()) : null;
+  const srvBox = document.getElementById('bk-srv'), allowSrv = !!(srvNow && srvNow.state === 'connect' && srvBox && srvBox.checked);
   if (typeof NEXT_SYNC === 'object') { NEXT_SYNC.busy = true; if (typeof syncStatusRender === 'function') syncStatusRender(); }
   try {
     // сборка 326 (O-49): перед объединением — копия записей устройства (sync/premerge.js)
     if (typeof premergeSave === 'function') await premergeSave('объединение с копией из файла');
-    const r = await mergeIncoming(safe ? JSON.parse(JSON.stringify(safe.plan)) : m.parsed, false, backupMergeOpts({ allowLoss: true }));
+    const src = safe ? JSON.parse(JSON.stringify(safe.plan)) : m.parsed;
+    const r = await mergeIncoming(allowSrv ? backupNoPin(src) : src, allowSrv, backupMergeOpts({ allowLoss: true }));
     // записанное из файла должно дойти до серверов: записи слияния ревизию не двигают — отметка «есть что отправить» каждому серверу
     if ((r.added || r.updated || r.settingsChanged || r.purgedMerged) && typeof srvFwdMark === 'function') srvFwdMark(-1);
     if (r.failed) { fErr((typeof mergeFailText === 'function' ? mergeFailText(r, 'Не записано записей: ' + r.failed) : 'Не записано записей: ' + r.failed).replace(/^./, ch => ch.toUpperCase()) + ' — повторите загрузку файла'); if (b) b.disabled = false; return r; }
+    // сборка 346 (O-251): сервер из копии — ключи, которых здесь нет, и проверка связи; итог — в той же строке, что итог объединения
+    let srvText = '';
+    if (allowSrv) { try { r.srv = await backupSrvConnect(m.parsed); srvText = r.srv.text; } catch (e) { logErr('backup:srv', e); r.srv = { ok: false }; srvText = ' Сервер из копии не подключён: ' + String((e && e.message) || e).slice(0, 100) + '.'; } }
     BACKUP_PENDING = null;
     try { await loadRefs(); await refreshCasesCache(); } catch (e) { logErr('backup:refresh', e); }
     // 19.10.2026: заседания-двойники после слияния сводятся (sync/heardup.js)
     try { if (typeof hearingDedupe === 'function') await hearingDedupe(); } catch (e) { logErr('backup:heardup', e); }
     try { if (typeof deadlineDedupe === 'function') await deadlineDedupe(); } catch (e) { logErr('backup:dldup', e); }
-    toast('Из файла: добавлено ' + r.added + ', обновлено ' + r.updated + (safe ? backupSafeNote(safe) : ''), !!(safe && safe.noLocal));
+    toast('Из файла: добавлено ' + r.added + ', обновлено ' + r.updated + (safe ? backupSafeNote(safe) : '') + srvText, !!(safe && safe.noLocal) || !!(r.srv && !r.srv.ok));
     closeSheet(); if (UI.ready) nav(UI.screen);
     return r;
   } catch (e) { logErr('backup:apply', e); fErr('Загрузка не выполнена: ' + String((e && e.message) || e).slice(0, 100)); if (b) b.disabled = false; return null; }
@@ -30719,6 +30772,7 @@ ${typeof helpFig === 'function' ? helpFig('navw') : ''}
 <p>На экране входа — «Забыли PIN-код?». PIN-код хранится только защищённым хэшем, восстановить его нельзя. Если был включён обмен (свой сервер или файл в облаке) или есть резервная копия, данные не потеряны. На этом устройстве удалите данные программы: в браузере — данные сайта программы в настройках браузера; в приложении для Android — Настройки телефона → Приложения → «Санегор» (в версиях до 1.33 — «CRM Адвоката») → Хранилище → «Очистить данные». Затем откройте программу, подключите обмен заново (нужен пароль шифрования) или загрузите копию и задайте новый PIN-код. Без обмена и без копии данные, которые были только на этом устройстве, не вернуть.</p>
 <h3>Новый телефон или компьютер</h3>
 <p>На новом устройстве откройте программу, примите соглашение и вставьте пропуск (Настройки → «Лицензия»). Затем «Синхронизация» → тот же способ обмена, что на прежнем устройстве: «Подключить телефон или планшет» (QR-код с прежнего устройства), свой сервер (адрес и код сервера, пароль шифрования) или «Файл в облаке». Без обмена — на прежнем устройстве «Настройки → Копии базы → Сохранить копию», на новом — «Настройки → Копии базы → Загрузить из файла» → «Проверить файл»: переносятся дела, доверители, деньги и общие настройки (прайс, чек-листы); тема и размер текста — настройки самого устройства. PIN-код задаётся на каждом устройстве свой. Прежнее устройство, которое потеряно, — «Пометить утерянным» (раздел «Синхронизация и свой сервер» → «Утерянное устройство»).</p>
+<p id="help-backup-srv"><b>Сервер из копии.</b> Копия с паролем хранит и подключение к личному серверу. Если на новом устройстве сервера ещё нет, после «Проверить файл» стоит галочка «Подключить сервер из копии»: вместе с записями переносятся адрес и код сервера, пароль шифрования базы, коллектор судов, пропуск и ключи сервисов; сразу после объединения программа проверит связь и напишет итог. Снимите галочку — подключение останется прежним. Если здесь уже подключён другой сервер, он не меняется: перейти на сервер из копии — «Синхронизация» → «Отключить сервер», затем загрузите файл снова. В учебной базе сервер из копии не подключается.</p>
 <p><b>Реквизиты адвоката</b> (Настройки → «Реквизиты адвоката»): ФИО, регистрационный номер и реестр, адвокатское образование и палата, адрес для документов, телефон, почта, город составления — подставляются в документы по шаблонам (поля {{Адвокат}}, {{АдвокатКратко}}, {{АдвокатскоеОбразование}}, {{АдвокатскаяПалата}} и другие); общие для всех устройств.</p>
 <h3>Справочники</h3>
 <p>Суды, судьи, виды и категории дел, услуги, роли участников, категории расходов — «Справочники» (боковая панель или «Ещё»). В новой, пустой базе списки судов, судей и юристов начинаются пустыми — заполняйте их своими значениями (суды подтягиваются и из дел); в базе, где уже есть дела, списки остаются как были. Поле «Дело» в формах заседания, задачи, встречи, счёта, расхода, отправления, ордера, денег на расходы, калькулятора и в карточке события суда — строка с поиском: вводите часть номера, фамилию доверителя или противной стороны, суд, № в суде — и выбирайте из списка (стрелки и Enter с клавиатуры; пустая строка — без дела). Значение можно добавить прямо из формы («Добавить … в справочник») или в списке: «Добавить», «Переименовать» (новое написание подставится во все дела и заседания; совпало с существующим — списки объединятся), «Удалить» (записи не изменятся). У суда есть карточка — адрес, телефон, сайт, почта, часы работы, заметка (добавочный, как пройти), откуда контакты и когда проверены; у судьи — суд, кабинет, секретарь, помощник, телефоны: они показываются в «Контактах суда» по делу. «Нерабочие дни» — производственный календарь для расчёта сроков: праздники по ст. 112 ТК РФ программа учитывает сама, а переносы выходных по постановлению Правительства загружает с сайта программы (календарь собирается из двух источников и публикуется, только если они совпали); там же видно, откуда взят каждый год, есть «Проверить сейчас», и можно вписать свои даты — они важнее календаря. Для года без постановления расчёт предварительный — об этом сказано в паспорте срока, в калькуляторе и на «Сегодня». «Проверка данных» ищет дубли доверителей, записи со ссылкой на удалённое дело, записи, привязанные сразу к двум делам, переплаты, сроки без даты, а также следы прежних выпусков и обмена в самих записях: «Удалено без даты удаления» (записи нет в «Корзине»), «Версия записи из будущего» (часы устройства спешили — проверьте дату и время на устройствах), «Окончательно удалено, но осталось в базе» (удаление повторится при обмене), «Два срока с одним номером в деле», «Удалённый срок остался в деле», «Дата не в формате ГГГГ-ММ-ДД», «Файлы документов без версии» (сколько места заняли) — и ничего не меняет сама: у записи, привязанной к двум делам, вы выбираете верное дело. Если номер дела изменить в форме дела, его задачи, заседания, счета и доверенности переходят на новый номер сами.</p>
