@@ -10,8 +10,8 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Санегор">
 <link rel="manifest" id="manifest-placeholder">
-<meta name="build" content="06.12.2026 01:03 · d1ec1d1">
-<meta name="build-no" content="347">
+<meta name="build" content="06.12.2026 11:19 · 6701335">
+<meta name="build-no" content="348">
 <meta name="theme-color" content="#172c48">
 <title>Санегор</title>
 <style>
@@ -8029,7 +8029,8 @@ function devrDue(d, now, lead) {
   (d.cases || []).filter(c => c && !c.archived && c.status !== 'Завершено' && c.stage !== 'Завершено').forEach(c => (c.deadlines || []).forEach(dl => {
     if (!dl || dl.done || !dl.date) return; const body = [c.number, c.client, dl.confirmedAt || !dl.autoKey ? '' : 'дата не подтверждена'].filter(Boolean).join(' · ');
     // сборка 226: контрольный срок («можно с») после своей даты не напоминает «Срок просрочен» каждый день
-    if (dl.date < today && dl.kind === 'control') return;
+    // сборка 348 (O-258): признак — dlIsControl (ui/deadlines.js), с прежним «рабочим планом»
+    if (dl.date < today && (typeof dlIsControl === 'function' ? dlIsControl(dl) : dl.kind === 'control')) return;
     if (dl.date < today) { out.push({ key: 'dover:' + c.id + ':' + (dl.id || dl.title) + ':' + today, title: `Срок просрочен: ${dl.title || 'срок'}`, body }); return; }
     const s = latest(lead.d.map(m => ['d:' + c.id + ':' + (dl.id || dl.title) + ':' + dl.date + ':' + m, devrAt(dl.date, '09:00', m), m])); if (!s) return;
     const days = Math.round((parseLocalDate(dl.date) - parseLocalDate(today)) / 864e5);
@@ -17268,9 +17269,16 @@ const KOAP_QUICK = {
 // сборка 311 (O-195): «Заочное решение» — пятый элемент 'zaoch' ставит в деле отметку «Решение заочное» (ст. 233–237 ГПК РФ; АПК, КАС, УПК,
 // КоАП заочного решения не знают — там кнопки нет)
 const HEARING_QUICK_ZAOCH = ['held', 'Заочное решение', 'Вынесено заочное решение (оглашена резолютивная часть)', true, 'zaoch'];
+// сборка 348 (O-258, A346-L1): итоги — словами своего процесса. В гражданских, арбитражных и административных делах нет «Приговор
+// постановлен»; в уголовных нет «Решение вынесено», дело не «оставляется без рассмотрения», а возвращается прокурору (ст. 237 УПК РФ),
+// прекращается постановлением суда (ст. 254 УПК РФ), а экспертиза в суде (ст. 283 УПК РФ) производство не приостанавливает
+const HEARING_QUICK_CRIM = { 'Оставлено без рассмотрения': ['held', 'Возвращено прокурору', 'Уголовное дело возвращено прокурору (ст. 237 УПК РФ)', false], 'Производство прекращено': ['held', 'Дело прекращено', 'Уголовное дело (уголовное преследование) прекращено (ст. 254 УПК РФ)', true], 'Назначена экспертиза': ['held', 'Назначена экспертиза', 'Назначена судебная экспертиза (ст. 283 УПК РФ)', false] };
 function hearingQuickFor(c, h) {
-  if (c && c.kind !== 'КоАП' && caseCodeOf(c.kind) === 'ГПК' && decisionField(c, h) === 'i1DecisionDate') { const q = HEARING_QUICK.slice(); q.splice(3, 0, HEARING_QUICK_ZAOCH); return q; }
-  if (!c || c.kind !== 'КоАП') return HEARING_QUICK;
+  if (c && c.kind === 'Уголовное') return HEARING_QUICK.filter(q => q[1] !== 'Решение вынесено').map(q => HEARING_QUICK_CRIM[q[1]] || q);
+  const civ = HEARING_QUICK.filter(q => q[1] !== 'Приговор постановлен');
+  if (c && c.kind !== 'КоАП' && caseCodeOf(c.kind) === 'ГПК' && decisionField(c, h) === 'i1DecisionDate') { const q = civ.slice(); q.splice(3, 0, HEARING_QUICK_ZAOCH); return q; }
+  if (!c) return HEARING_QUICK;
+  if (c.kind !== 'КоАП') return civ;
   const f = decisionField(c, h);
   return f === 'apDecisionDate' ? KOAP_QUICK.ap : (f === 'csDecisionDate' || f === 'cs2DecisionDate') ? KOAP_QUICK.cs : KOAP_QUICK.i1;
 }
@@ -17911,8 +17919,11 @@ async function saveHearingForm(id) {
   if (r.obj.status === 'Назначено' && await formBusy('hearing', r.obj, 'hf-busy', id)) return;
   try { await put('hearings', r.obj); const c = caseOfRec(r.obj); if (c) addCaseHistoryEvent(c, id ? 'hearing_upd' : 'hearing', '', (id ? 'Заседание изменено: ' : 'Заседание добавлено: ') + fmtDate(r.obj.date) + (r.obj.time ? ' ' + r.obj.time : '') + (r.obj.status !== 'Назначено' ? ' · ' + r.obj.status : ''), 'auto'); }
   catch (e) { logErr('form:hearing', e); fErr((e && e.message) || 'Не удалось сохранить'); return; }
-  toast(id ? 'Заседание сохранено' : 'Заседание добавлено'); formAfterSave(r.obj.caseNum);
+  // сборка 348 (O-258, A346-L6): дата прошла, а заседание «Назначено» — в сообщении кнопка «Записать итог» (лист «После заседания»)
+  const past = hearingPastPlanned(r.obj, todayISO());
+  toast((id ? 'Заседание сохранено' : 'Заседание добавлено') + (past ? '. Дата уже прошла — запишите итог' : ''), false, past ? { label: 'Записать итог', run: () => openAfterHearing(r.obj.id) } : undefined); formAfterSave(r.obj.caseNum);
 }
+function hearingPastPlanned(h, today) { return !!h && h.status === 'Назначено' && /^\d{4}-\d{2}-\d{2}$/.test(String(h.date || '')) && h.date < today; }
 // ── встреча (этап 2б) — поля и правила v310: дата и «с кем» обязательны, длительность по умолчанию 30 минут ──
 async function openMeetingForm(id, presetCaseNum) {
   const prev = id ? await getOne('meetings', id) : null; if (id && !prev) { toast('Встреча не найдена', true); return; }
@@ -17957,6 +17968,20 @@ function afterHearingModel(h, v) {
   const caseUpd = v.decision && v.caseObj ? decisionDateModel(v.caseObj, h.date, h) : null;
   // сборка 311 (O-195): быстрый итог «Заочное решение» — отметка в деле; сроки — от вручения копии ответчику (next/acts.js, nxZaochRules)
   if (caseUpd && !caseUpd.kept && v.zaoch && caseUpd.field === 'i1DecisionDate') caseUpd.obj = { ...caseUpd.obj, i1Zaoch: 'Да' };
+  // сборка 348 (O-258, A346-L4, решение Р-3): итог заседания первой инстанции — дело без стадии получает «Первую инстанцию», «Новое» —
+  // «В работе», сразу, с «Отменить» в сообщении. Уголовное дело на следствии («Досудебная») — только при акте суда: заседание о мере
+  // пресечения стадию не меняет. Стадия выше, отменённое заседание, завершённое дело — не трогаются
+  let stageCase = null, stageSnap = null;
+  const sc = caseUpd && !caseUpd.kept ? caseUpd.obj : v.caseObj;
+  const first = sc && ['i1DecisionDate', 'crimVerdictDate', 'koapDate'].includes(decisionField(sc, h));
+  if (first && what !== 'cancelled' && sc.status !== 'Завершено' && !sc.archived) {
+    const rank = { '': 0, 'Досудебная': 0 }[sc.stage || ''], up = rank === 0 && (sc.kind !== 'Уголовное' || !sc.stage || !!v.decision), st = !sc.status || sc.status === 'Новое';
+    if (up || (st && sc.stage === 'Первая инстанция')) {
+      stageSnap = { stage: sc.stage, status: sc.status };
+      stageCase = { ...sc, stage: up ? 'Первая инстанция' : sc.stage, status: st ? 'В работе' : sc.status };
+      if (caseUpd && !caseUpd.kept) caseUpd.obj = stageCase;
+    }
+  }
   delete upd.autoDone; upd.afterNextId = h.afterNextId || uid('С'); upd.afterTaskId = h.afterTaskId || uid('З');
   const next = v.next ? { id: upd.afterNextId, caseId: h.caseId, caseNum: h.caseNum, date: v.next, time: v.nextTime || h.time || '', court: h.court || '', judge: h.judge || '', room: h.room || '', status: 'Назначено', note: what === 'postponed' ? 'после отложения от ' + fmtDate(h.date) : '' } : null;
   // п. 2.2 (03.10.2026): заседание этого дела на ту же дату уже есть (мониторинг, прежняя программа, ручная запись) — новое не создаётся
@@ -17971,10 +17996,11 @@ function afterHearingModel(h, v) {
   // сборка 273 (U7): подпись даты акта по виду дела; без помощника (функция вырезана отдельно) — прежняя таблица
   const dfl = u => (typeof decisionFieldLabel === 'function' ? decisionFieldLabel(u.obj, u.field) : DECISION_FIELD_LABEL[u.field]);
   if (caseUpd) preview.push(caseUpd.kept ? `В деле уже есть ${dfl(caseUpd)} ${fmtDate(caseUpd.obj[caseUpd.field])} — не меняется` : `В деле: ${dfl(caseUpd)} ${fmtDate(h.date)} — ${caseUpd.obj.i1Zaoch && v.zaoch ? 'решение заочное: сроки обжалования — от вручения копии ответчику (ст. 237 ГПК РФ); дату вручения укажите в деле, вкладка «Заочное решение»' : 'сроки обжалования посчитаются от неё'}`);
+  if (stageCase) preview.push(`Дело: ${[stageCase.stage !== stageSnap.stage ? 'стадия «' + stageCase.stage + '»' : '', stageCase.status !== stageSnap.status ? 'статус «' + stageCase.status + '»' : ''].filter(Boolean).join(', ')} — вернуть прежнее можно кнопкой «Отменить» в сообщении`);
   if (nextRec) preview.push(dupH ? `Заседание ${fmtDate(nextRec.date)}${nextRec.time ? ' в ' + nextRec.time : ''} уже есть в деле — второе не создаётся` : `Новое заседание ${fmtDate(nextRec.date)}${nextRec.time ? ' в ' + nextRec.time : ''}`);
   if (task) preview.push(`Задача «${task.title}»${task.due ? ' до ' + fmtDate(task.due) : ' без срока'}`);
   else if (dupT) preview.push(`Задача «${dupT.title}» уже есть и не выполнена — вторая не создаётся`);
-  return { hearing: upd, next: nextRec, nextDup: !!dupH, task, taskDup: dupT || null, preview, log: log + (caseUpd ? '; ' + dfl(caseUpd) + ' ' + fmtDate(h.date) : ''), what, caseUpd };
+  return { hearing: upd, next: nextRec, nextDup: !!dupH, task, taskDup: dupT || null, preview, log: log + (caseUpd ? '; ' + dfl(caseUpd) + ' ' + fmtDate(h.date) : ''), what, caseUpd, stageCase, stageSnap };
 }
 // дата решения по виду дела: приговор — crimVerdictDate, КоАП — koapDate, иначе i1DecisionDate; уже указанная другая дата не перезаписывается
 const DECISION_FIELD_LABEL = { i1DecisionDate: 'дата решения', apDecisionDate: 'дата апелляционного определения', csDecisionDate: 'дата кассационного определения', cs2DecisionDate: 'дата определения Верховного Суда', crimVerdictDate: 'дата приговора', koapDate: 'дата постановления' };
@@ -18011,7 +18037,7 @@ async function openAfterHearing(id, preset) {
       ${fSelect('ah-participation', 'Моё участие', h.participation || (h.attended === true ? 'Участвую лично' : ''), HEARING_PARTICIPATION, true)}
       <label class="check" style="grid-column:1/-1"><input type="checkbox" id="ah-decision"${preset === 'decision' ? ' checked' : ''}><span>Вынесен итоговый акт — записать в дело: ${esc(decisionFieldLabel(c, decisionField(c, h)))} (${esc(fmtDate(h.date))}) и рассчитать сроки обжалования</span></label>
       ${fInput('ah-next', 'Следующее заседание', '', 'type="date"')}${fInput('ah-next-time', 'Время', h.time || '', 'type="time"')}
-      ${wide(fInput('ah-task', 'Задача после заседания', '', 'autocomplete="off" placeholder="получить протокол, подготовить письменные пояснения"'))}
+      ${wide(fInput('ah-task', 'Задача после заседания', '', 'autocomplete="off" placeholder="подготовить письменные пояснения"'))}
       ${fInput('ah-task-due', 'Срок задачи', '', 'type="date"')}
     </div>
     <div class="info-box" id="ah-preview" aria-live="polite"></div>
@@ -18028,9 +18054,16 @@ function ahValues() { return { what: (document.querySelector('#ah-what button[ar
 function ahPreview() {
   const el = document.getElementById('ah-preview'); if (!el || !AH_CTX) return;
   const r = afterHearingModel(AH_CTX.h, { ...ahValues(), caseObj: AH_CTX.caseObj, hearings: AH_CTX.hearings, tasks: AH_CTX.tasks });
+  ahFinalToggle();
   el.innerHTML = r.error ? esc(r.error) : '<b>Будет записано:</b><ul style="margin:6px 0 0 18px;padding:0">' + r.preview.map(x => `<li>${esc(x)}</li>`).join('') + '</ul>';
 }
-function ahQuick(i) { const q = (AH_QUICK || HEARING_QUICK)[i]; if (!q) return; const r = document.getElementById('ah-result'); if (r) r.value = q[2]; const d = document.getElementById('ah-decision'); if (d) { d.checked = !!q[3]; d.dataset.zaoch = q[4] === 'zaoch' ? '1' : ''; } const w = document.querySelector('#ah-what button[data-v="' + q[0] + '"]'); if (w) ahPick(w); }
+function ahQuick(i) { const q = (AH_QUICK || HEARING_QUICK)[i]; if (!q) return; const r = document.getElementById('ah-result'); if (r) r.value = q[2]; const d = document.getElementById('ah-decision'); if (d) { d.checked = !!q[3]; d.dataset.zaoch = q[4] === 'zaoch' ? '1' : ''; } const w = document.querySelector('#ah-what button[data-v="' + q[0] + '"]'); if (w) ahPick(w); ahPreview(); }
+// сборка 348 (O-258, A346-L7): вынесен итоговый акт — поля «Следующее заседание» и «Время» прячутся, пока пусты (заполненные остаются);
+// снят — снова видны
+function ahFinalToggle() {
+  const d = document.getElementById('ah-decision'), fin = !!(d && d.checked);
+  ['ah-next', 'ah-next-time'].forEach(id => { const el = document.getElementById(id), box = el && el.closest ? el.closest('.field') || el.parentElement : null; if (box) box.hidden = fin && !String(el.value || '').trim() || (fin && id === 'ah-next-time' && !fv('ah-next')); });
+}
 function ahPick(btn) { btn.parentElement.querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', String(b === btn))); }
 async function afterHearingSave(id) {
   const h = await getOne('hearings', id); if (!h) { toast('Заседание не найдено', true); return; }
@@ -18043,10 +18076,14 @@ async function afterHearingSave(id) {
     if (r.next) { const prev = await getOne('hearings', r.next.id); await put('hearings', { ...(prev || { createdAt: Date.now() }), ...r.next }); made.push((r.nextDup ? 'заседание ' + fmtDate(r.next.date) + ' уже было — дополнено' : 'заседание ' + fmtDate(r.next.date))); }
     if (r.task) { const prev = await getOne('tasks', r.task.id); await put('tasks', { ...(prev || { createdAt: Date.now(), done: false }), ...r.task }); made.push('задача'); }
     const c = caseOfRec(h); if (c) addCaseHistoryEvent(c, 'hearing_upd', '', r.log, 'auto');
+    // сборка 348 (O-258, L4): стадия и статус — в журнал дела; без новой даты акта дело пишется отдельно
+    if (r.stageCase) { if (r.stageCase.stage !== r.stageSnap.stage) addCaseHistoryEvent(r.stageCase, 'stage', r.stageSnap.stage || '', r.stageCase.stage, 'auto'); if (r.stageCase.status !== r.stageSnap.status) addCaseHistoryEvent(r.stageCase, 'status', r.stageSnap.status || '', r.stageCase.status, 'auto'); }
+    if (r.stageCase && !(r.caseUpd && !r.caseUpd.kept)) { await put('cases', r.stageCase); await refreshCasesCache(); }
     if (r.caseUpd && !r.caseUpd.kept) { const upd = r.caseUpd.obj; const msgs = nextActDeadlines(upd, caseObj); if (msgs.length) addCaseHistoryEvent(upd, 'deadline', '', msgs.join(' | '), 'auto'); await put('cases', upd); await refreshCasesCache(); made.push(decisionFieldLabel(r.caseUpd.obj, r.caseUpd.field) + ' ' + fmtDate(h.date) + (msgs.length ? ' и сроки: ' + msgs.join('; ').slice(0, 160) : '')); }
   } catch (e) { logErr('form:after', e); fErr((e && e.message) || 'Не удалось записать'); return; }
   const kept = r.caseUpd && r.caseUpd.kept ? ' В деле уже указана другая ' + decisionFieldLabel(r.caseUpd.obj, r.caseUpd.field) + ' (' + fmtDate(r.caseUpd.obj[r.caseUpd.field]) + ') — она сохранена, поправьте в форме дела.' : '';
-  toast('Записано' + (made.length ? ': ' + made.join(', ') : '') + '.' + kept, !!kept); formAfterSave(h.caseNum);
+  const sc = r.stageCase, stg = sc ? ' Дело: ' + [sc.stage !== r.stageSnap.stage ? 'стадия «' + (typeof caseStageLabel === 'function' ? caseStageLabel(sc.kind, sc.stage) : sc.stage) + '»' : '', sc.status !== r.stageSnap.status ? 'статус «' + sc.status + '»' : ''].filter(Boolean).join(', ') + '.' : '';
+  toast('Записано' + (made.length ? ': ' + made.join(', ') : '') + '.' + stg + kept, !!kept, sc && typeof caseStageUndo === 'function' ? { label: 'Отменить', run: () => caseStageUndo(sc.id, r.stageSnap, sc.stage, { stage: sc.stage, status: sc.status }) } : undefined); formAfterSave(h.caseNum);
 }
 // После сохранения: вернуться к карточке дела, если она была открыта, иначе закрыть лист и перерисовать экран
 function formAfterSave(caseNum) {
@@ -18480,8 +18517,10 @@ const dlKey = (dl, i) => (dl && dl.id) ? dl.id : 'i:' + i;
 // Паспорт срока — строки для карточки и листа. rulesVer — текущая версия правил (RULES_VER), today — ISO
 function dlPassport(dl, rulesVer, today) {
   const rows = [], k = today && dl.date ? todayDayDiff(dl.date, today) : null;
-  rows.push(['Состояние', dl.done ? dlDoneLabel(dl) + (dl.doneAt ? ' ' + fmtDate(dl.doneAt) : '') : k === null ? '' : k < 0 ? 'просрочен на ' + (-k) + ' ' + plural(-k, 'день', 'дня', 'дней') : k === 0 ? 'сегодня' : 'через ' + k + ' ' + plural(k, 'день', 'дня', 'дней')]);
-  rows.push(['Вид', dlIsControl(dl) ? 'внутренний контроль (рабочий план)' : 'процессуальный — требует основания и подтверждения']);
+  // сборка 348 (O-258, A346-L2): контрольный срок — дата, с которой можно действовать; после неё он не просрочен
+  const ctl = dlIsControl(dl);
+  rows.push(['Состояние', dl.done ? dlDoneLabel(dl) + (dl.doneAt ? ' ' + fmtDate(dl.doneAt) : '') : k === null ? '' : ctl && k !== 0 ? (k < 0 ? 'можно действовать с ' : 'можно будет действовать с ') + fmtDate(dl.date) : k < 0 ? 'просрочен на ' + (-k) + ' ' + plural(-k, 'день', 'дня', 'дней') : k === 0 ? 'сегодня' : 'через ' + k + ' ' + plural(k, 'день', 'дня', 'дней')]);
+  rows.push(['Вид', ctl ? (dl.kind === 'control' ? 'напоминание — дата, с которой можно действовать' : 'внутренний контроль (рабочий план)') : 'процессуальный — требует основания и подтверждения']);
   if (dl.baseEv || dl.baseDate) rows.push(['Основание', [dl.baseEv, dl.baseDate ? fmtDate(dl.baseDate) : ''].filter(Boolean).join(' · ')]);
   if (dl.norm) rows.push(['Норма', dl.norm]);
   if (dl.calc) rows.push(['Расчёт', dl.calc]);
@@ -18616,7 +18655,7 @@ async function openDeadlineSheet(caseId, key) {
   const rows = dlPassport(dl, NEXT_RULES_VER, today).map(([a, b]) => `<div><span class="muted">${esc(a)}</span><span>${esc(b)}</span></div>`).join('');
   // сборка 274 (O-165): шапка дела как в карточке — суд, судья, номер дела в суде (screens/cases.js)
   const body = `${typeof caseHeadHtml === 'function' ? caseHeadHtml(c) : esc([c.number, c.client].filter(Boolean).join(' · '))}
-    <div class="dl-date ${dl.done ? 'done' : k !== null && k < 0 ? 'overdue' : ''}">${esc(dl.date ? fmtDate(dl.date) : '—')}</div>
+    <div class="dl-date ${dl.done ? 'done' : k !== null && k < 0 && !dlIsControl(dl) ? 'overdue' : ''}">${esc(dl.date ? fmtDate(dl.date) : '—')}</div>
     <div class="task-badges">${unconfirmed ? badge('Требует проверки', 'warn') : ''}${dl.srcCheck && !dl.done ? badge('На сайте суда иная дата', 'bad') : ''}${dl.sideCheck && !dl.done ? badge('Сторона жалобы изменена', 'bad') : ''}${dl.rebindCheck && !dl.done ? badge('Жалоба отнесена к другому рассмотрению', 'bad') : ''}${dl.autoKey ? badge('Рассчитан автоматически', 'accent') : ''}${dl.done ? (dlDoneWhy(dl) ? badge(dlDoneLabel(dl).replace(/^./, s => s.toUpperCase()), 'warn') : badge('Выполнен', 'good')) : ''}</div>
     ${dl.srcCheck && dl.srcDate && !dl.done ? `<div class="info-box warning">На сайте суда срок устранения недостатков — до ${esc(fmtDate(dl.srcDate))}, у вас подтверждено до ${esc(fmtDate(dl.date))}. Подтверждённая дата не заменена: проверьте по определению суда.<div class="form-actions" style="margin-top:8px">${btn('Принять дату суда', `dlAcceptSrc('${jsq(caseId)}', '${jsq(dl.id || key)}')`, 'primary small-btn', 'check')}${btn('Оставить мою', `dlKeepMine('${jsq(caseId)}', '${jsq(dl.id || key)}')`, 'small-btn', 'x')}</div></div>` : ''}
     ${dl.sideCheck && !dl.done ? `<div class="info-box warning">Сторона жалобы, по которой ставился этот срок, изменена, а срок подтверждён вами — программа его не сняла. Решите, нужен ли он.<div class="form-actions" style="margin-top:8px">${btn('Проверено — оставить срок', `dlSideKeep('${jsq(caseId)}', '${jsq(dl.id || key)}')`, 'primary small-btn', 'check')}${btn('Снять срок', `dlSideDrop('${jsq(caseId)}', '${jsq(dl.id || key)}')`, 'small-btn', 'x')}</div></div>` : ''}
@@ -19779,7 +19818,8 @@ function todayModel(d, now, hidden) {
     const key = 'd:' + c.id + ':' + (dl.id || dl.title), base = { key, kind: 'deadline', date: dl.date, title: dl.title || 'Срок', sub: caseTitle(c), head: caseHead(c), caseId: c.id, dlId: dl.id || '', dlTitle: dl.title || '', fuse: typeof dlFuse === 'function' ? dlFuse(dl, today) : null };
     const unconfirmed = !dl.confirmedAt && !!dl.autoKey;
     // сборка 226: контрольный срок («можно действовать с», сборка 221, Д-21) после своей даты не просрочен — напоминание с «Выполнено»
-    if (k < 0 && dl.kind === 'control') imp.push({ ...base, pr: 2, when: 'Можно с ' + fmtDate(dl.date), done: true, badges: [['Напоминание', 'accent']] });
+    // сборка 348 (O-258): признак — dlIsControl (ui/deadlines.js), он учитывает и прежний «рабочий план» (source 'workflow' без вида)
+    if (k < 0 && (typeof dlIsControl === 'function' ? dlIsControl(dl) : dl.kind === 'control')) imp.push({ ...base, pr: 2, when: 'Можно с ' + fmtDate(dl.date), done: true, badges: [['Напоминание', 'accent']] });
     else if (k < 0) imp.push({ ...base, pr: 0, when: 'Просрочен ' + ago(k), overdue: true, done: true, badges: unconfirmed ? [['Срок не подтверждён', 'warn']] : [] });
     else if (k <= 2 && unconfirmed) imp.push({ ...base, pr: 1, when: todayDayLabel(dl.date, today), badges: [['Срок требует проверки', 'warn']] });
     else if (k <= 1) imp.push({ ...base, pr: 2, when: todayDayLabel(dl.date, today), badges: [['Процессуальный срок', 'accent']] });
@@ -20493,8 +20533,10 @@ function casesModel(cases, opts, now) {
   const rows = cases.filter(c => pass(c) && extra(c) && hit(c)).map(c => {
     const k = due(c) ? todayDayDiff(due(c), today) : null;
     const dl = (c.deadlines || []).filter(d => d && !d.done && d.date).sort((a, b) => a.date.localeCompare(b.date))[0] || null;
+    // сборка 348 (O-258, A346-L2): контрольный срок («можно с …», ui/deadlines.js dlIsControl) после своей даты не просрочен — since
+    const dlPast = dl ? todayDayDiff(dl.date, today) < 0 : false, dlCtl = dl ? casesDlIsControl(dl) : false;
     return { c, overdue: k !== null && k < 0 && c.status !== 'Завершено', dueLabel: k === null ? '' : (k < 0 ? 'Просрочено ' + (-k) + ' ' + plural(-k, 'день', 'дня', 'дней') : todayDayLabel(due(c), today)),
-      nextDeadline: dl ? { title: dl.title || 'Срок', date: dl.date, overdue: todayDayDiff(dl.date, today) < 0, unconfirmed: !!dl.autoKey && !dl.confirmedAt } : null };
+      nextDeadline: dl ? { title: dl.title || 'Срок', date: dl.date, overdue: dlPast && !dlCtl, since: dlPast && dlCtl, unconfirmed: !dlCtl && !!dl.autoKey && !dl.confirmedAt } : null };
   });
   rows.sort((a, b) => (b.overdue - a.overdue) || ((due(a.c) || '9999') .localeCompare(due(b.c) || '9999')) || String(a.c.number || '').localeCompare(String(b.c.number || ''), 'ru', { numeric: true }));
   const colOf = c => c.status === 'Завершено' ? 'Завершено' : (CASE_STAGES_NEXT.includes(c.stage) ? c.stage : '__none');
@@ -20508,6 +20550,25 @@ const casesFacetTrim = v => String(v || '').replace(/\s+/g, ' ').trim();
 // сборка 330 (O-218): суд апелляции из формы дела — apCourt («Апелляционный суд»), courtApp — прежняя программа и мониторинг; жалоба по КоАП —
 // koapAppealTo; набор полей — как в справочнике судов (ui/courts.js); повтор одного суда в двух полях убирает casesFacetHit/uniq
 function casesCourtsOf(c) { return [...new Set([c.court, c.apCourt, c.courtApp, c.courtCass, c.koapAppealTo].map(casesFacetTrim).filter(Boolean))]; }
+// сборка 348 (O-258, A346-L3): суд и № дела в строке списка, в таблице и в сортировке по суду — той инстанции, где дело сейчас (как в шапке
+// карточки: caseHeadCourtName, caseHeadNoModel); у КоАП на жалобе — «Куда подана жалоба»; суда этой инстанции нет — прежний, первой инстанции
+// short — строка списка: только суд, номер уголовного дела — когда суда нет (как прежде)
+function casesCourtText(c, short) {
+  c = c || {}; const t = v => casesFacetTrim(v);
+  let name = t(caseHeadCourtName(c)), no = name ? t(caseHeadNoModel(c).no) : '';
+  if (!name && c.kind === 'КоАП' && hearingStageOf({}, c) === 'Апелляция') name = t(c.koapAppealTo);
+  if (!name) { name = t(c.court); no = t(c.courtNo); }
+  if (short) return name || caseCrimNoText(c);
+  return [name, no, caseCrimNoText(c)].filter(Boolean).join(' · ');
+}
+// сборка 348 (O-258, A346-L2): контрольный срок — тот же признак, что в паспорте срока (ui/deadlines.js), и прежний «рабочий план»
+function casesDlIsControl(dl) { return typeof dlIsControl === 'function' ? dlIsControl(dl) : !!dl && (dl.kind === 'control' || (!dl.kind && dl.source === 'workflow')); }
+// плашка ближайшего срока в строке дела: [текст, оттенок]; контрольный срок после своей даты — «можно с …», без «просрочен» и красного
+function casesDlBadge(nd) {
+  if (!nd) return null;
+  if (nd.overdue) return ['Срок просрочен: ' + nd.title + ' · ' + fmtDate(nd.date), 'bad'];
+  return ['Срок: ' + nd.title + ' · ' + (nd.since ? 'можно с ' : '') + fmtDate(nd.date), nd.since ? 'accent' : nd.unconfirmed ? 'warn' : 'accent'];
+}
 function casesJudgesOf(c) { return [c.judge, c.judgeApp, c.judgeCass].map(casesFacetTrim).filter(Boolean); }
 function casesFacetHit(c, o) {
   o = o || {};
@@ -20542,7 +20603,10 @@ function caseCardModel(c, d, now) {
   // 15.10.2026 (этапы работ, screens/finance.js): отработано по выполненным этапам и неотработанный аванс — по счетам дела
   const stg = typeof finUnworkedOf === 'function' ? finance.filter(f => !f._deleted && !f.pending) : [];
   fin.worked = Math.round(stg.reduce((a, f) => a + finWorkedOf(f), 0) * 100) / 100; fin.unworked = Math.round(stg.reduce((a, f) => a + finUnworkedOf(f), 0) * 100) / 100; fin.staged = stg.some(f => finStagesOf(f).length > 0);
-  const deadlines = (c.deadlines || []).map((x, i) => [x, i]).filter(([x]) => x && x.date).map(([x, i]) => { const k = todayDayDiff(x.date, today); return { ...x, key: x.id || 'i:' + i, state: x.done ? 'done' : (k < 0 ? 'overdue' : 'open'), unconfirmed: !x.done && !!x.autoKey && !x.confirmedAt, when: k === null ? '' : (k < 0 ? (-k) + ' ' + plural(-k, 'день', 'дня', 'дней') + ' назад' : todayDayLabel(x.date, today)) }; })
+  // сборка 348 (O-258, L2): контрольный срок после своей даты — состояние since («можно действовать с …»), не overdue
+  const deadlines = (c.deadlines || []).map((x, i) => [x, i]).filter(([x]) => x && x.date).map(([x, i]) => { const k = todayDayDiff(x.date, today);
+    const ctl = casesDlIsControl(x), past = k !== null && k < 0;
+    return { ...x, key: x.id || 'i:' + i, state: x.done ? 'done' : (past ? (ctl ? 'since' : 'overdue') : 'open'), unconfirmed: !x.done && !ctl && !!x.autoKey && !x.confirmedAt, when: k === null ? '' : (past ? (ctl ? 'можно действовать' : (-k) + ' ' + plural(-k, 'день', 'дня', 'дней') + ' назад') : todayDayLabel(x.date, today)) }; })
     .sort((a, b) => (a.state === 'done') - (b.state === 'done') || a.date.localeCompare(b.date));
   const docs = (d.documents || []).filter(mine).length;
   const nextK = c.nextActionDue ? todayDayDiff(c.nextActionDue, today) : null;
@@ -20572,11 +20636,12 @@ function casesTableCells(r, hs, today, statusCls, vals) {
   const c = r.c, { nh, judge } = vals || casesRowVals(r, hs, today);
   return {
     number: `<td class="num">${esc(c.number || '')}</td>`, client: `<td>${esc((typeof caseClientText === 'function' ? caseClientText(c) : c.client) || '')}</td>`, subject: `<td class="txt"><div class="clamp2" title="${esc(c.subject || '')}">${esc(c.subject || '')}</div></td>`,
-    kindStage: `<td>${esc([c.kind, caseStageText(c)].filter(Boolean).join(' · '))}</td>`, court: `<td>${esc([c.court, c.courtNo, caseCrimNoText(c)].filter(Boolean).join(' · '))}</td>`,
+    kindStage: `<td>${esc([c.kind, caseStageText(c)].filter(Boolean).join(' · '))}</td>`, court: `<td>${esc(casesCourtText(c))}</td>`,
     judge: `<td>${esc(judge)}</td>`,
     hearing: `<td>${nh ? `<span class="task-when nw">${esc(fmtDate(nh.date))}${nh.time ? ' ' + esc(nh.time) : ''}</span>${nh.room ? ' · зал ' + esc(nh.room) : ''}` : ''}</td>`,
     // сборка 281 (A277-D4): текст ячейки — не больше двух строк с многоточием, целиком — в подсказке; слова без переносов по слогам
-    deadline: `<td class="txt">${r.nextDeadline ? `<div class="clamp2" title="${esc(fmtDate(r.nextDeadline.date) + ' ' + r.nextDeadline.title)}"><span class="task-when nw${r.nextDeadline.overdue ? ' overdue' : ''}">${esc(fmtDate(r.nextDeadline.date))}</span> ${esc(r.nextDeadline.title)}</div>` : ''}</td>`,
+    // сборка 348 (O-258, L2): контрольный срок после своей даты — «можно с …», не красный
+    deadline: `<td class="txt">${r.nextDeadline ? `<div class="clamp2" title="${esc((r.nextDeadline.since ? 'можно с ' : '') + fmtDate(r.nextDeadline.date) + ' ' + r.nextDeadline.title)}"><span class="task-when nw${r.nextDeadline.overdue ? ' overdue' : ''}">${esc((r.nextDeadline.since ? 'можно с ' : '') + fmtDate(r.nextDeadline.date))}</span> ${esc(r.nextDeadline.title)}</div>` : ''}</td>`,
     next: `<td class="txt">${c.nextAction ? `<div class="clamp2" title="${esc(c.nextAction)}"><span class="task-when nw${r.overdue ? ' overdue' : ''}">${esc(r.dueLabel || '')}</span> ${esc(c.nextAction)}</div>` : ''}</td>`,
     status: `<td class="st">${badge(c.status || '', statusCls(c.status))}</td>`,
   };
@@ -20590,7 +20655,7 @@ function casesSortVal(r, k, v) {
   if (k === 'client') return t((typeof caseClientText === 'function' ? caseClientText(c) : c.client));
   if (k === 'subject') return t(c.subject);
   if (k === 'kindStage') return [c.kind, caseStageText(c)].map(t).filter(Boolean).join(' · ');
-  if (k === 'court') return [c.court, c.courtNo, caseCrimNoText(c)].map(t).filter(Boolean).join(' · ');
+  if (k === 'court') return casesCourtText(c);
   if (k === 'judge') return t(v && v.judge);
   if (k === 'hearing') return v && v.nh ? v.nh.date + ' ' + (v.nh.time || '99:99') : '';
   if (k === 'deadline') return r.nextDeadline ? r.nextDeadline.date : '';
@@ -20663,9 +20728,10 @@ SCREENS.cases = async function () {
   const chips = CASE_FILTERS.map(([k, t]) => `<button type="button" class="chip" aria-pressed="${p.status === k}" onclick="casesSet('status','${k}')">${esc(t)} <span class="chip-n">${m.counts[k] || 0}</span></button>`).join('');
   const views = [['list', 'Список', 'list-checks'], ['table', 'Таблица', 'table-2'], ['board', 'Доска', 'columns-3']].map(([k, t, i]) => `<button type="button" class="button small-btn" aria-pressed="${p.view === k}" onclick="casesSet('view','${k}')">${icon(i, 'icon-sm')}${esc(t)}</button>`).join('');
   // сборка 345 (O-244): в строке дела — ответственный, если он не владелец
-  const meta = r => [r.c.kind, caseStageText(r.c), r.c.court || caseCrimNoText(r.c), typeof caseRespOf === 'function' && respOn([r.c]) && caseRespOf(r.c) ? 'ведёт ' + caseRespOf(r.c) : ''].filter(Boolean).join(' · ');
+  // сборка 348 (O-258, L3): суд — той инстанции, где дело сейчас
+  const meta = r => [r.c.kind, caseStageText(r.c), casesCourtText(r.c, true),typeof caseRespOf === 'function' && respOn([r.c]) && caseRespOf(r.c) ? 'ведёт ' + caseRespOf(r.c) : ''].filter(Boolean).join(' · ');
   const nextLine = r => r.c.nextAction ? `<div class="task-sub"><span class="task-when${r.overdue ? ' overdue' : ''}">${esc(r.dueLabel || 'без даты')}</span> · ${esc(r.c.nextAction)}</div>` : '';
-  const dlBadge = r => r.nextDeadline ? badge((r.nextDeadline.overdue ? 'Срок просрочен: ' : 'Срок: ') + r.nextDeadline.title + ' · ' + fmtDate(r.nextDeadline.date), r.nextDeadline.overdue ? 'bad' : (r.nextDeadline.unconfirmed ? 'warn' : 'accent')) : '';
+  const dlBadge = r => { const b = casesDlBadge(r.nextDeadline); return b ? badge(b[0], b[1]) : ''; };
   const listRow = r => `<button type="button" class="case-row" onclick="openCaseSheet('${jsq(r.c.id)}')"><div class="grow"><div class="task-title">${esc([r.c.number, (typeof caseClientText === 'function' ? caseClientText(r.c) : r.c.client)].filter(Boolean).join(' · ') || 'Без номера')}</div>${r.c.subject ? `<div class="task-sub">${esc(r.c.subject)}</div>` : ''}<div class="task-sub">${esc(meta(r))}</div>${nextLine(r)}<div class="task-badges">${badge(r.c.status || 'Без статуса', statusCls(r.c.status))}${dlBadge(r)}</div></div>${icon('chevron-right')}</button>`;
   const empty = emptyState('briefcase-business', m.total ? 'По этому фильтру дел нет' : 'Дел пока нет', m.total ? ((p.kind || p.court || p.judge) ? 'Измените фильтр или запрос — выбраны вид дела, суд или судья; «Сбросить фильтры» покажет все.' : rc && rc.flt ? 'Выбран ответственный — «Все сотрудники» в строке «Ответственный» покажет все дела.' : 'Измените фильтр или запрос.') : 'Данные загружаются с личного сервера через лист «Синхронизация». Первое дело можно завести прямо сейчас.', m.total ? '' : btn('Новое дело', 'openCaseForm()', 'primary', 'plus'));
   let body;
@@ -20865,7 +20931,7 @@ function caseNearHtml(c, m, cHead) {
   // сборка 268 (O-158): ближайший невыполненный срок дела — строкой рядом с заседанием (порядок — по дате); нажатие открывает срок
   const dls = (m && Array.isArray(m.deadlines) ? m.deadlines : []).filter(x => x && x.date && x.state !== 'done').sort((p, q) => p.date.localeCompare(q.date)), dl = dls[0] || null;
   const dlMore = dl ? dls.filter(x => x.date === dl.date).length - 1 : 0;
-  const dlRow = dl ? `<button type="button" class="case-next case-dl${dl.state === 'overdue' ? ' overdue' : ''}" id="case-near-dl" onclick="openDeadlineSheet('${id}', '${jsq(dl.key)}')">${icon('clock-3')}<span><b>${esc(dl.title || 'Срок')}</b><small>${dl.state === 'overdue' ? 'Срок просрочен' : 'Срок'} ${esc(fmtDate(dl.date))}${dl.when ? ' · ' + esc(String(dl.when).toLowerCase()) : ''}${dl.unconfirmed ? ' · требует проверки' : ''}${dlMore > 0 ? ' · и ещё ' + dlMore + ' в этот день' : ''}</small></span>${icon('chevron-right', 'icon-sm')}</button>` : '';
+  const dlRow = dl ? `<button type="button" class="case-next case-dl${dl.state === 'overdue' ? ' overdue' : ''}" id="case-near-dl" onclick="openDeadlineSheet('${id}', '${jsq(dl.key)}')">${icon('clock-3')}<span><b>${esc(dl.title || 'Срок')}</b><small>${dl.state === 'overdue' ? 'Срок просрочен' : dl.state === 'since' ? 'Можно действовать с' : 'Срок'} ${esc(fmtDate(dl.date))}${dl.when && dl.state !== 'since' ? ' · ' + esc(String(dl.when).toLowerCase()) : ''}${dl.unconfirmed ? ' · требует проверки' : ''}${dlMore > 0 ? ' · и ещё ' + dlMore + ' в этот день' : ''}</small></span>${icon('chevron-right', 'icon-sm')}</button>` : '';
   const dlFirst = dl && (!nx || dl.date < nx.date);
   const empty = !next && !dl && !step && !form ? '<p class="small muted case-near-empty">Ближайших заседаний, сроков и следующего шага нет.</p>' : '';
   return `<section class="case-near" id="case-near" aria-label="Ближайшее"><div class="case-near-title">Ближайшее</div>${dlFirst ? dlRow + next : next + dlRow}${step}${form}${empty}${main ? `<div class="actions case-near-acts">${main}</div>` : ''}</section>`;
@@ -21100,8 +21166,10 @@ function caseFeedModel(c, d, journal, now) {
   (c.deadlines || []).forEach((dl, i) => { if (!dl || !dl.date) return; const k = todayDayDiff(dl.date, today); if (k === null) return;
     // «фитиль»: доля прошедшего времени от даты основания (паспорт срока) или создания до срока
     const fuse = typeof dlFuse === 'function' ? dlFuse(dl, today) : null;
+    // сборка 348 (O-258, A346-L2): контрольный срок («можно с …») после своей даты не просрочен и не красный
+    const ctl = typeof dlIsControl === 'function' ? dlIsControl(dl) : dl.kind === 'control';
     push({ matter: mk([dl.title, dl.note, dl.baseEv].join(' ')), key: 'd:' + (dl.id || i), date: dl.date, time: '', group: 'court', icon: 'clock-3', title: 'Срок · ' + (dl.title || 'срок'),
-      sub: dl.done ? 'выполнен' : k < 0 ? 'просрочен на ' + days(-k) : k === 0 ? 'сегодня' : 'осталось ' + days(k), state: dl.done ? 'done' : (k <= 0 ? 'bad' : k <= 3 ? 'warn' : ''), fuse,
+      sub: dl.done ? 'выполнен' : ctl && k !== 0 ? 'можно действовать с ' + fmtDate(dl.date) : k < 0 ? 'просрочен на ' + days(-k) : k === 0 ? 'сегодня' : 'осталось ' + days(k), state: dl.done ? 'done' : ctl ? (k === 0 ? 'warn' : '') : (k <= 0 ? 'bad' : k <= 3 ? 'warn' : ''), fuse,
       open: `openDeadlineSheet('${jsq(c.id)}', '${jsq(dl.id || ('i:' + i))}')` }); });
   // 04.10.2026: одно событие суда — одной строкой (sync/monitor.js, monEvFeedList)
   // сборка 246 (O-120): одно заседание с сайта суда — одной строкой. Заседание дела стоит в ленте само; событие суда «Судебное заседание
@@ -21170,9 +21238,13 @@ function caseFeedFoldSet(fold) {
   const box = document.querySelector('#sheetContent .modal-content'); if (box && UI.cur && UI.cur.caseId === CASE_FEED.caseId) UI.cur.body = box.innerHTML;
 }
 function caseFeedFold() { caseFeedFoldSet(!caseFeedFoldedNow()); }
+// сборка 348 (O-258, A346-L5): дата строки ленты — «ДД.ММ» в текущем году, иначе с годом («11.01.2027» рядом с «22.12»); в узком столбце
+// даты год — второй строкой под днём и месяцем
+function feedDateText(iso, today) { const s = fmtDate(iso); return String(iso || '').slice(0, 4) === String(today || '').slice(0, 4) ? s.slice(0, 5) : s; }
+function feedDateHtml(iso, today) { const s = feedDateText(iso, today); return s.length > 5 ? `${esc(s.slice(0, 5))}<small class="feed-year" aria-label="${esc(s)}">${esc(s.slice(6))}</small>` : esc(s); }
 function caseFeedHtml(m, filter, more) {
   const pass = x => filter === 'all' ? true : filter === 'matters' ? !!x.matter : x.group === filter;
-  const row = x => `<button type="button" class="feed-row${x.muted ? ' muted' : ''}${x.state ? ' st-' + x.state : ''}"${x.open ? ` onclick="${x.open}"` : ' disabled'}><span class="feed-date">${esc(fmtDate(x.date).slice(0, 5))}${x.time ? `<small>${esc(x.time)}</small>` : ''}</span><span class="feed-ico">${icon(x.icon, 'icon-sm')}</span><span class="feed-body"><span class="feed-title">${esc(x.title)}</span>${x.sub ? `<span class="feed-sub">${esc(x.sub)}</span>` : ''}${x.extra ? `<span class="feed-sub">${esc(x.extra)}</span>` : ''}${x.fuse != null ? `<span class="fuse${x.state === 'bad' || x.fuse >= 80 ? ' hot' : ''}" role="img" aria-label="Прошло ${x.fuse}% времени до срока"><i style="width:${x.fuse}%"></i></span>` : ''}</span></button>`;
+  const row = x => `<button type="button" class="feed-row${x.muted ? ' muted' : ''}${x.state ? ' st-' + x.state : ''}"${x.open ? ` onclick="${x.open}"` : ' disabled'}><span class="feed-date">${feedDateHtml(x.date, m.today)}${x.time ? `<small>${esc(x.time)}</small>` : ''}</span><span class="feed-ico">${icon(x.icon, 'icon-sm')}</span><span class="feed-body"><span class="feed-title">${esc(x.title)}</span>${x.sub ? `<span class="feed-sub">${esc(x.sub)}</span>` : ''}${x.extra ? `<span class="feed-sub">${esc(x.extra)}</span>` : ''}${x.fuse != null ? `<span class="fuse${x.state === 'bad' || x.fuse >= 80 ? ' hot' : ''}" role="img" aria-label="Прошло ${x.fuse}% времени до срока"><i style="width:${x.fuse}%"></i></span>` : ''}</span></button>`;
   const fut = m.future.filter(pass), past = m.past.filter(pass), shown = more ? past : past.slice(0, FEED_PAST_MAX);
   const chips = FEED_FILTERS.filter(([k]) => k !== 'matters' || m.counts[k] || filter === k).map(([k, t]) => `<button type="button" class="chip" aria-pressed="${filter === k}" onclick="caseFeedSet('${k}')">${esc(t)}${m.counts[k] ? ` <span class="chip-n">${m.counts[k]}</span>` : ''}</button>`).join('');
   const todayLbl = parseLocalDate(m.today).toLocaleDateString('ru-RU', { day: 'numeric', month: 'long' });
@@ -22679,8 +22751,10 @@ function tasksModel(cases, tasks, p, today) {
   const items = [];
   (cases || []).filter(activeCase).forEach(c => (c.deadlines || []).forEach((dl, i) => {
     if (!dl || !dl.date) return;
+    // сборка 348 (O-258): контрольный срок — dlIsControl (ui/deadlines.js), и прежний «рабочий план» тоже
+    const ctl = typeof dlIsControl === 'function' ? dlIsControl(dl) : dl.kind === 'control';
     items.push({ kind: 'deadline', id: dl.id || 'i:' + i, caseId: c.id, date: dl.date, time: '', title: dl.title || 'Срок', sub: caseTitle(c), basis: [dl.baseEv, dl.norm ? String(dl.norm).split(' — ')[0] : ''].filter(Boolean).join(' · '),
-      fuse: typeof dlFuse === 'function' ? dlFuse(dl, today) : null, unconfirmed: !!dl.autoKey && !dl.confirmedAt && !dl.done, baseGone: !!dl.baseGone && !dl.done, ruleGone: !!dl.ruleGone && !dl.done, srcCheck: !!dl.srcCheck && !dl.done, sideCheck: !!dl.sideCheck && !dl.done, rebindCheck: !!dl.rebindCheck && !dl.done, control: dl.kind === 'control', done: !!dl.done, doneAt: dl.doneAt || '', doneLabel: dl.done && typeof dlDoneWhy === 'function' && dlDoneWhy(dl) ? dlDoneLabel(dl) : '' });
+      fuse: typeof dlFuse === 'function' ? dlFuse(dl, today) : null, unconfirmed: !!dl.autoKey && !dl.confirmedAt && !dl.done, baseGone: !!dl.baseGone && !dl.done, ruleGone: !!dl.ruleGone && !dl.done, srcCheck: !!dl.srcCheck && !dl.done, sideCheck: !!dl.sideCheck && !dl.done, rebindCheck: !!dl.rebindCheck && !dl.done, control: ctl, done: !!dl.done, doneAt: dl.doneAt || '', doneLabel: dl.done && typeof dlDoneWhy === 'function' && dlDoneWhy(dl) ? dlDoneLabel(dl) : '' });
   }));
   (tasks || []).forEach(t => { if (!t || t._deleted) return; const c = t.caseNum ? (cases || []).find(x => x.number === t.caseNum) : null;
     items.push({ kind: 'task', id: t.id, date: t.due || '', time: t.time || '', title: t.title || 'Задача', sub: c ? caseTitle(c) : (t.caseNum || ''), basis: '', priority: t.priority || '', done: !!t.done, doneAt: t.doneAt || '' }); });
@@ -30869,6 +30943,7 @@ ${typeof helpFig === 'function' ? helpFig('gridcols') : ''}
 <p><b>Карточка дела</b>: сверху доверитель, суд и судья, номер дела и УИД, строка «Соглашение № … от … · подписано» и «Ордер № … от …» (кнопки «Указать» / «Изменить» открывают форму дела на вкладке «Соглашение», «Выписать ордер» / «Открыть» — ордер текущей инстанции, «Все ордера» — все ордера дела; соглашение — поля самого дела, отдельной записи у него нет); под ними, когда по делу есть прошедшие заседания, — строка «Заседаний проведено: … · с участием: …»: сколько заседаний состоялось и в скольких вы участвовали — число для расчёта судебных расходов видно сразу. «Подробно» открывает лист «Участие в заседаниях»: проведено, с участием и без участия, заседания по инстанциям и рассмотрениям дела, у каждого — «лично», «по видеосвязи», «без участия» или «не указано»; «Скопировать перечень» копирует даты заседаний с участием по инстанциям — для заявления о судебных расходах. Участие берётся из списка «Моё участие» в форме заседания и в листе «После заседания»: «Участвую лично» и «По видеосвязи» — с участием; отложенное заседание считается проведённым. «Не отмечено» — заседания, у которых участие не указано или дата прошла, а итог не записан: в число «с участием» они не входят; нажатие на такое заседание в листе открывает его, чтобы отметить. Та же строка подсчёта — в группе «Списки» под заседаниями. Ниже — блок «Ближайшее»: ближайшее заседание, ближайший срок, следующий шаг и одна главная кнопка — «Подготовка к заседанию», если заседание впереди, или «Задать следующий шаг», если шага нет. У следующего шага кнопка «Выполнено»: шаг уходит в ленту дела строкой «Выполнено: …», а в блоке появляется пустое поле для следующего шага с датой — «Записать» сохраняет его, «Не нужно» закрывает поле; «Отменить» в сообщении внизу возвращает выполненный шаг, если новый ещё не записан. Ближайший срок — строка с датой и названием невыполненного срока дела: «Срок · завтра», у рассчитанного программой и ещё не подтверждённого — «требует проверки», у просроченного — «Срок просрочен» красным; если в тот же день есть ещё сроки — «и ещё N в этот день». Строки заседания и срока идут по дате; нажатие на строку срока открывает сам срок. Сроков нет — строки нет. Под блоком — ряд из четырёх кнопок: «Изменить» (форма дела), «Добавить» (задача, типовые задачи, заседание, встреча, срок, отправление, доверенность), «Документы» (по шаблону, папка документов, фото → PDF, сводка, хронология, архив дела) и «Ещё» (контакты суда, сайты судов, данные с сайта суда, по назначению, ход дела для доверителя, связаться с доверителем, ждёт ответа, сообщить доверителю, в архив). У «Добавить», «Документы» и «Ещё» справа стрелка вниз — это группы: нажатие раскрывает их кнопки под рядом, стрелка поворачивается, сама плитка остаётся на месте. Открыта одна группа за раз, повторное нажатие сворачивает её. «Сайты судов» открывает дело на сайте суда каждой инстанции (по ссылкам из формы дела) и быстрые переходы: для арбитражного дела — КАД Арбитр и «Мой Арбитр», для суда общей юрисдикции — ГАС «Правосудие», поиск сайта суда и подача документов, для всех — банк данных ФССП; номер дела (или № ИП) программа копирует сама — вставьте его в поиск на сайте. Строка «Что произошло или что сделать?» записывает задачу (если есть дата) или заметку. Счёт и расход добавляются в группе «Деньги» ниже. Лента дела собирает всё по датам. Заголовок «Лента дела» — кнопка: «Свернуть» прячет ленту, и группы «Рассмотрения дела», «Суд, стороны, инстанции», «Деньги» и «Списки» оказываются сразу под стадиями — листать ленту не нужно; «Развернуть» возвращает её. Число у заголовка — сколько записей в ленте. Свёрнутая лента остаётся свёрнутой во всех делах на этом устройстве, пока вы её не развернёте; кнопка «Показать в ленте дела» в «Материалах по делу» разворачивает её сама. Одно заседание с сайта суда — одной строкой: если заседание есть в программе, событие суда и строка движения «Судебное заседание» того же дня под ним не повторяются (у материала — отдельно от дела).</p>
 ${typeof helpFig === 'function' ? helpFig('feedfold') : ''}
 ${typeof helpFig === 'function' ? helpFig('hearpart') : ''}
+<p id="help-list-court"><b>Суд в списке «Дел»</b> (с версии 348) — тоже той инстанции, где дело сейчас: у дела в апелляции — суд апелляции, в таблице — с «№ дела» этой инстанции; у дела об АП на жалобе — «Куда подана жалоба». Суд этой инстанции не указан — показывается суд первой инстанции. Сортировка по столбцу «Суд» — по тому же суду. В «Ленте дела» даты другого года — с годом под числом (11.01 и ниже 2027).</p>
 <p><b>Суд в шапке карточки дела.</b> В шапке — суд той инстанции, где дело сейчас: первая, апелляция, кассация; при кассации с номером дела в ВС — «Верховный Суд РФ», при надзоре — «Президиум ВС РФ». Название суда — ссылка: нажатие открывает сайт суда в новой вкладке (адрес берётся из ссылки на дело этой инстанции, из карточки суда в «Справочники» → «Суды и судьи» или из встроенного перечня судов). Адреса сайта нет — рядом кнопка «Найти сайт суда» (лист «Дело на сайтах судов»). Под названием — адрес, телефон (нажатие — позвонить) и почта суда, а также телефон секретаря этой инстанции. То, что вы вписали в карточку суда, главнее встроенного перечня; данные перечня помечены «с официального сайта суда … перед звонком сверьте».</p>
 <p><b>Контакты суда с сайта суда.</b> Карточка дела → «Контакты суда» → «Обновить с сайта суда» у нужной инстанции: коллектор (Настройки → «Мониторинг судов», версия 3.33 и новее) открывает страницу суда по ссылке на дело и записывает в карточку суда адрес, телефоны, почту, сайт и часы работы — только в пустые поля: вписанное вами не меняется, поля дела тоже. Когда вы сохраняете в деле новую ссылку на дело, программа делает это сама, если в карточке суда нет адреса, телефона или почты. Читаются сайты судов общей юрисдикции (sudrf.ru), судов Москвы (mos-gorsud.ru) и арбитражных судов (сайт самого суда, не КАД); страницы мировых судей не читаются — их контакты впишите в карточку суда сами. Прочитанное коллектор помнит 30 дней; кнопка читает страницу заново. Перед звонком или поездкой сверьте.</p>
 <p><b>Номер дела и УИД в карточке.</b> Под судьёй показаны «№ дела» той инстанции, на которой дело сейчас, и «УИД». Сменилась стадия (например, на «Апелляция») — показан номер этой инстанции; пока он не вписан в форме дела, так и написано: «№ дела в апелляции не указан». Судья тоже показан только этой инстанции: если дело ушло выше, а судья там не указан, строки «Судья» нет. Нажмите на номер или УИД — значение скопируется, и внизу появится подтверждение.</p>
@@ -30924,6 +30999,7 @@ ${typeof helpFig === 'function' ? helpFig('procunify') : ''}
 ${typeof helpFig === 'function' ? helpFig('appealtab') : ''}
 <h3 id="help-cases-dl">Сроки</h3>
 <p><b>Сроки</b> — «Задачи и сроки» и карточка дела. Добавить срок, не открывая дело, — кнопка «Срок» в шапке «Задач и сроков»: выберите дело (в списке — дела в работе; больше восьми — есть поле «Найти дело»), откроется «Добавить срок» этого дела. Исполненный срок показывает, чем он закрыт: «выполнен» — вашей отметкой; «истёк до записи с сайта», «исполнен подачей жалобы», «закрыт: дело обжалуется», «заменён сроком следующей инстанции», «снят: сторона жалобы изменена», «снят: жалоба возвращена» — программой (паспорт срока называет причину; если действие ещё нужно — «Вернуть в работу»). «Справочники» → «Проверка данных» перечисляет и то, что накопили прежние выпуски: сроки, ждущие вашего решения, сроки обеих сторон по одной жалобе, «Проведено» без результата по данным суда, повторяющиеся этапы счёта. Срок, посчитанный программой по судебному акту, справочный: проверьте основание и подтвердите. Когда появляется дата мотивированного акта, срок пересчитывается от неё. Если дату акта из дела убрали, у зависимых сроков появляется отметка «основание удалено»; если по новым данным дела срок больше не возникает (например, изготовлено мотивированное решение — заявление о его составлении уже не нужно), отметка «правило не применяется» — такой срок программа не исполняет и не удаляет сама: снимите его с контроля или удалите. Обе проверки идут при каждом сохранении дела; сроки, оставшиеся в таком состоянии от прежних версий, «Сегодня» перечисляет в блоке «Правила сроков обновлены» — «Пересчитать» ставит им отметку. Если предложенное по делу не нужно — «Не нужно» в строке этого дела: недостающие сроки по этому акту не ставятся, а дело уходит из блока, пока в нём не появится новое (другая дата акта, новые правила). Удалённый вами срок, который программа посчитала по акту, тоже больше не возвращается — ни в блоке, ни при «Пересчитать», пока дата акта та же. Такие сроки перечислены в деле: «Добавить» → «Срок» → «Не ставить — по вашему решению»; «Вернуть» — срок снова предложит «Пересчитать».${typeof helpFig === 'function' ? helpFig('revskip') : ''} Дата акта записана поздно (с сайта суда или вручную), и срок уже прошёл — он создаётся исполненным с пометкой «срок истёк … до записи даты акта» и просроченным не показывается; если действие ещё нужно, снимите отметку в карточке срока. Напоминания «можно действовать с» (заявление о выдаче копии решения, исполнительный лист) прошедшая дата не исполняет: на «Сегодня» они стоят строкой «Можно с …» с пометкой «Напоминание» и кнопкой «Выполнено», в «Задачах и сроках» — «можно с …»; в просроченные, в «Сводку недели» и в ежедневное «Срок просрочен» они не входят. Подана наша жалоба (поле «Жалоба подана» с «Кто обжалует» — наша или обе стороны, или событие с сайта суда) — срок на её подачу исполнен; подана апелляционная жалоба любой стороны — сроки «если не обжалуют» (исполнительный лист, судебные расходы от решения) закрываются, как при появлении апелляционного акта. Срок на подачу самой жалобы (с версии 247): есть апелляционное (кассационное) определение — срок закрыт с пометкой «закрыт: апелляция рассмотрена» («кассация рассмотрена»); дело уже в апелляции (кассации) по жалобе другой стороны, по номеру или ссылке дела, по стадии или по заседанию в суде этой инстанции, а срок прошёл — «истёк: дело уже в апелляции» (просроченным не показывается); пока свой срок идёт — он остаётся в работе: своя жалоба ещё возможна. Сроки, покрасневшие до версии 247, закрывает «Пересчитать» в блоке «Правила сроков обновлены» на «Сегодня»; если своя жалоба всё же нужна — «Вернуть в работу» в карточке срока.</p>
+<p id="help-control-dl"><b>Напоминание «можно с» не считается просроченным</b> (с версии 348) и во всех остальных местах: в списке «Дел» — «Срок: … · можно с 02.12.2026» без красного цвета, в таблице — «можно с …», в карточке дела — «Можно действовать с …», в списке «Сроки» карточки — «· можно действовать», в «Ленте дела» — «можно действовать с …», в листе срока — «Состояние: можно действовать с …», «Вид: напоминание — дата, с которой можно действовать». Так же — сроки прежнего «рабочего плана». Процессуальный срок после своей даты по-прежнему «Срок просрочен» и красный.</p>
 <p><b>История срока.</b> Каждое изменение даты и отметки «Выполнен» (вашей правкой, пересчётом по правилам, с сайта суда, на любом устройстве) записывается в паспорт срока — строка «История» (пять последних). Кнопка «Вернуть прежнюю дату» ставит дату, которая была до последнего изменения; срок после этого нужно подтвердить заново.</p>
 <p><b>Шапка дела в листе срока и в «Требует внимания».</b> Лист срока (подтвердить, перенести, добавить срок) сверху показывает дело так же, как карточка: номер и доверитель, вид дела, суд той инстанции, где дело сейчас, судья и «№ дела» в суде. В «Сегодня» → «Требует внимания» у срока и задачи по делу под строкой «номер · доверитель» — вторая строка: суд · № дела · судья.</p>
 <p><b>Напоминание «Заявление о выдаче копии решения».</b> Считается от даты решения в окончательной форме: 5 рабочих дней по ГПК, 3 — по КАС, 5 — по АПК. Если дата окончательной формы в деле не указана, по ГПК и КАС программа прибавляет ещё 10 рабочих дней на составление решения (ч. 2 ст. 199 ГПК, ч. 2 ст. 177 КАС) — в паспорте срока это написано. Впишите дату окончательной формы — срок пересчитается.</p>
@@ -30932,6 +31008,7 @@ ${typeof helpFig === 'function' ? helpFig('appealtab') : ''}
 <p><b>Лист и судебные расходы по ходу обжалования.</b> Срок на взыскание судебных расходов — 3 месяца со дня вступления в силу последнего судебного акта, которым закончилось рассмотрение дела (ст. 103.1 ГПК, ч. 2 ст. 112 АПК, ст. 114.1 КАС). Поэтому срок от решения первой инстанции и «Исполнительный лист — не ранее» закрываются, как только дело обжалуется: подана апелляционная жалоба, в форме дела есть номер или ссылка дела в апелляции либо стадия дела «Апелляция» и выше (её поднимают и заседание в апелляционном суде, и данные сайта суда). Закрываются и подтверждённые сроки — об этом отдельная строка при сохранении. Появилось апелляционное определение — сроки от решения заменяются сроками от него, кассационное — сроками от кассационного, определение Верховного Суда (в том числе об отказе в передаче жалобы) — срок расходов считается от него. Если жалоба возвращена или оставлена без рассмотрения, решение остаётся в силе с первоначальной даты: закрытый программой срок возвращается в работу с пометкой (а если он уже прошёл — «проверьте»). Так происходит и тогда, когда в поле даты апелляционного (кассационного) определения записана дата определения о возврате: при результате «Жалоба возвращена» или «Оставлена без рассмотрения» сроки от этой даты не ставятся, а уже поставленные помечаются «правило больше не применяется». Если акт следующей инстанции внесён по ошибке и потом убран (или исправлен результат), сроки, закрытые программой как «заменённые», возвращаются в работу; срок, который вы отметили выполненным сами, так и остаётся выполненным. Заявление о выдаче исполнительного листа по апелляционному акту кассация «Оставлено без изменения» не закрывает — оно остаётся на контроле, пока вы его не отметите; при «Отменено частично», «Отменено полностью» или «Изменено» у него появляется пометка «проверьте, нужен ли лист», а закрывается он, только если кассация отменила акт и направила дело на новое рассмотрение. Слово «заменён» в заметке закрытого срока пишется, только когда в деле есть срок, который его заменил. Подана кассационная жалоба или жалоба в Верховный Суд — срок расходов от прежнего акта не закрывается (жалобу могут вернуть), а получает пометку, что после рассмотрения по существу он будет считаться от нового определения. Результат «Отменено, направлено на новое рассмотрение» (в форме дела или с сайта суда) — от такого акта лист и расходы не ставятся: рассмотрение не закончено, сроки появятся от нового итогового акта. Дела, где сроки по этим правилам нужно закрыть, вернуть или пометить, «Сегодня» показывает в блоке «Правила сроков обновлены» — кнопка «Пересчитать».</p>
 <p><b>Сверка с законом.</b> Нормы, по которым программа считает сроки, раз в месяц сверяются с текстами кодексов на сайте КонсультантПлюс; если статья изменилась, правила сроков обновляются в новой сборке, и «Сегодня» предлагает пересчёт. Сверяется не только текст статьи, но и число каждого срока: 10 дней в программе должны совпадать с «десяти дней» в законе. Сверяются сроки после акта, «Следующий шаг» (срок рассмотрения дела, исполнительный лист), вкладка «Давность» (ГК, ТК, наследство) и подсказка «Дело об АП». Дата последней завершённой сверки — «Настройки» → «О программе» → «Сроки сверены с законом»; там же сказано, как она сделана: сверка 20.11.2026 — вручную, по 73 статьям (6 статей ГПК о заочном решении — 25.11.2026); автоматическая сверка с consultant.ru — раз в месяц, первая — 01.12.2026. Норма и её редакция видны в паспорте срока. По делу мирового судьи после апелляции: гражданское — «Кассационная жалоба в президиум областного суда», 3 месяца со дня изготовления мотивированного апелляционного определения (ст. 375.2 ГПК; если его даты в деле нет — от даты определения, то есть раньше, чем по закону); уголовное — жалоба в президиум без срока, выборочный порядок (ст. 401.3 УПК).</p>
 ${typeof helpFig === 'function' ? helpFig('appealflow') : ''}
+<p id="help-after-hearing-348"><b>«После заседания» по виду дела</b> (с версии 348). Быстрые итоги — словами своего процесса: в гражданских, арбитражных и административных делах «Решение вынесено» (без «Приговор постановлен»); в уголовных — «Приговор постановлен», «Возвращено прокурору» (ст. 237 УПК РФ), «Дело прекращено» (ст. 254 УПК РФ), «Назначена экспертиза»; в делах об АП — итоги по КоАП, как прежде. Если отмечен итоговый акт, поля «Следующее заседание» и «Время» прячутся (заполненные остаются). Итог заседания первой инстанции у дела без стадии ставит стадию «Первая инстанция», у «Нового» дела — статус «В работе»; в «Будет записано» это видно заранее, в сообщении после записи — кнопка «Отменить». Уголовное дело на стадии «Досудебная» меняет стадию только при итоговом акте суда (заседание о мере пресечения её не меняет). Заседание с прошедшей датой, сохранённое как «Назначено», — в сообщении кнопка «Записать итог».</p>
 <p><b>Заочное решение</b> (гражданские дела). В листе «После заседания» быстрый итог «Заочное решение» записывает дату решения и отметку «Решение заочное» (вкладка «Заочное решение» в «Изменить» → «Все поля»). Сроки считаются по гл. 22 ГПК РФ: напоминание «Копия заочного решения ответчику — срок суда» (3 рабочих дня, ч. 1 ст. 236); пока не указана дата «Копия вручена ответчику» — напоминание указать её, сроков обжалования нет (они считаются от вручения). Доверитель — ответчик: «Заявление об отмене заочного решения» — 7 рабочих дней со дня вручения (ч. 1 ст. 237); после отказа в отмене — апелляция в течение месяца со дня определения (ч. 2 ст. 237). Доверитель — истец или другое лицо: апелляция — месяц по истечении 7 рабочих дней ответчика, а если ответчик подал заявление — месяц со дня определения об отказе. Подано заявление — напоминание «Суд рассматривает заявление об отмене» (10 рабочих дней, ст. 240). «Отменено — рассмотрение возобновлено» — сроки заочного решения снимаются (пометка «Правило больше не применяется»), новое решение считается обычным порядком. Лист и судебные расходы — от вступления заочного решения в силу (ч. 1 ст. 244). В арбитражных, административных, уголовных делах и делах об АП заочного решения нет — кнопки и вкладки там нет. Заявление ответчика — шаблон <b>«Заявление об отмене заочного решения»</b> («Документ по шаблону» в карточке дела): суд, кто подаёт, уважительная причина неявки с доказательствами, обстоятельства, которые могут повлиять на решение, просьба отменить решение и возобновить рассмотрение, приложения (ст. 238, 242 ГПК РФ); копии — по числу лиц, участвующих в деле; госпошлина — 1 500 руб. (пп. 12 п. 1 ст. 333.19 НК РФ). Дата вручения копии подставляется сама. В апелляционной жалобе на заочное решение после отказа в отмене появляется строка об определении об отказе (ч. 2 ст. 237 ГПК РФ). В «Подсказках по делу» и на «Сегодня»: ответчику — «Следующий шаг: получить копию заочного решения», после даты вручения — «подать заявление об отмене заочного решения» с кнопкой «Заявление»; истцу — «узнать дату вручения копии заочного решения ответчику» (без неё срок апелляции не посчитать). Мониторинг суда узнаёт строки движения дела о заявлении об отмене, об отказе в отмене и об отмене заочного решения и записывает даты в поля «Заявление об отмене подано» и «Определение по заявлению (дата)» с итогом; формулировки сайтов судов сверяются по мере появления — если строка не узнана, впишите дату сами. В демонстрации (Настройки → «О программе» → «Посмотреть пример») есть дело с заочным решением и его сроками.</p>
 ${typeof helpFig === 'function' ? helpFig('zaoch') : ''}
 <h3 id="help-cases-docs">Документы по делу</h3>
@@ -33019,7 +33096,9 @@ function weekSummaryModel(d, today, stale) {
   d = d || {}; const alive = x => x && !x._deleted;
   const active = (d.cases || []).filter(c => alive(c) && !c.archived && c.status !== 'Завершено' && c.stage !== 'Завершено');
   // сборка 226: контрольный срок («можно с») после своей даты просроченным не считается
-  let dlOver = 0; active.forEach(c => (c.deadlines || []).forEach(x => { if (x && !x._deleted && !x.done && x.kind !== 'control' && /^\d{4}-\d{2}-\d{2}$/.test(String(x.date || '')) && x.date < today) dlOver++; }));
+  // сборка 348 (O-258): признак контрольного срока — dlIsControl (ui/deadlines.js), с прежним «рабочим планом»
+  const ctl = x => (typeof dlIsControl === 'function' ? dlIsControl(x) : x.kind === 'control');
+  let dlOver = 0; active.forEach(c => (c.deadlines || []).forEach(x => { if (x && !x._deleted && !x.done && !ctl(x) && /^\d{4}-\d{2}-\d{2}$/.test(String(x.date || '')) && x.date < today) dlOver++; }));
   const tasks = (d.tasks || []).filter(t => alive(t) && !t.done);
   const taskOver = tasks.filter(t => /^\d{4}-\d{2}-\d{2}$/.test(String(t.due || '')) && t.due < today).length;
   const wait = tasks.filter(t => typeof taskWaitsClient === 'function' ? taskWaitsClient(t) : t.kind === 'client').length;
