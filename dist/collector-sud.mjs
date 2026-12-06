@@ -24,6 +24,7 @@
 //
 //  Требуется Node.js 18+ (https://nodejs.org, версия LTS). Зависимостей нет.
 //
+//  v3.34: действие courtfee — реквизиты госпошлины со страницы суда (sudrf.ru, «Государственная пошлина»); кэш 30 дней; после планового сбора реквизиты перечитываются раз в 28 дней (O-276).
 //  v3.33: действие courtinfo — контакты суда (адрес, телефоны, e-mail, часы работы) со страницы суда по ссылке дела; кэш 30 дней (O-178).
 //  v3.32: разовое чтение (collectone) — ссылка материала и рассмотрения: pid/cpid, mat, как в плановом сборе; в ответе ver и matOk (O-166).
 //  v3.31: признак капчи и блокировки — без <script>, <style>, <noscript>, <template>: настройка «useRecaptcha» в коде каждой карточки
@@ -101,7 +102,7 @@ import dns from 'node:dns';
 import tls from 'node:tls';
 import crypto from 'node:crypto';
 
-const COLLECTOR_VER = '3.33';
+const COLLECTOR_VER = '3.34';
 // v3.27 (аудит сборки 188, R6): сетевые послабления (самоподписанные и просроченные сертификаты, устаревший TLS у многих *.sudrf.ru) —
 // ТОЛЬКО у запросов к сайтам судов ГАС «Правосудие» и только через отдельный транспорт (courtDispatcher). Процесс целиком их больше не
 // получает: личный сервер (с кодом), хранилище (с IAM-токеном), Telegram, API Assist, СУДиДЕЛО и загрузка обновлений проверяют сертификаты.
@@ -1777,6 +1778,79 @@ async function courtInfo(body, context) {
   if (iam) { try { await s3put(key, JSON.stringify(res), iam); } catch (e) { /* кэш не записан — ответ всё равно отдаётся */ } }
   return Object.assign({}, res, { cached: false, ver: COLLECTOR_VER });
 }
+// v3.34 (O-276): реквизиты госпошлины со страницы «Государственная пошлина» суда общей юрисдикции. Суды Москвы, арбитражные и мировые судьи
+// такой страницы не имеют — причина в ответе, страница не запрашивается.
+const CF_KEY = h => 'collector/courtfee/' + crypto.createHash('sha256').update(h, 'utf8').digest('hex').slice(0, 32) + '.json';
+function courtFeePage(url) {
+  let u = null; try { u = new URL(String(url || '').trim()); } catch (e) { return { err: 'некорректная ссылка' }; }
+  if (!/^https?:$/.test(u.protocol) || netHostBad(u.hostname)) return { err: 'адрес не похож на сайт суда' };
+  const h = u.hostname.toLowerCase().replace(/\.$/, ''), k = hostKind(u.href);
+  if (h.endsWith('msudrf.ru') || h.endsWith('mos-sud.ru')) return { err: 'реквизиты мирового судьи коллектор не читает — возьмите ОКТМО на сайте участка' };
+  if (k === 'sudrf' && /^([a-z0-9-]+\.)+sudrf\.ru$/.test(h) && h !== 'www.sudrf.ru') return { page: 'https://' + h + '/modules.php?name=govduty' };
+  if (k === 'mos') return { err: 'реквизиты судов Москвы коллектор не читает — возьмите ОКТМО на сайте суда' };
+  if (k === 'kad') return { err: 'реквизиты арбитражных судов коллектор не читает — возьмите ОКТМО на сайте суда' };
+  return { err: 'сайт не распознан как сайт суда общей юрисдикции (sudrf.ru)' };
+}
+// подпись и значение стоят в соседних ячейках; значение проверяется по числу цифр — иначе поле пустое
+function parseCourtFee(html) {
+  const lines = ciLines(html), at = lines.findIndex(x => /^реквизиты для уплаты госпошлины/i.test(x)), L = at < 0 ? [] : lines.slice(at + 1, at + 40);
+  const val = re => { const i = L.findIndex(x => re.test(x)); if (i < 0) return ''; const same = L[i].replace(/^[^:]*:\s*/, '').trim(); return (same && L[i].includes(':') ? same : (L[i + 1] && !/:\s*$/.test(L[i + 1]) ? L[i + 1] : '')).trim().slice(0, 200); };
+  const num = (re, lens) => { const d = val(re).replace(/\D/g, ''); return lens.includes(d.length) ? d : ''; };
+  return { payee: val(/^получатель платежа/i), inn: num(/^инн/i, [10]), kpp: num(/^кпп/i, [9]), oktmo: num(/^октмо/i, [8, 11]), kbk: num(/\(кбк\)|^кбк/i, [20]),
+    corr: num(/^номер счета банка/i, [20]), acc: num(/^номер казначейского сч/i, [20]), bank: val(/^наименование банка/i), bik: num(/^бик/i, [9]) };
+}
+// перечень страниц для ежемесячного опроса: { адрес: время следующего чтения }
+const CF_INDEX_KEY = 'collector/courtfee/index.json', CF_POLL_MS = 28 * 24 * 3600 * 1000, CF_RETRY_MS = 24 * 3600 * 1000, CF_PER_RUN = 5;
+const CF_NAMES = { oktmo: 'ОКТМО', kbk: 'КБК', inn: 'ИНН', kpp: 'КПП', acc: 'казначейский счёт', corr: 'единый казначейский счёт', bik: 'БИК' };
+// что изменилось: сравниваются только реквизиты, прочитанные оба раза, — пустое поле не считается переменой
+function courtFeeDiff(a, b) { return a && b ? Object.keys(CF_NAMES).filter(k => a[k] && b[k] && a[k] !== b[k]).map(k => ({ name: CF_NAMES[k], was: a[k], now: b[k] })) : []; }
+async function courtFeeCached(page, iam) { try { const raw = await s3get(CF_KEY(page), iam); const j = raw ? jsonOf(raw) : null; return j && j.fee && Date.parse(j.fee.at) > 0 ? j.fee : null; } catch (e) { return null; } }
+// чтение страницы и запись в бакет; не прочитано — прежние реквизиты в бакете остаются и отдаются полем last
+async function courtFeeRead(page, iam, prev) {
+  const bad = error => Object.assign({ ok: false, error, page, ver: COLLECTOR_VER }, prev ? { last: prev } : {});
+  let r; try { r = await fetchPageRetry(page, Number(ENV.TIMEOUT_MS) || 25000, () => {}, 3000); } catch (e) { return bad('сайт суда не ответил: ' + errText(e)); }
+  if (!r || r.status >= 400 || pageBlocked(r.text)) return bad(r && pageBlocked(r.text) ? 'сайт суда не пустил (похоже на капчу или блокировку)' : 'сайт суда не отдал страницу (HTTP ' + (r ? r.status : '—') + ')');
+  const p = parseCourtFee(r.text);
+  if (!p.oktmo) return bad('на странице суда нет реквизитов госпошлины — получено ' + pageBrief(r));
+  const at = new Date().toISOString(), changed = courtFeeDiff(prev, p), fee = Object.assign(p, { page, at });
+  if (changed.length) fee.changed = { at, list: changed }; else if (prev && prev.changed) fee.changed = prev.changed;
+  if (iam) { try { await s3put(CF_KEY(page), JSON.stringify({ ok: true, fee }), iam); } catch (e) { /* кэш не записан — ответ всё равно отдаётся */ } }
+  return { ok: true, fee, cached: false, changedNow: changed, ver: COLLECTOR_VER };
+}
+async function courtFee(body, context) {
+  const src = String((body && (body.url || body.site)) || '').trim(), pi = courtFeePage(src);
+  if (pi.err) return { ok: false, error: pi.err, ver: COLLECTOR_VER };
+  let iam = null;
+  if (ENV.BUCKET) { try { iam = await iamToken(context); } catch (e) { iam = null; } }
+  const prev = iam ? await courtFeeCached(pi.page, iam) : null;
+  if (prev && !(body && body.fresh) && Date.now() - Date.parse(prev.at) < CI_TTL_MS) return { ok: true, fee: prev, cached: true, ver: COLLECTOR_VER };
+  const res = await courtFeeRead(pi.page, iam, prev);
+  // реквизиты этого суда нужны пользователю — страница встаёт в ежемесячный опрос
+  if (iam && res.ok) { try { const ix = await courtFeeIndex(iam); ix[pi.page] = Date.now() + CF_POLL_MS; await s3put(CF_INDEX_KEY, JSON.stringify(ix), iam); } catch (e) { console.log('перечень опроса реквизитов не записан: ' + errText(e)); } }
+  return res;
+}
+// нет файла — пустой перечень; сбой чтения бакета — ошибка: иначе пустым перечнем затёрся бы настоящий
+async function courtFeeIndex(iam) { const raw = await s3get(CF_INDEX_KEY, iam), j = raw ? jsonOf(raw) : null; return j && typeof j === 'object' && !Array.isArray(j) ? j : {}; }
+// ежемесячный опрос: только по таймеру, после сбора дел и в пределах его времени; сбой опроса на сбор не влияет
+async function courtFeePoll(context, deadline) {
+  const out = { read: 0, failed: 0, changed: [] };
+  try {
+    if (!ENV.BUCKET) return out;
+    const iam = await iamToken(context), ix = await courtFeeIndex(iam), raw = await s3get(LINKS_KEY, iam), pack = raw ? sanitizeLinksPack(jsonOf(raw)) : null;
+    for (const c of (pack ? pack.cases : [])) for (const l of c.links) { const pi = courtFeePage(l.url); if (!pi.err && !(pi.page in ix)) ix[pi.page] = 0; }
+    const due = Object.keys(ix).filter(p => !(Number(ix[p]) > Date.now())).filter(p => { const pi = courtFeePage(p); return !pi.err && pi.page === p; }).sort((a, b) => (Number(ix[a]) || 0) - (Number(ix[b]) || 0)).slice(0, CF_PER_RUN);
+    for (const page of due) {
+      if (Date.now() > deadline) break;
+      const r = await courtFeeRead(page, iam, await courtFeeCached(page, iam));
+      ix[page] = Date.now() + (r.ok ? CF_POLL_MS : CF_RETRY_MS);
+      if (r.ok) { out.read++; if (r.changedNow.length) out.changed.push({ page, list: r.changedNow }); } else { out.failed++; console.log('реквизиты госпошлины: ' + page + ' — ' + r.error); }
+    }
+    if (due.length) await s3put(CF_INDEX_KEY, JSON.stringify(ix), iam);
+    if (out.read || out.failed) console.log(`Реквизиты госпошлины: прочитано ${out.read}, не прочитано ${out.failed}, изменилось ${out.changed.length}`);
+    if (out.changed.length && ENV.TG_TOKEN && ENV.TG_CHAT) await tgSend('Изменились реквизиты госпошлины на сайте суда:\n' + out.changed.map(x => '• ' + new URL(x.page).hostname + ': ' + x.list.map(y => `${y.name} ${y.was} → ${y.now}`).join('; ')).join('\n'));
+  } catch (e) { console.log('опрос реквизитов госпошлины не выполнен: ' + errText(e)); }
+  return out;
+}
 // v3.15: проверка доставки на личный сервер. Возвращает только несекретное: адрес сервера, длину кода, были ли пробелы по краям,
 // совпадает ли код с кодом программы (программа присылает SHA-256 своего кода в body.hash), и ответ сервера на ping.
 async function bridgeCheck(body) {
@@ -1831,9 +1905,14 @@ export async function handler(event, context) {
       if (d.action === 'courtsearch') return fnResp(200, await courtSearch(d.body)); // v3.28
       // v3.33 (O-178): контакты суда
       if (d.action === 'courtinfo') return fnResp(200, await courtInfo(d.body, context));
+      // v3.34 (O-276): реквизиты госпошлины
+      if (d.action === 'courtfee') return fnResp(200, await courtFee(d.body, context));
       return fnResp(400, { ok: false, error: 'unknown_action' });
     }
-    return fnResp(200, await cloudCollect(context, 'timer'));
+    const began = Date.now(), done = await cloudCollect(context, 'timer');
+    // v3.34 (O-276): ежемесячный опрос реквизитов госпошлины — после сбора дел
+    await courtFeePoll(context, began + (Number(ENV.BUDGET_MS) || 480000));
+    return fnResp(200, done);
   } catch (e) {
     console.log('handler error: ' + ((e && e.stack) || e));
     return fnResp(500, { ok: false, error: String((e && e.message) || e) });
