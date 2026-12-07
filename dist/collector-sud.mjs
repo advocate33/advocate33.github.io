@@ -102,7 +102,7 @@ import dns from 'node:dns';
 import tls from 'node:tls';
 import crypto from 'node:crypto';
 
-const COLLECTOR_VER = '3.34';
+const COLLECTOR_VER = '3.35';
 // v3.27 (аудит сборки 188, R6): сетевые послабления (самоподписанные и просроченные сертификаты, устаревший TLS у многих *.sudrf.ru) —
 // ТОЛЬКО у запросов к сайтам судов ГАС «Правосудие» и только через отдельный транспорт (courtDispatcher). Процесс целиком их больше не
 // получает: личный сервер (с кодом), хранилище (с IAM-токеном), Telegram, API Assist, СУДиДЕЛО и загрузка обновлений проверяют сертификаты.
@@ -119,9 +119,10 @@ function courtDispatcher() {
   try {
     // v3.29 (Д-54): undici загружается лениво — до первого fetch глобального диспетчера нет; new Headers() загружает его без запроса.
     // Недоступность класса не запоминается: следующий запрос попробует снова
-    const sym = Symbol.for('undici.globalDispatcher.1');
-    if (!globalThis[sym]) { try { new Headers(); } catch (e) { /* штатно: проверка ниже */ } }
-    const g = globalThis[sym], Agent = g && g.constructor;
+    // v3.35 (O-277): в Node 26 под «.1» — обёртка, а не Agent; настоящий Agent — под «.2». Прежние Node знают только «.1»
+    const sym2 = Symbol.for('undici.globalDispatcher.2'), sym = Symbol.for('undici.globalDispatcher.1');
+    if (!globalThis[sym2] && !globalThis[sym]) { try { new Headers(); } catch (e) { /* штатно: проверка ниже */ } }
+    const g = globalThis[sym2] || globalThis[sym], Agent = g && g.constructor;
     if (typeof Agent !== 'function') { console.log('транспорт для сайтов судов пока не создан: undici Agent недоступен'); return null; }
     COURT_DISPATCHER = new Agent({ connect: { rejectUnauthorized: false, minVersion: 'TLSv1', ciphers: tls.DEFAULT_CIPHERS + ':@SECLEVEL=0' } });
   } catch (e) { COURT_DISPATCHER_ERR = (e && e.message) || String(e); console.log('транспорт для сайтов судов не создан: ' + COURT_DISPATCHER_ERR + ' — сертификаты судов проверяются строго'); }
