@@ -1,0 +1,63 @@
+# Сайт sanegor.ru (O-255): папка .sanegor этого репозитория → бакет sanegor.ru Яндекс Облака.
+# Папка начинается с точки, поэтому на адреса программы (my.sanegor.ru, GitHub Pages) не попадает.
+# Запуск — сам при каждом изменении .sanegor в main и вручную. Вход в Облако — как у yandex-mirror: одноразовый токен GitHub, секретов нет;
+# аккаунт YC_SA_ID имеет право записи только в бакеты my.sanegor.ru и sanegor.ru. Из бакета ничего не удаляется.
+name: sanegor-site
+
+on:
+  push:
+    branches: [main]
+    paths: ['.sanegor/**', '.github/workflows/sanegor-site.yml', '.github/scripts/yandex_mirror.sh']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: sanegor-site
+  cancel-in-progress: false
+
+jobs:
+  site:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      MIRROR_BUCKET: sanegor.ru
+      MIRROR_NEED: index.html kupit.html eula.html politika.html
+      YC_AUDIENCE: https://github.com/advocate33
+      YC_SA_ID: ${{ vars.YC_SA_ID }}
+    steps:
+      - name: Получить сайт
+        run: |
+          set -euo pipefail
+          case "$YC_SA_ID" in ''|*[!A-Za-z0-9_-]*) echo "СТОП: переменная YC_SA_ID не задана или с недопустимыми знаками" >&2; exit 1 ;; esac
+          git clone --quiet --depth 1 --branch main "https://github.com/${GITHUB_REPOSITORY}.git" "$RUNNER_TEMP/repo"
+          cmp "$RUNNER_TEMP/repo/.sanegor/eula.html" "$RUNNER_TEMP/repo/eula.html" || { echo "СТОП: соглашение на sanegor.ru и в программе разное" >&2; exit 1; }
+          # скрипт заливки берёт файлы из git — папка сайта становится отдельным репозиторием
+          cp -r "$RUNNER_TEMP/repo/.sanegor" "$RUNNER_TEMP/sanegor"
+          git -C "$RUNNER_TEMP/sanegor" init --quiet
+          git -C "$RUNNER_TEMP/sanegor" add -A
+          git -C "$RUNNER_TEMP/sanegor" -c user.name=ci -c user.email=ci@localhost commit --quiet -m site
+          bash "$RUNNER_TEMP/repo/.github/scripts/yandex_mirror.sh" --plan "$RUNNER_TEMP/sanegor"
+
+      - name: Вход в Облако и заливка
+        run: |
+          set -euo pipefail
+          aud=$(jq -rn --arg a "$YC_AUDIENCE" '$a|@uri')
+          jwt=$(curl -sS --fail-with-body -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$aud" | jq -r '.value // empty')
+          if [ -z "$jwt" ]; then echo "СТОП: GitHub не выдал токен задания" >&2; exit 1; fi
+          echo "::add-mask::$jwt"
+          resp=$(curl -sS -X POST "https://auth.yandex.cloud/oauth/token" \
+            -H "Content-Type: application/x-www-form-urlencoded" \
+            --data-urlencode "grant_type=urn:ietf:params:oauth:grant-type:token-exchange" \
+            --data-urlencode "requested_token_type=urn:ietf:params:oauth:token-type:access_token" \
+            --data-urlencode "audience=$YC_SA_ID" \
+            --data-urlencode "subject_token=$jwt" \
+            --data-urlencode "subject_token_type=urn:ietf:params:oauth:token-type:id_token")
+          iam=$(printf '%s' "$resp" | jq -r '.access_token // empty' 2>/dev/null || true)
+          if [ -z "$iam" ]; then echo "СТОП: Яндекс Облако не выдало токен" >&2; printf '%s' "$resp" | jq -c '{error, error_description}' >&2 || true; exit 1; fi
+          echo "::add-mask::$iam"
+          export YC_IAM_TOKEN="$iam"
+          bash "$RUNNER_TEMP/repo/.github/scripts/yandex_mirror.sh" --upload "$RUNNER_TEMP/sanegor"

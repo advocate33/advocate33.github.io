@@ -137,7 +137,8 @@ check_keys() {
     printf 'неизвестное расширение: %s\n' "${unknown[@]}" >&2
     die "добавьте расширение в ctype_of — без типа содержимого файл не заливается"
   fi
-  for need in index.html sw.js dist/version.json; do
+  # MIRROR_NEED — другой набор обязательных файлов (сайт sanegor.ru, задание sanegor-site); по умолчанию — сайт программы
+  for need in ${MIRROR_NEED:-index.html sw.js dist/version.json}; do
     found=0
     for key in "${KEYS[@]}"; do if [[ "$key" == "$need" ]]; then found=1; break; fi; done
     [[ "$found" == 1 ]] || die "это не папка сайта программы: нет файла $need"
