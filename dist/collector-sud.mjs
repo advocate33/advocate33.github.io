@@ -102,7 +102,7 @@ import dns from 'node:dns';
 import tls from 'node:tls';
 import crypto from 'node:crypto';
 
-const COLLECTOR_VER = '3.35';
+const COLLECTOR_VER = '3.36';
 // v3.27 (аудит сборки 188, R6): сетевые послабления (самоподписанные и просроченные сертификаты, устаревший TLS у многих *.sudrf.ru) —
 // ТОЛЬКО у запросов к сайтам судов ГАС «Правосудие» и только через отдельный транспорт (courtDispatcher). Процесс целиком их больше не
 // получает: личный сервер (с кодом), хранилище (с IAM-токеном), Telegram, API Assist, СУДиДЕЛО и загрузка обновлений проверяют сертификаты.
@@ -1095,6 +1095,47 @@ async function courtSearch(body) {
   return { ok: true, name, results: results.slice(0, 200), errors, ver: COLLECTOR_VER };
 }
 
+// v3.36 (O-292): дело в вышестоящем суде по УИД. Картотека — по коду: номер раздела сайта (delo_id) и таблица
+const US_TABLES = { g2: [5, 'g2_case'], g33: [2800001, 'g33_case'], u2: [4, 'u2_case'], u33: [2450001, 'u33_case'], p2: [42, 'p2_case'], p33: [43, 'p33_case'], adm1: [1502001, 'adm1_case'], adm2: [1513001, 'adm2_case'], adm33: [2550001, 'adm33_case'] };
+const US_UID = /^\d{2}[A-Z]{2}\d{4}-\d{2}-\d{4}-\d{6}-\d{2}$/;
+const US_MAX = 6, US_BUDGET_MS = 110000;
+function uidSearchUrl(site, q, uid, srv) {
+  const t = US_TABLES[q]; let o = ''; try { o = new URL(site).origin; } catch (e) { return ''; }
+  return t ? `${o}/modules.php?name=sud_delo&srv_num=${srv || 1}&name_op=r&delo_id=${t[0]}&case_type=0&new=${t[0]}&delo_table=${t[1]}&${t[1]}__JUDICIAL_UIDSS=${uid}` : '';
+}
+// found — строки с делами; none — сайт сам ответил «не обнаружено»; captcha — просит проверочный код; иначе страница не распознана
+function uidSearchPage(html, url) {
+  const rows = [];
+  for (const x of parseSearchResults(html, url)) {
+    if (!x.url || rows.some(y => y.url === x.url)) continue;
+    // «8Г-38183/2026 [88-33544/2026]»: номер дела в кассации — в скобках, первый — номер жалобы
+    const br = x.info.match(/\[\s*([^\]\s]{3,30})\s*\]/);
+    rows.push({ no: br ? br[1] : x.no, claim: br ? x.no : '', date: x.date, info: x.info.replace(/\[[^\]]*\]/, ' ').replace(/&nbsp;/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 300), url: x.url });
+  }
+  const t = stripTags(html);
+  return { rows, state: rows.length ? 'found' : /данных по запросу не (обнаружено|найдено)/i.test(t) ? 'none' : /captcha|провер(очн|яющ)\S* (код|числ)|код с картинки/i.test(html) || pageBlocked(html) ? 'captcha' : 'unknown' };
+}
+async function uidSearch(body) {
+  const uid = String(body.uid || '').trim().toUpperCase();
+  if (!US_UID.test(uid)) return { ok: false, error: 'УИД не распознан' };
+  const items = (Array.isArray(body.items) ? body.items : []).filter(x => x && US_TABLES[x.q] && hostKind(String(x.site || '')) === 'sudrf' && /^https:/.test(String(x.site))).slice(0, US_MAX);
+  if (!items.length) return { ok: false, error: 'нет судов для поиска' };
+  const started = Date.now();
+  const out = await Promise.all(items.map(async it => {
+    const r = { inst: String(it.inst || '').slice(0, 10), site: hostOf(it.site), q: it.q, state: '', rows: [], open: uidSearchUrl(it.site, it.q, uid) };
+    try {
+      const ask = async srv => { const url = uidSearchUrl(it.site, it.q, uid, srv), left = US_BUDGET_MS - (Date.now() - started); if (left < 3000) throw new Error('время поиска истекло');
+        const p = await fetchPageSmart(url, Math.min(45000, left)); if (p.status >= 400) throw new Error('сайт не отдал страницу (HTTP ' + p.status + ')'); return { p, m: uidSearchPage(p.text, p.url || url) }; };
+      const a = await ask(1); r.state = a.m.state; r.rows = a.m.rows;
+      // у части судов картотека на нескольких серверах: номера — в ссылках той же страницы
+      if (r.state !== 'found') for (const srv of [...new Set([...String(a.p.text).matchAll(/srv_num=(\d)\b/g)].map(m => m[1]))].filter(x => x !== '1' && x !== '0').slice(0, 2)) { const b = await ask(Number(srv)); if (b.m.state === 'found') { r.state = 'found'; r.rows = b.m.rows; break; } if (b.m.state !== 'none' && r.state === 'none') r.state = b.m.state; }
+    } catch (e) { r.state = 'error'; r.err = errText(e); }
+    r.rows = r.rows.slice(0, 20);
+    return r;
+  }));
+  return { ok: true, uid, results: out, ver: COLLECTOR_VER };
+}
+
 // ── основной сценарий ────────────────────────────────────────────────
 async function main() {
   let cfg;
@@ -1904,6 +1945,8 @@ export async function handler(event, context) {
       if (d.action === 'collectone') return fnResp(200, await collectOne(d.body)); // v3.7
       if (d.action === 'bridgecheck') return fnResp(200, await bridgeCheck(d.body)); // v3.15
       if (d.action === 'courtsearch') return fnResp(200, await courtSearch(d.body)); // v3.28
+      // v3.36 (O-292): дело в апелляции и кассации по УИД
+      if (d.action === 'uidsearch') return fnResp(200, await uidSearch(d.body));
       // v3.33 (O-178): контакты суда
       if (d.action === 'courtinfo') return fnResp(200, await courtInfo(d.body, context));
       // v3.34 (O-276): реквизиты госпошлины
