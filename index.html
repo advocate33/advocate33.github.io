@@ -10,8 +10,8 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Санегор">
 <link rel="manifest" id="manifest-placeholder">
-<meta name="build" content="08.12.2026 12:30 · 9bb66f1">
-<meta name="build-no" content="363">
+<meta name="build" content="08.12.2026 16:00 · b4abaa0">
+<meta name="build-no" content="364">
 <meta name="theme-color" content="#172c48">
 <title>Санегор</title>
 <style>
@@ -10836,8 +10836,16 @@ const FLOW_ACT_SLOT = { decision: 'first', fullDecision: 'first', accepted: 'fir
   zaochFiled: 'first', zaochRefused: 'first', zaochCancel: 'first' }; // сборка 315 (O-195): заочное решение — первая инстанция
 const CMP_SLOT = { 'Апелляция': 'appeal', 'Кассация': 'cass', 'Надзор': 'nz' };
 function crmMonOwner(c, e, slot) { return slot && typeof procEventOwner === 'function' ? procEventOwner(c, e, slot, e && e.date) : { kind: 'current', id: '' }; }
+// сборка 364 (аудит 361, «Суды»): «сегодня» для заседаний — в поясе программы (next/tz.js), а не устройства в поездке
+function crmMonToday() { return typeof tzNow === 'function' && typeof localISO === 'function' ? localISO(tzNow()) : todayISO(); }
+// карточка чужого дела: ожидаемый номер — хвост номера на странице («2-77/2026» в «12-77/2026»)
+function crmCardForeign(card, expected) {
+  const nz = x => String(x || '').replace(/[\u2010-\u2015\u2212]/g, '-').replace(/[№\s]/g, '').toLowerCase(), own = nz(card && card.number), want = nz(expected);
+  if (!own || !want || own === want) return false;
+  const i = own.indexOf(want); return i > 0 && /[0-9]/.test(own[i - 1]) && !own.split(/[~(),;]/).includes(want);
+}
 async function crmMonAutoApply(rows) {
-  const today = todayISO();
+  const today = crmMonToday(), runTimes = new Map();
   if (!rows) { try { await crmMonRestoreHearings(); } catch (e) { if (typeof logErr === "function") logErr("", e); } try { await crmMonBindOrphans(); } catch (e) { if (typeof logErr === "function") logErr("", e); } } // v265: вернуть заседания из движения и привязать события без дела
   // 19.10.2026: заседания-двойники (одно событие применено на разных устройствах до обмена) сводятся до разбора новых событий (sync/heardup.js)
   if (!rows && typeof hearingDedupe === 'function') { try { await hearingDedupe(); } catch (e) { if (typeof logErr === "function") logErr("monitor:heardup", e); } }
@@ -10874,7 +10882,9 @@ async function crmMonAutoApply(rows) {
       const sameCourt = sameDay.filter(x => crmMonCourtEq(x.court, scE.court));
       const tmin = t => { const m = /^(\d{1,2}):(\d{2})/.exec(t || ''); return m ? (+m[1]) * 60 + (+m[2]) : null; };
       const near = x => { const a = tmin(x.time), c2 = tmin(b.time); return a === null || c2 === null || Math.abs(a - c2) <= 180; }; // v299: разница больше 3 часов — другое событие
-      let h = (sameCourt.length === 1 && near(sameCourt[0])) ? sameCourt[0] : (sameCourt.find(x => b.time && x.time === b.time) || null), how = '';
+      // сборка 364 (аудит 361): суд прислал в одной пачке два заседания в один день — второе не сдвигает первое
+      const otherNow = x => { const t = runTimes.get(x.id); return !!t && !!b.time && t.time !== b.time && Math.abs(Number(t.at || 0) - Number(e.receivedAt || 0)) < 60000; };
+      let h = (sameCourt.length === 1 && near(sameCourt[0]) && !otherNow(sameCourt[0])) ? sameCourt[0] : (sameCourt.find(x => b.time && x.time === b.time) || null), how = '';
       if (h) {
         const ch = [];
         // 11.10.2026 (Д2): у проведённого заседания без времени время дописывается (выгрузка календаря КАД); заданное время проведённого не меняется
@@ -10887,6 +10897,7 @@ async function crmMonAutoApply(rows) {
         // без результата — «Дата прошла» (как отметка при запуске, hearingsAutoDone): заседание остаётся в «После заседания» для уточнения
         if (e.date < today && h.status !== 'Проведено' && h.status !== 'Отменено') { const st = crmMonPastStatus(h.result); if (h.status !== st) { ch.push('статус: ' + st.toLowerCase()); h.status = st; if (st === 'Дата прошла' && !h.autoDone) h.autoDone = Date.now(); } }
         // v171: правило, которым событие отнесено к рассмотрению, — в событие («Как определено» в карточке события)
+        if (b.time) runTimes.set(h.id, { time: b.time, at: e.receivedAt });
         if (!ch.length) { e.status = 'applied'; e.appliedAction = 'hearing'; e.appliedRecordId = h.id; e.appliedAt = Date.now(); e.autoApplied = true; if (own.how) e.procHow = own.how; await put('monitorEvents', e); continue; }
         how = 'дополнено по данным суда: ' + ch.join(', '); n.updated++;
       } else if (e.date >= today) {
@@ -10900,7 +10911,7 @@ async function crmMonAutoApply(rows) {
         if (same) { h = same; const ch = []; if (b.room && !h.room) { h.room = b.room; ch.push('зал ' + b.room); } if (b.result && !h.result) { h.result = b.result; ch.push('результат: ' + b.result); } if (h.status !== 'Проведено' && h.status !== 'Отменено') { const st = crmMonPastStatus(h.result); if (st !== h.status) { h.status = st; ch.push('статус: ' + st.toLowerCase()); if (st === 'Дата прошла' && !h.autoDone) h.autoDone = Date.now(); } } how = 'та же запись с другого устройства' + (ch.length ? ' — дополнено: ' + ch.join(', ') : ''); n.updated++; }
         else { h = { id: newHearId(c.id, e.date, b.time, own.id), caseId: c.id, caseNum: c.number, date: e.date, time: b.time, room: b.room, court: sc.court, judge: e.judge || sc.judge || '', stage: crmMonStageOf(e) || '', status: crmMonPastStatus(b.result), result: b.result, note: e.title, monitorEventId: e.id, monCreated: e.id, createdAt: Date.now(), ...(own.id ? { proceedingId: own.id } : {}) }; if (!b.result) h.autoDone = Date.now(); hearings.push(h); how = 'прошедшее заседание записано по данным суда' + (b.result ? '' : ' (результата на сайте нет — «Дата прошла», уточните итог)'); n.hearings++; }
       }
-      h.monitorEventId = h.monitorEventId || e.id; h.courtSync = Date.now();
+      h.monitorEventId = h.monitorEventId || e.id; h.courtSync = Date.now(); if (b.time) runTimes.set(h.id, { time: b.time, at: e.receivedAt });
       await put('hearings', h);
       // v169 (P3): суд со страницы прежнего рассмотрения в поле текущего не пишется
       if (pidOf) delete c._courtFilled;
@@ -10989,12 +11000,13 @@ async function crmMonAutoApply(rows) {
 // сборка 221 (Д-22): заседание создано событием суда (monCreated; у записей до 221 — создано в ту же секунду, что применено событие),
 // а не внесено пользователем и лишь дополнено
 function crmMonHearCreated(h, ev) { if (!h) return false; if (h.monCreated) return !!ev && h.monCreated === ev.id; return !!ev && Math.abs(Number(h.createdAt || 0) - Number(ev.appliedAt || 0)) < 5000; }
-async function crmMonUndoHearing(hid) {
+// evId (сборка 364, аудит 361): событие, чьё применение отменяют, — к одной записи могли примениться два события
+async function crmMonUndoHearing(hid, evId) {
   const h = (await getAll('hearings')).find(x => x.id === hid); if (!h) return;
-  const ev = h.monitorEventId ? (await getAll('monitorEvents')).find(x => x.id === h.monitorEventId) : null;
+  const evWant = evId || h.monitorEventId, ev = evWant ? (await getAll('monitorEvents')).find(x => x.id === evWant) : null;
   if (!(h.movedFrom && h.movedFrom.date) && !crmMonHearCreated(h, ev)) {
     // заседание пользователя, которое событие только дополнило: запись остаётся, снимается связь с событием
-    delete h.monitorEventId; delete h.courtSync; await put('hearings', h);
+    if (!ev || h.monitorEventId === ev.id) { delete h.monitorEventId; delete h.courtSync; await put('hearings', h); }
     if (h.caseNum) await crmCaseLogByNum(h.caseNum, 'hearing_upd', `Заседание ${fmtDate(h.date)} оставлено, связь с событием суда снята — отмена автоприменения данных суда`);
   } else if (h.movedFrom && h.movedFrom.date) {
     /* подтверждение — листом новой версии (monEventUndoAsk) */
@@ -11433,7 +11445,7 @@ async function crmCaseFlowAdd(eventId, caseId) { // v271: внести засе�
   const sameProc = h => own.kind === 'current' ? (!h.proceedingId || h.proceedingId === own.id) : h.proceedingId === own.id;
   const exists = (await getAll('hearings')).some(h => (h.caseId === c.id || h.caseNum === c.number) && h.date === e.date && (h.time || '') === (b.time || '') && h.status !== 'Отменено' && sameProc(h));
   if (exists) { toast('Такое заседание уже есть в списке'); openCaseSheet(c.id); return; }
-  const past = e.date < todayISO();
+  const past = e.date < crmMonToday();
   // 19.10.2026: id — из дела, даты, времени и рассмотрения (sync/heardup.js), занятый id не переписывается
   const hid = typeof hearingIdFor === 'function' ? hearingIdFree(hearingIdFor(c.id, e.date, b.time, own.id), new Set((typeof getAllRaw === 'function' ? await getAllRaw('hearings') : await getAll('hearings')).map(x => x && x.id))) : uid('ЗС');
   const h = { id: hid, caseId: c.id, caseNum: c.number, date: e.date, time: b.time || '', room: b.room || '', court: sc.court || '', judge: e.judge || sc.judge || '', stage: st || '',
@@ -12698,7 +12710,7 @@ async function kadCardApply(caseId, summary, link) {
   const pAfter = (after && after.participants || []).length, pBefore = (before.participants || []).length; if (pAfter > pBefore) done.push('участников добавлено: ' + (pAfter - pBefore));
   const sfx = link && link.stage === 'Апелляция' ? 'App' : link && link.stage === 'Кассация' ? 'Cass' : '';
   const chk = crmCaseApplyCard(JSON.parse(JSON.stringify(after || before)), parsed.card, sfx); diff.push(...chk.diff, ...chk.ask.map(a => a.label + ' — в деле «' + a.was + '», на сайте «' + a.val + '»'));
-  const hRow = rows.find(r => r.eventType === 'hearing'), hEv = hRow ? evAfter.find(x => x.externalId === hRow.externalId) : null;
+  const hRow = parsed.hearing ? rows.find(r => r.eventType === 'hearing') : null, hEv = hRow ? evAfter.find(x => x.externalId === hRow.externalId) : null;
   const hearing = hRow ? { date: parsed.hearing.date, time: parsed.hearing.time, room: parsed.hearing.room, isNew: !evBefore.has(hRow.externalId), status: hEv ? hEv.status : '', bound: !!(hEv && hEv.caseId) } : null;
   // что дали события календаря: записей движения всего и новых, заседаний по календарю всего и новых (новые — которых не было до записи)
   const flow = calRows.filter(r => r.eventType === 'caseflow'), calH = calRows.filter(r => r.eventType === 'hearing' && !/выгрузке календаря/.test(r.raw)), icsH = calRows.filter(r => r.eventType === 'hearing' && /выгрузке календаря/.test(r.raw));
@@ -19144,7 +19156,7 @@ function dlManual(d) { if (d && d.sideDone) delete d.sideDone; if (d && d.closed
 // отметкой пользователя («выполнен») или программой: снят при смене стороны жалобы (sideDone), истёк до того, как дата пришла с сайта суда,
 // исполнен подачей нашей жалобы, закрыт поданной апелляцией, снят по возвращённой жалобе. Прежние записи v157 без отметки узнаются по заметке
 // сборка 214 (Ш-3, ui/filing.js): docFiled — срок закрыт отметкой о подаче документа
-const DL_CLOSED = { proc: 'закрыт: акт отменён, новое рассмотрение', docFiled: 'исполнен подачей документа', side: 'снят: сторона жалобы изменена', late: 'истёк до записи с сайта', filed: 'исполнен подачей жалобы', closed: 'закрыт: дело обжалуется', superseded: 'заменён сроком следующей инстанции', back: 'снят: жалоба возвращена', sideUser: 'снят после смены стороны жалобы', rebindUser: 'снят после переноса жалобы',
+const DL_CLOSED = { crimEnd: 'закрыт: дата в карточке убрана или срок больше не идёт', proc: 'закрыт: акт отменён, новое рассмотрение', docFiled: 'исполнен подачей документа', side: 'снят: сторона жалобы изменена', late: 'истёк до записи с сайта', filed: 'исполнен подачей жалобы', closed: 'закрыт: дело обжалуется', superseded: 'заменён сроком следующей инстанции', back: 'снят: жалоба возвращена', sideUser: 'снят после смены стороны жалобы', rebindUser: 'снят после переноса жалобы',
   apHeard: 'закрыт: апелляция рассмотрена', inAppeal: 'истёк: дело уже в апелляции', csHeard: 'закрыт: кассация рассмотрена', inCass: 'истёк: дело уже в кассации' };
 function dlDoneWhy(dl) { if (!dl || !dl.done) return ''; if (dl.sideDone) return 'side'; if (dl.closedWhy && DL_CLOSED[dl.closedWhy]) return dl.closedWhy; return /до записи даты акта|до получения сведений о жалобе/.test(dl.note || '') ? 'late' : ''; }
 function dlDoneLabel(dl) { const w = dlDoneWhy(dl); return w ? DL_CLOSED[w] : 'выполнен'; }
@@ -19186,7 +19198,8 @@ function dlEditModel(prev, v, now) {
 // подтверждение снимается, в заметке сказано почему, срок снова «требует проверки». С 14.10.2026 (аудит) — по кодексу: от
 // мотивированного акта считаются только сроки, которые закон от него считает (next/acts.js), остальные — от даты принятия.
 function dlActBases(c) { const v = c || {}; return { decision: v.kind === 'КоАП' ? (v.koapServedDate || v.koapDate || '') : (v.i1DecisionFullDate || v.i1DecisionDate || (v.kind === 'Уголовное' ? v.crimVerdictDate : '')), appeal: v.apDecisionFullDate || v.apDecisionDate || '', cass: v.csDecisionFullDate || v.csDecisionDate || '' }; }
-function nextActDeadlines(obj, prev, nowISO, hs) { return nextActDeadlinesApply(obj, prev, nowISO, hs); }
+// сборка 364 (O-288): вместе со сроками по актам — сроки уголовного дела из карточки (ui/crimterms.js)
+function nextActDeadlines(obj, prev, nowISO, hs) { const msgs = nextActDeadlinesApply(obj, prev, nowISO, hs); return typeof crimTermsApply === 'function' ? (msgs || []).concat(crimTermsApply(obj, Date.now(), nowISO || todayISO())) : msgs; }
 // «Правила сроков обновлены» (логика rulesReviewFind v299/v301) по правилам новой версии; сроки, которые заменяет акт
 // следующей инстанции (лист и расходы), не предлагаются. Аудит сборки 151 (14.10.2026, A3; урок 152): обзор находит и прежние
 // автосроки, которых по нынешним данным дела правила не дают или основания которых в деле уже нет (orphan) — они остались активными
@@ -19416,6 +19429,61 @@ async function rulesReviewSkip(caseId, act) {
   nav('today');
 }
 function rulesReviewHide() { localStorage.setItem('crm_rules_review_hide', rulesReviewStamp()); nav('today'); }
+
+// ▼▼▼ ui/crimterms.js
+// ═══ ui/crimterms.js — сроки уголовного дела из карточки (O-288, сборка 364; слова пользователя 08.12.2026 «Да, сделать») ═══
+// «Срок меры до», «Срок следствия (дознания) до», «Срок проверки до» только показывались в карточке. Теперь каждая дата — срок дела:
+// «Сегодня», «Задачи», календарь, напоминания. Дату вносит пользователь, поэтому срок подтверждён сразу и с нерабочего дня не переносится.
+// Источник — поле карточки; baseDate — значение поля, по которому срок поставлен: поле то же — правки пользователя в сроке не трогаются,
+// поле изменилось (продление) — срок переносится. Прошедшая дата без своего срока новым сроком не становится.
+function crimTerms(c) {
+  if (!c || c.kind !== 'Уголовное') return [];
+  const iso = v => /^\d{4}-\d{2}-\d{2}$/.test(String(v || '')) ? v : '', out = [];
+  const add = (key, date, title, ev, norm) => { if (date) out.push({ autoKey: 'crim:' + key, date, baseDate: date, title, baseEv: ev, norm }); };
+  const pre = ['', 'Досудебная'].includes(c.stage || ''), st = c.crimStage || '';
+  const m = c.crimMeasure && c.crimMeasure !== 'Не избрана' ? c.crimMeasure : '';
+  if (c.crimMeasure !== 'Не избрана') add('measure', iso(c.crimMeasureUntil), 'Истекает мера пресечения' + (m ? ': ' + m.charAt(0).toLowerCase() + m.slice(1) : ''), 'Поле «Срок меры до» в карточке дела', 'Дата — из карточки дела; срок стражи, домашнего ареста и запрета определённых действий с нерабочего дня не переносится (ч. 2 ст. 128 УПК РФ)');
+  if (pre && !c.crimCourtDate && !c.crimProsecutorDate && !['Доследственная проверка', 'Приостановлено', 'Прекращено', 'У прокурора (ст. 221, 226 УПК)', 'Передано в суд'].includes(st))
+    add('invest', iso(c.crimDeadline), 'Истекает срок следствия (дознания)', 'Поле «Срок следствия (дознания) до» в карточке дела', 'Дата — из карточки дела');
+  if (pre && !c.crimCheckDate && !c.crimStartDate && (!c.crimCheckResult || c.crimCheckResult === 'Проверка идёт'))
+    add('check', iso(c.crimCheckDue), 'Истекает срок проверки сообщения о преступлении', 'Поле «Срок проверки до» в карточке дела', 'Дата — из карточки дела');
+  return out;
+}
+// приводит сроки «crim:…» дела к полям карточки; возвращает сообщения для ленты (пусто — менять нечего)
+function crimTermsApply(c, now, today) {
+  if (!c) return [];
+  const had = Array.isArray(c.deadlines) ? c.deadlines : [], want = crimTerms(c), msgs = [];
+  if (!want.length && !had.some(d => d && /^crim:/.test(String(d.autoKey || '')))) return msgs;
+  c.deadlines = had; const live = new Set(want.map(n => n.autoKey));
+  for (const n of want) {
+    const ex = had.find(d => d && d.autoKey === n.autoKey);
+    if (!ex) {
+      if (n.date < today || dlSkipHit(c, n)) continue;
+      had.push({ id: dlAutoId(c, n.autoKey), title: n.title, date: n.date, note: '', done: false, kind: 'procedural', baseEv: n.baseEv, baseDate: n.baseDate, norm: n.norm, calcDate: n.date, src: 'Карточка дела', autoKey: n.autoKey, confirmedAt: now, confirmedDate: n.date, createdAt: now });
+      msgs.push(n.title + ' — ' + fmtDate(n.date)); continue;
+    }
+    if (ex.baseDate !== n.baseDate) {
+      Object.assign(ex, { title: n.title, date: n.date, calcDate: n.date, baseDate: n.baseDate, confirmedAt: now, confirmedDate: n.date, done: false, updatedAt: now }); delete ex.closedWhy; delete ex.doneAt;
+      msgs.push(n.title + ' — ' + fmtDate(n.date));
+    } else if (ex.done && ex.closedWhy === 'crimEnd') { ex.done = false; ex.updatedAt = now; delete ex.closedWhy; delete ex.doneAt; msgs.push('Срок снова идёт: ' + n.title + ' — ' + fmtDate(ex.date)); }
+    else if (!ex.done && ex.title !== n.title && /^Истекает мера пресечения/.test(ex.title || '')) { ex.title = n.title; ex.updatedAt = now; msgs.push(n.title + ' — ' + fmtDate(ex.date)); }
+  }
+  for (const d of had) if (d && /^crim:/.test(String(d.autoKey || '')) && !d.done && !live.has(d.autoKey)) { d.done = true; d.closedWhy = 'crimEnd'; d.updatedAt = now; msgs.push('Срок закрыт: ' + d.title); }
+  had.sort((a, b) => (a && a.date || '').localeCompare(b && b.date || ''));
+  return msgs;
+}
+// при запуске: даты, внесённые до этой сборки или пришедшие с другого устройства
+async function crimTermsSweep() {
+  const today = todayISO(); let n = 0;
+  for (const c of await getAll('cases')) {
+    if (!c || c._deleted || c.archived || c.status === 'Завершено' || c.kind !== 'Уголовное') continue;
+    if (!crimTermsApply(JSON.parse(JSON.stringify(c)), Date.now(), today).length) continue;
+    const ok = await put('cases', { id: c.id }, { mutate: rec => { if (!rec || rec.archived || rec.status === 'Завершено') return false; return crimTermsApply(rec, Date.now(), today).length ? undefined : false; } });
+    if (ok) n++;
+  }
+  if (n) await refreshCasesCache();
+  return n;
+}
 
 // ▼▼▼ ui/casekind.js
 // ═══ ui/casekind.js — вид дела и ссылки инстанций (O-76, сборка 210) ═══
@@ -25679,7 +25747,9 @@ function stateFeeCalc(o) {
   return { fee, text, norm: `${it.norm} ${cfg.art} НК РФ`, note: it.note || '', title: it.t, needsAmount: !!it.amount };
 }
 // срок от даты: календарное прибавление (как srCalc) и перенос последнего дня с нерабочего на следующий рабочий
-function calcTerm(startISO, n, unit) {
+// custody (O-288): задержание, стража, домашний арест, запрет действий — без переноса с нерабочего дня (ч. 2 ст. 128 УПК); incl — вторая
+// дата, если день начала входит в срок
+function calcTerm(startISO, n, unit, custody) {
   // сборка 264 (аудит 256, U14): дробный срок не округляется («1,5 месяца» давало 2 месяца) — отказ с подсказкой
   n = Number(n) || 0; if (!startISO || !n) return null;
   if (!Number.isInteger(n)) return { error: 'Срок — целое число. Дробный срок (например, полмесяца) переведите в дни по норме, которая его устанавливает, и выберите «Дней»' };
@@ -25691,6 +25761,7 @@ function calcTerm(startISO, n, unit) {
     return { end: d, work: d, moved: false };
   }
   const end = unit === 'd' ? addDaysLocalISO(startISO, n) : addMonthsLocalISO(startISO, unit === 'y' ? n * 12 : n); work = end;
+  if (custody) return { end, work: end, moved: false, incl: addDaysLocalISO(end, -1) };
   while (!isWork(work) && guard++ < 30) work = addDaysLocalISO(work, 1);
   return { end, work, moved: work !== end };
 }
@@ -25839,13 +25910,13 @@ function runCalcIndex() {
 async function openCalcTermSheet() {
   // сборка 264 (аудит 256, U14): «Записать в дело» — форма нового срока выбранного дела с рассчитанной датой (название и подтверждение — за пользователем)
   const cases = (await getAll('cases')).filter(c => c && !c._deleted && !c.archived && c.status !== 'Завершено').sort((a, b) => String(a.number || '').localeCompare(String(b.number || ''), 'ru', { numeric: true }));
-  openSheet('Расчёт срока', `<p class="small muted">Рабочие или календарные дни, месяцы, годы. Если последний день — нерабочий, срок оканчивается в следующий рабочий день (ч. 2 ст. 108 ГПК, ч. 4 ст. 114 АПК, ч. 2 ст. 93 КАС). Начало течения срока и особые правила определяйте по норме.</p>
-    <div class="form-grid">${fInput('sr-date', 'Дата начала', todayISO(), 'type="date"')}${fInput('sr-num', 'Срок', '', 'type="text" inputmode="numeric" autocomplete="off"')}${fSelect('sr-unit', 'Единица', 'd', [['d', 'Дней (календарных)'], ['w', 'Рабочих дней'], ['m', 'Месяцев'], ['y', 'Лет']])}</div>
+  openSheet('Расчёт срока', `<p class="small muted">Рабочие или календарные дни, месяцы, годы. Если последний день — нерабочий, срок оканчивается в следующий рабочий день (ч. 2 ст. 108 ГПК, ч. 4 ст. 114 АПК, ч. 2 ст. 93 КАС, ч. 2 ст. 128 УПК); сроки задержания, стражи, домашнего ареста и запрета действий не переносятся. Начало течения срока и особые правила определяйте по норме.</p>
+    <div class="form-grid">${fInput('sr-date', 'Дата начала', todayISO(), 'type="date"')}${fInput('sr-num', 'Срок', '', 'type="text" inputmode="numeric" autocomplete="off"')}${fSelect('sr-unit', 'Единица', 'd', [['d', 'Дней (календарных)'], ['w', 'Рабочих дней'], ['m', 'Месяцев'], ['y', 'Лет']])}${fSelect('sr-mode', 'Последний день — нерабочий', '', [['', 'Переносится на рабочий'], ['c', 'Не переносится (стража)']])}</div>
     <p class="small muted" id="sr-hint"></p>
     <div id="sr-out" role="status"></div>
     <div class="form-grid">${wide(fCasePick('sr-case', 'Записать в дело (необязательно)', '', cases, 'id', true))}</div>
     <div class="form-actions"><button type="button" class="button" id="sr-save" onclick="srSaveToCase()">${icon('check')}Записать в дело</button></div>`, sheetIsOpen() ? true : undefined);
-  ['sr-date', 'sr-num', 'sr-unit'].forEach(id => { const el = document.getElementById(id); if (el) { el.addEventListener('input', srCalc); el.addEventListener('change', srCalc); } });
+  ['sr-date', 'sr-num', 'sr-unit', 'sr-mode'].forEach(id => { const el = document.getElementById(id); if (el) { el.addEventListener('input', srCalc); el.addEventListener('change', srCalc); } });
   srCalc();
 }
 const SR_HINT = { d: 'Процессуальные сроки в днях по ГПК, АПК и КАС — в рабочих днях: выберите «Рабочих дней».',
@@ -25853,22 +25924,22 @@ const SR_HINT = { d: 'Процессуальные сроки в днях по �
 function srCalc() {
   const out = document.getElementById('sr-out'); if (!out) return;
   const hint = document.getElementById('sr-hint'); if (hint) { hint.textContent = SR_HINT[fv('sr-unit') || 'd'] || ''; hint.hidden = !hint.textContent; }
-  const r0 = calcTerm(fv('sr-date'), clcNum('sr-num'), fv('sr-unit') || 'd');
+  const r0 = calcTerm(fv('sr-date'), clcNum('sr-num'), fv('sr-unit') || 'd', fv('sr-mode') === 'c');
   if (r0 && r0.error) { CALC_LAST.term = null; out.innerHTML = `<p class="small muted" id="sr-error">${esc(r0.error)}</p>`; return; }
   const r = r0; CALC_LAST.term = r;
   // 14.10.2026: год без постановления о переносах — пометка «предварительно» (next/prodcal.js)
   const pre = r && typeof prodcalPrelim === 'function' ? prodcalPrelimText(prodcalPrelim(fv('sr-unit') === 'w' ? fv('sr-date') : r.end, r.work)) : '';
-  out.innerHTML = r ? `<div class="info-box calc-result"><span class="small muted">Дата окончания</span><b class="calc-big" id="sr-end">${esc(calcDateLong(r.end))}</b>${r.moved ? `<span class="small" id="sr-moved">нерабочий день — срок оканчивается ${esc(calcDateLong(r.work))}</span>` : ''}${pre ? `<span class="small muted" id="sr-note">${esc(pre)}</span>` : ''}</div>` : '<p class="small muted">Укажите дату начала и срок</p>';
+  out.innerHTML = r ? `<div class="info-box calc-result"><span class="small muted">Дата окончания</span><b class="calc-big" id="sr-end">${esc(calcDateLong(r.end))}</b>${r.moved ? `<span class="small" id="sr-moved">нерабочий день — срок оканчивается ${esc(calcDateLong(r.work))}</span>` : ''}${r.incl ? `<span class="small" id="sr-incl">если день начала входит в срок — ${esc(calcDateLong(r.incl))}; сверьте с постановлением суда. В дело запишется более ранняя дата</span>` : ''}${pre && !r.incl ? `<span class="small muted" id="sr-note">${esc(pre)}</span>` : ''}</div>` : '<p class="small muted">Укажите дату начала и срок</p>';
 }
 // модель «Записать в дело»: черновик формы срока — дата с учётом переноса, отсчёт от даты начала, порядок исчисления в «Норма / порядок»
-function srDeadlineDraft(startISO, n, unit) {
-  const r = calcTerm(startISO, n, unit); if (!r) return { error: 'Укажите дату начала и срок' }; if (r.error) return { error: r.error };
+function srDeadlineDraft(startISO, n, unit, custody) {
+  const r = calcTerm(startISO, n, unit, custody); if (!r) return { error: 'Укажите дату начала и срок' }; if (r.error) return { error: r.error };
   const num = Number(n), word = unit === 'y' ? plural(num, 'год', 'года', 'лет') : unit === 'm' ? plural(num, 'месяц', 'месяца', 'месяцев') : unit === 'w' ? plural(num, 'рабочий день', 'рабочих дня', 'рабочих дней') : plural(num, 'день', 'дня', 'дней');
-  return { date: r.work, baseDate: startISO, kind: 'procedural', src: 'Калькулятор «Расчёт срока»', norm: num + ' ' + word + (r.moved ? ' (последний день ' + fmtDate(r.end) + ' — нерабочий, перенесён)' : '') };
+  return { date: r.incl || r.work, baseDate: startISO, kind: 'procedural', src: 'Калькулятор «Расчёт срока»', norm: num + ' ' + word + (r.moved ? ' (последний день ' + fmtDate(r.end) + ' — нерабочий, перенесён)' : r.incl ? ' без переноса с нерабочего дня (ч. 2 ст. 128 УПК); день начала включён, иначе — ' + fmtDate(r.end) : '') };
 }
 async function srSaveToCase() {
   const id = fv('sr-case'); if (!id) { toast('Выберите дело, в которое записать срок', true); return; }
-  const d = srDeadlineDraft(fv('sr-date'), clcNum('sr-num'), fv('sr-unit') || 'd'); if (d.error) { toast(d.error, true); return; }
+  const d = srDeadlineDraft(fv('sr-date'), clcNum('sr-num'), fv('sr-unit') || 'd', fv('sr-mode') === 'c'); if (d.error) { toast(d.error, true); return; }
   if (typeof openDeadlineForm === 'function') await openDeadlineForm(id, '', d);
 }
 function openCalcDaysSheet() {
@@ -31980,6 +32051,7 @@ ${typeof helpFig === 'function' ? helpFig('appealtab') : ''}
 <p><b>Шапка дела в листе срока и в «Требует внимания».</b> Лист срока (подтвердить, перенести, добавить срок) сверху показывает дело так же, как карточка: номер и доверитель, вид дела, суд той инстанции, где дело сейчас, судья и «№ дела» в суде. В «Сегодня» → «Требует внимания» у срока и задачи по делу под строкой «номер · доверитель» — вторая строка: суд · № дела · судья.</p>
 <p><b>Напоминание «Заявление о выдаче копии решения».</b> Считается от даты решения в окончательной форме: 5 рабочих дней по ГПК, 3 — по КАС, 5 — по АПК. Если дата окончательной формы в деле не указана, по ГПК и КАС программа прибавляет ещё 10 рабочих дней на составление решения (ч. 2 ст. 199 ГПК, ч. 2 ст. 177 КАС) — в паспорте срока это написано. Впишите дату окончательной формы — срок пересчитается.</p>
 <p><b>Исковая давность.</b> «Изменить» → «Все поля» → «Давность» (гражданские и арбитражные дела): выберите вид требования (общий срок — ст. 196 ГК РФ; ничтожная и оспоримая сделка — п. 1 и 2 ст. 181; страхование — ст. 966; перевозка груза — п. 3 ст. 797; качество работы по подряду — п. 1 ст. 725; трудовые споры — ст. 392 ТК РФ; принятие наследства — п. 1 ст. 1154 ГК РФ) и день, когда доверитель узнал или должен был узнать о нарушении. Программа считает последний день срока; если он выпадает на выходной — показывает обе даты, без переноса и с переносом на рабочий день (ст. 193 ГК РФ), выбор за вами. Пока суд в деле не указан, за 60 дней до конца срока в «Следующем шаге» появляется строка «подать иск до истечения давности». Перерыв и приостановление давности (ст. 202, 203 ГК РФ) и особый порядок начала срока программа не учитывает — проверьте сами. Те же поля есть в обращении; при «Создать дело» они переходят в дело.</p>
+<p><b>Сроки уголовного дела.</b> Даты «Срок меры до», «Срок следствия (дознания) до» и «Срок проверки до» («Изменить» → «Все поля» уголовного дела) сами становятся сроками: они видны на «Сегодня», в «Задачах» и календаре, по ним приходят напоминания. Продлили — поменяйте дату в деле, срок перенесётся. Дело ушло прокурору или в суд, расследование приостановлено — срок следствия закроется сам; прошедшая дата новым сроком не становится. Срок стражи, домашнего ареста и запрета действий с выходного не переносится (ч. 2 ст. 128 УПК РФ); в калькуляторе «Расчёт срока» для них выберите «Не переносится».</p>
 <p><b>Замечания на протокол.</b> «Добавить срок» → «От заседания»: укажите дату заседания (по уголовному делу — дату ознакомления с протоколом) → «Замечания на протокол и аудиозапись». Срок считается от самой поздней по закону даты подписания протокола (ГПК — 3 рабочих дня после заседания, затем 5 рабочих дней на замечания; КАС и АПК — 3 дня после подписания; УПК — 3 суток со дня ознакомления). Если протокол подписан раньше, срок раньше — проверьте дату подписания и подтвердите срок. Нормы по АПК и УПК сверьте по КонсультантПлюс.</p>
 <p><b>Лист и судебные расходы по ходу обжалования.</b> Срок на взыскание судебных расходов — 3 месяца со дня вступления в силу последнего судебного акта, которым закончилось рассмотрение дела (ст. 103.1 ГПК, ч. 2 ст. 112 АПК, ст. 114.1 КАС). Поэтому срок от решения первой инстанции и «Исполнительный лист — не ранее» закрываются, как только дело обжалуется: подана апелляционная жалоба, в форме дела есть номер или ссылка дела в апелляции либо стадия дела «Апелляция» и выше (её поднимают и заседание в апелляционном суде, и данные сайта суда). Закрываются и подтверждённые сроки — об этом отдельная строка при сохранении. Появилось апелляционное определение — сроки от решения заменяются сроками от него, кассационное — сроками от кассационного, определение Верховного Суда (в том числе об отказе в передаче жалобы) — срок расходов считается от него. Если жалоба возвращена или оставлена без рассмотрения, решение остаётся в силе с первоначальной даты: закрытый программой срок возвращается в работу с пометкой (а если он уже прошёл — «проверьте»). Так происходит и тогда, когда в поле даты апелляционного (кассационного) определения записана дата определения о возврате: при результате «Жалоба возвращена» или «Оставлена без рассмотрения» сроки от этой даты не ставятся, а уже поставленные помечаются «правило больше не применяется». Если акт следующей инстанции внесён по ошибке и потом убран (или исправлен результат), сроки, закрытые программой как «заменённые», возвращаются в работу; срок, который вы отметили выполненным сами, так и остаётся выполненным. Заявление о выдаче исполнительного листа по апелляционному акту кассация «Оставлено без изменения» не закрывает — оно остаётся на контроле, пока вы его не отметите; при «Отменено частично», «Отменено полностью» или «Изменено» у него появляется пометка «проверьте, нужен ли лист», а закрывается он, только если кассация отменила акт и направила дело на новое рассмотрение. Слово «заменён» в заметке закрытого срока пишется, только когда в деле есть срок, который его заменил. Подана кассационная жалоба или жалоба в Верховный Суд — срок расходов от прежнего акта не закрывается (жалобу могут вернуть), а получает пометку, что после рассмотрения по существу он будет считаться от нового определения. Результат «Отменено, направлено на новое рассмотрение» (в форме дела или с сайта суда) — от такого акта лист и расходы не ставятся: рассмотрение не закончено, сроки появятся от нового итогового акта. Дела, где сроки по этим правилам нужно закрыть, вернуть или пометить, «Сегодня» показывает в блоке «Правила сроков обновлены» — кнопка «Пересчитать».</p>
 <p><b>Сверка с законом.</b> Нормы, по которым программа считает сроки, раз в месяц сверяются с текстами кодексов на сайте КонсультантПлюс; если статья изменилась, правила сроков обновляются в новой сборке, и «Сегодня» предлагает пересчёт. Сверяется не только текст статьи, но и число каждого срока: 10 дней в программе должны совпадать с «десяти дней» в законе. Сверяются сроки после акта, «Следующий шаг» (срок рассмотрения дела, исполнительный лист), вкладка «Давность» (ГК, ТК, наследство) и подсказка «Дело об АП». Дата последней завершённой сверки — «Настройки» → «О программе» → «Сроки сверены с законом»; там же сказано, как она сделана: сверка 20.11.2026 — вручную, по 73 статьям (6 статей ГПК о заочном решении — 25.11.2026); автоматическая сверка с consultant.ru — раз в месяц, первая — 01.12.2026. Норма и её редакция видны в паспорте срока. По делу мирового судьи после апелляции: гражданское — «Кассационная жалоба в президиум областного суда», 3 месяца со дня изготовления мотивированного апелляционного определения (ст. 375.2 ГПК; если его даты в деле нет — от даты определения, то есть раньше, чем по закону); уголовное — жалоба в президиум без срока, выборочный порядок (ст. 401.3 УПК).</p>
@@ -33620,6 +33692,8 @@ async function caseFetchCard(caseId, opts) {
     const r = await crmCollectorCall({ action: 'collectone', url: c[f], courtNo: c[noField] || '', number: c.number, stage, uid: c.caseUid || '', numbers }, 45000);
     const why = crmCollectorWhy(r);
     if (why) { if (why.cfg) { cfgErr = why.text; break; } errs.push(stage + ': ' + why.text); continue; }
+    // сборка 364 (аудит 361): карточка другого дела, чей номер лишь оканчивается на наш, в дело не пишется
+    if (crmCardForeign(r.j.card, c[noField])) { errs.push(stage + ': ссылка ведёт на другое дело — № ' + r.j.card.number + ', а в карточке № ' + c[noField] + '. Проверьте ссылку'); continue; }
     const res = crmCaseApplyCard(c, r.j.card || {}, sfx), sameCourt = courtNameSame(c['court' + sfx], (r.j.card || {}).court);
     // номер этой инстанции на странице не найден, дело узнано по УИД или другому номеру: замена номера — через ask (crmCaseApplyCard) или
     // сама (номер первой инстанции равен номеру вышестоящей); без номера в карточке — названы номера со страницы
@@ -33764,7 +33838,7 @@ async function openMonitorEventSheet(id, mode) {
     ${actRow}
     ${cmpDlRow}
     ${e.status !== 'applied' ? `<div class="section-label">${c ? 'Другое дело' : 'Привязать к делу'}</div><div class="form-grid">${fCasePick('mon-case', 'Дело', e.caseId || '', cases, 'id', true)}</div>
-    <div class="form-actions">${e.eventType === 'hearing' || (e.date && /заседани|слушани|беседа/i.test(e.title || '')) ? btn('Внести заседание', `monEventHearing('${jsq(e.id)}')`, 'primary small-btn', 'calendar-plus') : ''}${actBtn}${cmp && c && typeof todayComplaintSeen === 'function' ? (cmp.back && cmpOpen.length && typeof todayComplaintDrop === 'function' ? btn('Снять срок', `todayComplaintDrop('${jsq(e.id)}', true)`, 'primary small-btn', 'check') : btn('Разобрано', `todayComplaintSeen('${jsq(e.id)}', true)`, 'primary small-btn', 'check')) : ''}${btn('Привязать к делу', `monEventBind('${jsq(e.id)}')`, 'small-btn', 'briefcase-business')}${btn('Черновик срока', `monEventDeadline('${jsq(e.id)}')`, 'small-btn', 'clock-3')}${e.status !== 'ignored' ? `<button type="button" class="button push-right" onclick="monEventIgnore('${jsq(e.id)}')">${icon('x')}Не применять</button>` : btn('Вернуть в новые', `monEventRestore('${jsq(e.id)}')`, '', 'rotate-ccw')}</div>` : `<div class="info-box">Событие применено${e.appliedAction === 'hearing' ? ' — заседание записано в дело' : e.appliedAction === 'card' ? ' — карточка дела дополнена' : e.appliedAction === 'complaint' ? ' — жалоба разобрана' : ''}.${e.appliedRecordId && e.appliedAction === 'hearing' ? ` <button type="button" class="text-button" onclick="monEventUndoAsk('${jsq(e.appliedRecordId)}')">Отменить применение</button>` : ''}</div>`}
+    <div class="form-actions">${e.eventType === 'hearing' || (e.date && /заседани|слушани|беседа/i.test(e.title || '')) ? btn('Внести заседание', `monEventHearing('${jsq(e.id)}')`, 'primary small-btn', 'calendar-plus') : ''}${actBtn}${cmp && c && typeof todayComplaintSeen === 'function' ? (cmp.back && cmpOpen.length && typeof todayComplaintDrop === 'function' ? btn('Снять срок', `todayComplaintDrop('${jsq(e.id)}', true)`, 'primary small-btn', 'check') : btn('Разобрано', `todayComplaintSeen('${jsq(e.id)}', true)`, 'primary small-btn', 'check')) : ''}${btn('Привязать к делу', `monEventBind('${jsq(e.id)}')`, 'small-btn', 'briefcase-business')}${btn('Черновик срока', `monEventDeadline('${jsq(e.id)}')`, 'small-btn', 'clock-3')}${e.status !== 'ignored' ? `<button type="button" class="button push-right" onclick="monEventIgnore('${jsq(e.id)}')">${icon('x')}Не применять</button>` : btn('Вернуть в новые', `monEventRestore('${jsq(e.id)}')`, '', 'rotate-ccw')}</div>` : `<div class="info-box">Событие применено${e.appliedAction === 'hearing' ? ' — заседание записано в дело' : e.appliedAction === 'card' ? ' — карточка дела дополнена' : e.appliedAction === 'complaint' ? ' — жалоба разобрана' : ''}.${e.appliedRecordId && e.appliedAction === 'hearing' ? ` <button type="button" class="text-button" onclick="monEventUndoAsk('${jsq(e.appliedRecordId)}', '${jsq(e.id)}')">Отменить применение</button>` : ''}</div>`}
     ${typeof monActHtml === 'function' ? monActHtml(e) : ''}
     ${c && typeof openClientMsgSheet === 'function' ? `<div class="actions" style="margin-top:10px">${btn('Сообщить доверителю', `openClientMsgSheet('e', '${jsq(e.id)}')`, 'small-btn', 'message-square')}</div>` : ''}
     ${cmpSideBtns}
@@ -33816,13 +33890,13 @@ async function monEventRestore(id) { const e = await getOne('monitorEvents', id)
 async function monOfferApply(id, procKey, expect) { await crmFlowActApply(id, procKey, expect);await refreshCasesCache(); nav(UI.screen); }
 async function monOfferSkip(id) { await crmFlowActSkip(id); nav(UI.screen); }
 // отмена применения заседания: подтверждение листом (вместо системного confirm v312), затем crmMonUndoHearing
-async function monEventUndoAsk(hid) {
+async function monEventUndoAsk(hid, evId) {
   const h = await getOne('hearings', hid); if (!h) { toast('Заседание уже удалено'); return; }
   const moved = h.movedFrom && h.movedFrom.date;
-  openSheet('Отменить применение', `<p>${moved ? `Заседание по делу ${esc(h.caseNum || '')} вернётся на ${esc(fmtDate(h.movedFrom.date))}${h.movedFrom.time ? ' ' + esc(h.movedFrom.time) : ''} — туда, где оно стояло до переноса по данным суда.` : (typeof crmMonHearCreated === 'function' && !crmMonHearCreated(h, h.monitorEventId ? await getOne('monitorEvents', h.monitorEventId) : null)) ? `Заседание по делу ${esc(h.caseNum || '')} ${esc(fmtDate(h.date))}${h.time ? ' ' + esc(h.time) : ''} внесено вами — программа его только дополнила. Запись останется, снимется только связь с событием; дополненные поля (зал, судья, результат) поправьте в форме заседания.` : `Заседание по делу ${esc(h.caseNum || '')} ${esc(fmtDate(h.date))}${h.time ? ' ' + esc(h.time) : ''}, созданное по данным суда, будет удалено в корзину.`} Событие суда получит отметку «не применять».</p>
-    <div class="form-actions"><button type="button" class="button danger" id="mon-undo-go" onclick="monEventUndo('${jsq(hid)}')">${icon('rotate-ccw')}Отменить применение</button><button type="button" class="button" onclick="sheetBack()">Не отменять</button></div>`, true);
+  openSheet('Отменить применение', `<p>${moved ? `Заседание по делу ${esc(h.caseNum || '')} вернётся на ${esc(fmtDate(h.movedFrom.date))}${h.movedFrom.time ? ' ' + esc(h.movedFrom.time) : ''} — туда, где оно стояло до переноса по данным суда.` : (typeof crmMonHearCreated === 'function' && !crmMonHearCreated(h, evId || h.monitorEventId ? await getOne('monitorEvents', evId || h.monitorEventId) : null)) ? `Заседание по делу ${esc(h.caseNum || '')} ${esc(fmtDate(h.date))}${h.time ? ' ' + esc(h.time) : ''} ${h.monCreated ? 'создано другим событием суда — это его только дополнило' : 'внесено вами — программа его только дополнила'}. Запись останется, снимется только связь с событием; дополненные поля (зал, судья, результат) поправьте в форме заседания.` : `Заседание по делу ${esc(h.caseNum || '')} ${esc(fmtDate(h.date))}${h.time ? ' ' + esc(h.time) : ''}, созданное по данным суда, будет удалено в корзину.`} Событие суда получит отметку «не применять».</p>
+    <div class="form-actions"><button type="button" class="button danger" id="mon-undo-go" onclick="monEventUndo('${jsq(hid)}', '${jsq(evId || '')}')">${icon('rotate-ccw')}Отменить применение</button><button type="button" class="button" onclick="sheetBack()">Не отменять</button></div>`, true);
 }
-async function monEventUndo(hid) { await crmMonUndoHearing(hid); await refreshCasesCache(); closeSheet(); nav(UI.screen); }
+async function monEventUndo(hid, evId) { await crmMonUndoHearing(hid, evId); await refreshCasesCache(); closeSheet(); nav(UI.screen); }
 // ── сборка 236 (O-106, шаг 1): обеспечение иска и судебные расходы внутри основного дела — по словам события, результата, основания и
 // примечания строки движения (отдельные материалы со своим номером — шаги 2–3, вместе с PROC-UNIFY). «Обеспечение» без иска, требований или
 // мер (обеспечение участия, доказательств) не считается
@@ -35693,6 +35767,8 @@ const NEXT_BOOT = {
     // аудит GPT 11.10.2026, п. 8: записи на прежнем номере переименованного дела — один раз за выпуск (ui/forms.js, caseLinksHeal)
     try { if (typeof caseLinksHeal === 'function' && localStorage.getItem('crm_next_caselink_heal') !== BUILD_ID) { const n = await caseLinksHeal(); localStorage.setItem('crm_next_caselink_heal', BUILD_ID); if (n) logErr('next:caselink-heal', new Error('номер дела обновлён в связанных записях: ' + n)); } } catch (e) { logErr('next:caselink-heal', e); }
     // v312: прошедшим заседаниям без результата — статус «Дата прошла» (data/hearings.js, как при запуске прежней программы)
+    // сборка 364 (O-288): сроки меры пресечения, следствия и проверки — из карточек уголовных дел (ui/crimterms.js)
+    try { if (typeof crimTermsSweep === 'function') await crimTermsSweep(); } catch (e) { logErr('next:crimterms', e); }
     try { await hearingsAutoDone(); } catch (e) { logErr('next:hearings-auto', e); }
     // 04.10.2026: дубли событий суда (одно событие, пришедшее двумя путями) удаляются (sync/monitor.js)
     try { if (typeof monEvDedupe === 'function') await monEvDedupe(); } catch (e) { logErr('next:mon-dedupe', e); }
