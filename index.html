@@ -10,8 +10,8 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Санегор">
 <link rel="manifest" id="manifest-placeholder">
-<meta name="build" content="09.12.2026 00:27 · 410239a">
-<meta name="build-no" content="366">
+<meta name="build" content="09.12.2026 02:27 · 73495d9">
+<meta name="build-no" content="367">
 <meta name="theme-color" content="#172c48">
 <title>Санегор</title>
 <style>
@@ -9457,7 +9457,9 @@ async function fsyncDecrypt(text, pass) {
 // аудит 14.10.2026 (свой): правки устройства ещё не в файле — база коллизий файла не сдвигается (как у сервера, sync/pull.js); сдвигает её запись файла
 async function fsyncMergeDump(dump) {
   const r = await mergeIncoming(dump, false, fsyncNeedsWrite() ? { baseKey: null, base: Number(localStorage.getItem(FS_K.base) || 0) } : { baseKey: FS_K.base });
-  if (typeof keySyncTry === 'function' && keySyncTry(dump.settings).length) r.settingsChanged = true;
+  if (typeof keySyncTry === 'function' && keySyncTry(dump.settings, true).length) r.settingsChanged = true;
+  // сборка 367: в файле нет ключей, которые есть здесь, — записать файл (keySyncMissing, sync/keysync.js)
+  try { if (typeof keySyncMissing === 'function' && keySyncMissing(dump.settings)) localStorage.setItem(FS_K.fwd, '1'); } catch (e) { logErr('fsync:keys', e); }
   if (r.added || r.updated || r.settingsChanged || r.purgedMerged) {
     if (typeof srvFwdMark === 'function') srvFwdMark('fs');
     if (typeof srvdbTouch === 'function') srvdbTouch();
@@ -10600,10 +10602,11 @@ function checkoSaveKey(drop) { CHECKO.key = drop ? '' : fv('ck-key'); toast(CHEC
 
 // ═══ sync/keysync.js — ключи сервисов на всех своих устройствах (O-280; поручение 07.12.2026: «все данные должны синхронизироваться… API-ключи») ═══
 // Ключи и раньше уходили с базой внутри шифротекста (collectSettings → _secrets; пароля сервер не знает), но новая версия их не принимала.
-// Теперь при обмене через сервер и «Файл в облаке» принимаются только перечисленные здесь. Не принимаются: адрес и код самого сервера и пароль
-// шифрования (без них обмена нет — их переносит QR-код или копия с паролем), пароль файла в облаке, запасной сервер, PIN.
+// Теперь при обмене через сервер и «Файл в облаке» принимаются только перечисленные здесь. Через «Файл в облаке» — ещё подключение к личному серверу:
+// адрес, код и пароль шифрования (сборка 367, жалоба 09.12.2026 «весь функционал через файл, в том числе настройки сервера»).
+// Не принимаются: пароль файла в облаке, запасной сервер, PIN.
 // Ключи Почты и Telegram лежат на личном сервере и переносить их не нужно.
-const KEYSYNC_SINCE = Date.UTC(2026, 11, 7), KEYSYNC_KEYS = ['crm_dadata_token', 'crm_checko_key', 'crm_ai_key', 'crm_license'], KEYSYNC_COL = ['crm_collector_url', 'crm_collector_secret'];
+const KEYSYNC_SINCE = Date.UTC(2026, 11, 7), KEYSYNC_KEYS = ['crm_dadata_token', 'crm_checko_key', 'crm_ai_key', 'crm_license'], KEYSYNC_COL = ['crm_collector_url', 'crm_collector_secret'], KEYSYNC_SRV = ['crm_srv_url', 'crm_srv_secret', 'crm_sync_pass'];
 if (typeof SYNC_SECRET_KEYS === 'object' && !SYNC_SECRET_KEYS.includes('crm_checko_key')) SYNC_SECRET_KEYS.push('crm_checko_key');
 // сотрудник на общей базе (Справочники → «Сотрудники» → «На этом устройстве работает»): ключи владельца к нему не приходят, его ключи с базой не уходят
 const keySyncStaff = () => { const me = typeof staffMe === 'function' ? staffMe() : ''; return !!me && me !== (typeof staffOwner === 'function' ? staffOwner() : ''); };
@@ -10617,14 +10620,14 @@ if (typeof bumpSecrets === 'function') {
   bumpSecrets = function (keys) { const st = secretStampsGet(), top = Math.max(0, ...[].concat(keys).map(k => Number(st[k] || 0))); if (top > Number(localStorage.getItem('crm_secrets_upd') || 0)) localStorage.setItem('crm_secrets_upd', String(top)); return bumpSecretsPlain(keys); };
 }
 // settings — из расшифрованной базы. Возвращает список принятых ключей. Пустое значение не принимается: стёрли на одном устройстве — на других остаётся
-function keySyncApply(settings) {
+function keySyncApply(settings, viaFile) {
   const sec = settings && settings._secretsIncluded === true && settings._secrets, inc = (settings && settings._secretStamps) || {}, got = [];
   if (!sec || typeof sec !== 'object' || Array.isArray(sec) || keySyncStaff()) return got;
   // хранилище ключей ждёт PIN: что в нём лежит, неизвестно — ключи придут следующим обменом
   if (typeof _sec === 'object' && _sec && _sec.pending) return got;
   const mine = secretStampsGet(), cur = k => localStorage.getItem(k) || '', val = k => Object.prototype.hasOwnProperty.call(sec, k) && typeof sec[k] === 'string' && sec[k].length <= 8000 ? sec[k].trim() : '';
   // метка пустого ключа до сборки 361 — не решение «здесь ключ не нужен», она не мешает первому получению
-  for (const k of [...KEYSYNC_KEYS, ...KEYSYNC_COL]) if (!cur(k) && Number(mine[k] || 0) < KEYSYNC_SINCE) delete mine[k];
+  for (const k of [...KEYSYNC_KEYS, ...KEYSYNC_COL, ...(viaFile ? KEYSYNC_SRV : [])]) if (!cur(k) && Number(mine[k] || 0) < KEYSYNC_SINCE) delete mine[k];
   const at = k => { const n = Number(inc[k] ?? settings._secretsUpd); return Number.isFinite(n) && n > 0 ? Math.min(n, Date.now() + 86400000) : 0; };
   // новее — входящее; равные метки при другом значении — запись ключа здесь сорвалась, берётся входящее
   const fresh = k => { const t = at(k), m = Number(mine[k] || 0); return t > 0 && t >= m; };
@@ -10634,13 +10637,34 @@ function keySyncApply(settings) {
   // коллектор судов: адрес и код — только вместе, адрес проверяется так же, как у кода подключения (sync/pair.js)
   const [u, s] = KEYSYNC_COL.map(val);
   if (u && s && fresh(KEYSYNC_COL[1]) && !nextSrvUrlCheck(u)) { take(KEYSYNC_COL[0], u); take(KEYSYNC_COL[1], s); }
+  // личный сервер — только из файла и только все три значения вместе; здесь подключён другой сервер — не заменяется; отключили здесь — не возвращается
+  if (viaFile) {
+    const n = x => x.replace(/\/+$/, ''), [su, ss, sp] = KEYSYNC_SRV.map(val), here = n(cur(KEYSYNC_SRV[0]));
+    if (su && ss && sp && (here ? here === n(su) : !cur(KEYSYNC_SRV[1])) && !nextSrvUrlCheck(su) && KEYSYNC_SRV.every(fresh)) KEYSYNC_SRV.forEach((k, j) => take(k, j ? (j === 1 ? ss : sp) : (here ? cur(k) : su)));
+  }
   secretStampsSave(mine);
+  if (got.some(k => KEYSYNC_SRV.includes(k))) keySyncSrvOn();
   // пришедший пропуск сам по себе лицензии не даёт: устройство сначала принимает сервер лицензий; мест нет — работа без лицензии (ui/licdev.js)
   if (got.includes('crm_license')) { if (typeof LIC_CACHE !== 'undefined') LIC_CACHE = null; if (typeof licDevForget === 'function') licDevForget(); if (typeof licDevCheck === 'function') licDevCheck(true).catch(e => logErr('keysync:lic', e)); }
   return got;
 }
+// подключение пришло из файла: база сервера читается заново, связь проверяется после окончания обмена с файлом
+function keySyncSrvOn() {
+  localStorage.removeItem('crm_next_srv_checked'); if (typeof SRVDB === 'object') SRVDB.ver = 0; if (typeof SRVDB2 === 'object') SRVDB2.ver = 0;
+  if (typeof nextServerCheck !== 'function') return;
+  setTimeout(() => nextServerCheck().then(r => { if (typeof toast === 'function') toast(r.ok ? 'Личный сервер подключён: настройки пришли через файл в облаке' : 'Настройки сервера пришли через файл, но связи с ним нет: ' + r.error, !r.ok); }).catch(e => logErr('keysync:srv', e)), 3000);
+}
+// файл записало устройство, у которого ключей нет, — записать его снова со своими, иначе третье устройство их не получит. Не чаще раза в 6 часов:
+// на другом устройстве ключ мог быть убран намеренно, и два устройства не должны переписывать файл по кругу
+function keySyncMissing(settings, now) {
+  if (keySyncStaff() || (typeof _sec === 'object' && _sec && _sec.pending)) return false;
+  const sec = (settings && settings._secrets) || {}, t = now || Date.now();
+  if (![...KEYSYNC_KEYS, ...KEYSYNC_COL, ...KEYSYNC_SRV].some(k => localStorage.getItem(k) && !sec[k])) return false;
+  if (t - Number(localStorage.getItem('crm_fsync_keys_at') || 0) < 6 * 3600000) return false;
+  localStorage.setItem('crm_fsync_keys_at', String(t)); return true;
+}
 // сбой приёма ключей не должен мешать обмену базой
-function keySyncTry(settings) { try { return keySyncApply(settings); } catch (e) { logErr('keysync', e); return []; } }
+function keySyncTry(settings, viaFile) { try { return keySyncApply(settings, viaFile); } catch (e) { logErr('keysync', e); return []; } }
 
 // ▼▼▼ sync/monitor.js
 // ═══ sync/monitor.js — мониторинг судов (этап 4, часть 1): логика v312 (v165–v299) перенесена из прежней программы ═══
@@ -11764,7 +11788,7 @@ function crmCollectorHttpHint(code) {
 // 12.10.2026 (журнал ошибок пользователя): «сайт суда отвечает медленно» писалось и при отправке списка дел, где сайты судов не участвуют, —
 // причина называлась неверно (уроки 60, 62, 80, 99). Текст — по действию: сайты судов обходят только collect и collectone.
 function crmCollectorSlowHint(action, ms) {
-  if (action === 'collect' || action === 'collectone' || action === 'courtsearch') return 'нет ответа за отведённое время — сайт суда отвечает медленно, повторите позже';
+  if (action === 'collect' || action === 'collectone' || action === 'courtsearch' || action === 'uidsearch') return 'нет ответа за отведённое время — сайт суда отвечает медленно, повторите позже';
   return 'функция коллектора не ответила за ' + Math.round((ms || 30000) / 1000) + ' с (сайты судов в этом действии не участвуют — молчит сама функция). Что с ней было — в журнале: Яндекс Облако → collector-sud → «Логи»';
 }
 // «Failed to fetch» браузер даёт в нескольких случаях, и по самой ошибке их не различить: неверный адрес или функция не публичная; нет связи
@@ -16009,7 +16033,7 @@ function navDevSet(on) {
 // Параметры проверки интерфейса (ui_check.py читает их из программы) — состав экранов и листов новой версии.
 window.UI_MANIFEST = {
   screens: NAV_ITEMS.map(i => i.id),
-  sheets: ['openLookSheet()', 'openPairToPcSheet()', 'openPairFromPhoneSheet()', 'openWidgetSheet()', 'openTimeForm()', 'openTimeUnbilled()', 'openPhoneSetup()', "openCourtContacts('ДК1')", "openCaseMatters('ДК1')","openCaseFee('ДК1')", "openCaseHandover('ДК1')","openFieldSrcSheet('ДК1')","openCaseChronoSheet('Д-42/2026')", 'openPriceSheet()', 'openCourtSearchSheet()', 'openTaxCalSheet()', 'openDeadlinePick()',"openPhotoPdfSheet('ДК1')", "openPartyCheckSheet('ООО «Вымышленный Пример»', '3305000001', 'ДК1')","openClientPageSheet('Д-42/2026')", "openAppointSheet('Д-42/2026')", 'openAppointReportSheet()', "openPackSheet('Д-42/2026')", 'openDocDiffSheet()', "openFilingSheet('ДОКП1')", "openClientWaitTask('Д-42/2026','Вымыслов')", "openPayQrSheet('Ф1')", "openClientMsgSheet('c','Д-42/2026')", "openClientMsgSheet('h','Х2')", 'openKeysSheet()', "openCourtSites('Д-42/2026')", "openImportSheet('clients')", "openSnapRbSheet('file',0,{})", 'openSnapRbUndo()', "openChecklistApply('Д-42/2026')", 'openChecklistEditor()', "openCaseSummarySheet('Д-42/2026')", "openCaseSummarySheet('Д-42/2026', 'client')", "openDocTplPicker('case','Д-42/2026')", "openDocTplDoc('case','Д-42/2026','b:pretension')", "openDocTplDoc('case','Д-42/2026','b:expenses')", "openDocTplDoc('case','Д-42/2026','b:agreement')", "openDocTplPicker('client','К2')", "openDocTplPicker('lead','ОБ1')", 'openTplListSheet()', "openTplForm('','motion')", 'openLawyerProfileSheet()',"openRefEditSheet('courts')", "openCourtInfoForm('Ковровский городской суд')", 'openCourtsSheet()', "openCourtsSheet('4922')", "openCourtsSheet('Ковров')", "openCourtCard('Ковровский городской суд')", "openCourtCard('Владимирский областной суд')", "openJudgeCard('Смирнова Е. В.')",'openHolidaysSheet()', 'openIntegritySheet()', 'openCasesColsSheet()', 'openYcSetupSheet()', 'openPairOutSheet()', 'openTodayLayoutSheet()', "openPairInSheet('')", "openPairInSheet('CRM1.AbcdefghijAbcdefghijAbcdefghijAbcdefghijAbcdefghij')",'openRemindSheet()', 'openAutomationSheet()', 'openCalFeedSheet()', 'openDevCalSheet()', 'openCalImportSheet()', "openToCalSheet('hearings','Х3')", 'openLicenseSheet()', "openContactSheet('К2')", "openCaseDocs('Д-42/2026')", "openStateFeeSheet()", "openSecuritySheet()", "openHelpSection('cases')", "openHelpTopic('start', 'help-words')", "openEulaSheet(false)", "openPrintSheet()", "openDevRemindSheet()", "openQuickSheet()", "openPoaForm()", "openCalc395Sheet()", 'openSettingsSheet()', 'openCreateSheet()', 'openBackupSheet()', "openCaseForm().then(() => guardPrompt('close'))", "openDbSizeSheet(dbSizeModel({cases:[{id:'a',number:'Д-1/2026',subject:'Спор'}],hearings:[{id:'h',result:'Отложено'}]},{}))", "openPushConfirm({ok:true,ver:1,model:mergePreviewModel({cases:[{id:'a',_upd:2}]},{cases:[]},0),conflicts:[],conflictsTotal:0,size:{fits:true,fitsOld:false,request:2790000,effective:2790000,needOld:313,limit:3500000,oldLimit:2740000}})", "openSrvHistorySheet({ok:true,items:[{ver:1790000000000,bytes:1200000},{ver:1789900000000,bytes:1190000}]})", "openMergePreviewSheet({ok:true,ver:1,model:mergePreviewModel({cases:[{id:'a',_upd:2}]},{cases:[{id:'b',_upd:1}]},0),conflicts:[],conflictsTotal:0})", "openCaseCardResult('Д-42/2026', { done: ['судья: Смирнова Е. В.'], errs: ['Апелляция: нет ответа'], ask: [{ val: '2-1234/2026', label: 'номер дела в суде', was: '2-1243/2026' }] })", 'openDadataSheet()', 'openCheckoSheet()', 'openPochtaSheet()', 'openMonitorSettingsSheet()', "openMonitorEventSheet('МН1')", "openMonitorEventSheet('МН2')", "openMonitorEventSheet('МН3')", "openMonitorEventSheet('МН4')", "openMonitorEventSheet('МН5')", "openPartyFix('Д-16/2026')", "openCaseSuspend('Д-42/2026')","openCaseSheet('Д-36/2026')", "openProcNew('Д-36/2026')", "openProcSheet('Д-36/2026', 'pr-seed-ap1')", "openProcSheet('Д-36/2026', 'cur:appeal')", "openProcForm('Д-36/2026')", "openProcForm('Д-36/2026', 'pr-seed-cs1')", "openMonitorEventSheet('МН6')", "openProcRebind('МН6')", 'openErrlogSheet()', 'openCmdResultsSheet()', 'openDataStateSheet()', 'openViewDiagSheet()', 'openFinanceForm()', "openFinanceSheet('Ф1')", "openFinanceSheet('Ф4')", "openFinanceSheet('Ф2')", "openPayForm('Ф1')", "openPayForm('Ф1', 'п1')", "openPlanForm('Ф1')", "openStageForm('Ф1', '')", "openStageForm('Ф1', 'э1')", 'openExpenseForm()', 'openLeadForm()', "openLeadSheet('ОБ1')", "openLeadSheet('ОБ3')", 'openClientForm()', "openClientSheet('К2')", "openClientSheet('К5')", 'openMailForm()', "openMailSheet('ПС1')", "openMailSheet('ПС2')", "openMailSheet('ПС3')", "openEnvelopeSheet('ПС1')", 'openSyncSheet()', 'showConflictsSheet()', 'openRefsSheet()', 'openHelpSheet()', 'openMoreSheet()', "openSearchSheet('Иванов')", "openCalcPenaltySheet()", 'openCalcIndexSheet()', 'openCalcTermSheet()', 'openCalcDaysSheet()', 'openKeyRatesSheet()', 'openCpiSheet()', "openCalcLinksSheet('consultant')", "openJudgeInfoForm('Смирнова Е. В.')", "openCaseSheet('Д-42/2026')", 'openCaseForm()', "openCaseForm('Д-42/2026')", "openCaseForm('Д-42/2026', true)", "openCaseFormTab('Д-42/2026', 'agreement')", "openCaseForm('Д-39/2026', true).then(() => caseTabPick('crim1'))", "openCaseForm('ДК1', true).then(() => caseTabPick('koap'))", "openCaseSheet('ДК1')", "openHearPartSheet('Д-12/2026')", "openDeadlineSheet('Д-41/2026', 'dl-41a')", "openDeadlineSheet('Д-41/2026', 'dl-41d')", "openDeadlineSheet('Д-41/2026', 'dl-41e')", "openDeadlineSheet('Д-41/2026', 'dl-41f')","openDeadlineAdd('Д-41/2026')", "openDeadlineForm('Д-41/2026', '')", 'openTaskForm()', "openHearingForm('', 'Д-42/2026')", 'openMeetingForm()', "openMeetingForm('В1')", "openAfterHearing('ХД1')", "openAfterHearing('ХД1', 'decision')", "openDepositForm('', 'Д-42/2026')", 'openOrdersSheet()', "openOrderForm('', 'Д-42/2026')", "openPartiesForm('Д-42/2026')", "openClientAdd('Д-42/2026')", 'openCardsAllSheet()', 'openBookSheet()', 'openAskSheet()', "openLeadSheet('О-ask-qseed1')",'openBlobAuditSheet()', 'openFsyncSheet()', "openFsyncHelpSheet('gdrive')", "openClientMerge('n:сидоров олег викторович')", 'openSecretsRecover()', 'openSecretsReset()', 'openProcUnifySheet()', 'procMigrateSheet()', "openTodayColorSheet('mon')", 'openTrashSheet()', "openDeleteSheet('cases', 'Д-42/2026')", "openPurgeSheet('', '')"],
+  sheets: ['openLookSheet()', 'openPairToPcSheet()', 'openPairFromPhoneSheet()', 'openWidgetSheet()', 'openTimeForm()', 'openTimeUnbilled()', 'openPhoneSetup()', "openCourtContacts('ДК1')", "openCaseMatters('ДК1')","openCaseFee('ДК1')", "openCaseHandover('ДК1')","openFieldSrcSheet('ДК1')","openCaseChronoSheet('Д-42/2026')", 'openPriceSheet()', 'openCourtSearchSheet()', "openGasSheet('ДК1')", 'openDtxFields()', "openUidSearch('ДК1')", 'openTaxCalSheet()', 'openDeadlinePick()',"openPhotoPdfSheet('ДК1')", "openPartyCheckSheet('ООО «Вымышленный Пример»', '3305000001', 'ДК1')","openClientPageSheet('Д-42/2026')", "openAppointSheet('Д-42/2026')", 'openAppointReportSheet()', "openPackSheet('Д-42/2026')", 'openDocDiffSheet()', "openFilingSheet('ДОКП1')", "openClientWaitTask('Д-42/2026','Вымыслов')", "openPayQrSheet('Ф1')", "openClientMsgSheet('c','Д-42/2026')", "openClientMsgSheet('h','Х2')", 'openKeysSheet()', "openCourtSites('Д-42/2026')", "openImportSheet('clients')", "openSnapRbSheet('file',0,{})", 'openSnapRbUndo()', "openChecklistApply('Д-42/2026')", 'openChecklistEditor()', "openCaseSummarySheet('Д-42/2026')", "openCaseSummarySheet('Д-42/2026', 'client')", "openDocTplPicker('case','Д-42/2026')", "openDocTplDoc('case','Д-42/2026','b:pretension')", "openDocTplDoc('case','Д-42/2026','b:expenses')", "openDocTplDoc('case','Д-42/2026','b:agreement')", "openDocTplPicker('client','К2')", "openDocTplPicker('lead','ОБ1')", 'openTplListSheet()', "openTplForm('','motion')", 'openLawyerProfileSheet()',"openRefEditSheet('courts')", "openCourtInfoForm('Ковровский городской суд')", 'openCourtsSheet()', "openCourtsSheet('4922')", "openCourtsSheet('Ковров')", "openCourtCard('Ковровский городской суд')", "openCourtCard('Владимирский областной суд')", "openJudgeCard('Смирнова Е. В.')",'openHolidaysSheet()', 'openIntegritySheet()', 'openCasesColsSheet()', 'openYcSetupSheet()', 'openPairOutSheet()', 'openTodayLayoutSheet()', "openPairInSheet('')", "openPairInSheet('CRM1.AbcdefghijAbcdefghijAbcdefghijAbcdefghijAbcdefghij')",'openRemindSheet()', 'openAutomationSheet()', 'openCalFeedSheet()', 'openDevCalSheet()', 'openCalImportSheet()', "openToCalSheet('hearings','Х3')", 'openLicenseSheet()', "openContactSheet('К2')", "openCaseDocs('Д-42/2026')", "openStateFeeSheet()", "openSecuritySheet()", "openHelpSection('cases')", "openHelpTopic('start', 'help-words')", "openEulaSheet(false)", "openPrintSheet()", "openDevRemindSheet()", "openQuickSheet()", "openPoaForm()", "openCalc395Sheet()", 'openSettingsSheet()', 'openCreateSheet()', 'openBackupSheet()', "openCaseForm().then(() => guardPrompt('close'))", "openDbSizeSheet(dbSizeModel({cases:[{id:'a',number:'Д-1/2026',subject:'Спор'}],hearings:[{id:'h',result:'Отложено'}]},{}))", "openPushConfirm({ok:true,ver:1,model:mergePreviewModel({cases:[{id:'a',_upd:2}]},{cases:[]},0),conflicts:[],conflictsTotal:0,size:{fits:true,fitsOld:false,request:2790000,effective:2790000,needOld:313,limit:3500000,oldLimit:2740000}})", "openSrvHistorySheet({ok:true,items:[{ver:1790000000000,bytes:1200000},{ver:1789900000000,bytes:1190000}]})", "openMergePreviewSheet({ok:true,ver:1,model:mergePreviewModel({cases:[{id:'a',_upd:2}]},{cases:[{id:'b',_upd:1}]},0),conflicts:[],conflictsTotal:0})", "openCaseCardResult('Д-42/2026', { done: ['судья: Смирнова Е. В.'], errs: ['Апелляция: нет ответа'], ask: [{ val: '2-1234/2026', label: 'номер дела в суде', was: '2-1243/2026' }] })", 'openDadataSheet()', 'openCheckoSheet()', 'openPochtaSheet()', 'openMonitorSettingsSheet()', "openMonitorEventSheet('МН1')", "openMonitorEventSheet('МН2')", "openMonitorEventSheet('МН3')", "openMonitorEventSheet('МН4')", "openMonitorEventSheet('МН5')", "openPartyFix('Д-16/2026')", "openCaseSuspend('Д-42/2026')","openCaseSheet('Д-36/2026')", "openProcNew('Д-36/2026')", "openProcSheet('Д-36/2026', 'pr-seed-ap1')", "openProcSheet('Д-36/2026', 'cur:appeal')", "openProcForm('Д-36/2026')", "openProcForm('Д-36/2026', 'pr-seed-cs1')", "openMonitorEventSheet('МН6')", "openProcRebind('МН6')", 'openErrlogSheet()', 'openCmdResultsSheet()', 'openDataStateSheet()', 'openViewDiagSheet()', 'openFinanceForm()', "openFinanceSheet('Ф1')", "openFinanceSheet('Ф4')", "openFinanceSheet('Ф2')", "openPayForm('Ф1')", "openPayForm('Ф1', 'п1')", "openPlanForm('Ф1')", "openStageForm('Ф1', '')", "openStageForm('Ф1', 'э1')", 'openExpenseForm()', 'openLeadForm()', "openLeadSheet('ОБ1')", "openLeadSheet('ОБ3')", 'openClientForm()', "openClientSheet('К2')", "openClientSheet('К5')", 'openMailForm()', "openMailSheet('ПС1')", "openMailSheet('ПС2')", "openMailSheet('ПС3')", "openEnvelopeSheet('ПС1')", 'openSyncSheet()', 'showConflictsSheet()', 'openRefsSheet()', 'openHelpSheet()', 'openMoreSheet()', "openSearchSheet('Иванов')", "openCalcPenaltySheet()", 'openCalcIndexSheet()', 'openCalcTermSheet()', 'openCalcDaysSheet()', 'openKeyRatesSheet()', 'openCpiSheet()', "openCalcLinksSheet('consultant')", "openJudgeInfoForm('Смирнова Е. В.')", "openCaseSheet('Д-42/2026')", 'openCaseForm()', "openCaseForm('Д-42/2026')", "openCaseForm('Д-42/2026', true)", "openCaseFormTab('Д-42/2026', 'agreement')", "openCaseForm('Д-39/2026', true).then(() => caseTabPick('crim1'))", "openCaseForm('ДК1', true).then(() => caseTabPick('koap'))", "openCaseSheet('ДК1')", "openHearPartSheet('Д-12/2026')", "openDeadlineSheet('Д-41/2026', 'dl-41a')", "openDeadlineSheet('Д-41/2026', 'dl-41d')", "openDeadlineSheet('Д-41/2026', 'dl-41e')", "openDeadlineSheet('Д-41/2026', 'dl-41f')","openDeadlineAdd('Д-41/2026')", "openDeadlineForm('Д-41/2026', '')", 'openTaskForm()', "openHearingForm('', 'Д-42/2026')", 'openMeetingForm()', "openMeetingForm('В1')", "openAfterHearing('ХД1')", "openAfterHearing('ХД1', 'decision')", "openDepositForm('', 'Д-42/2026')", 'openOrdersSheet()', "openOrderForm('', 'Д-42/2026')", "openPartiesForm('Д-42/2026')", "openClientAdd('Д-42/2026')", 'openCardsAllSheet()', 'openBookSheet()', 'openAskSheet()', "openLeadSheet('О-ask-qseed1')",'openBlobAuditSheet()', 'openFsyncSheet()', "openFsyncHelpSheet('gdrive')", "openClientMerge('n:сидоров олег викторович')", 'openSecretsRecover()', 'openSecretsReset()', 'openProcUnifySheet()', 'procMigrateSheet()', "openTodayColorSheet('mon')", 'openTrashSheet()', "openDeleteSheet('cases', 'Д-42/2026')", "openPurgeSheet('', '')"],
   nav: "nav('{s}')", activeScreen: '.screen.active', sheetRoot: 'sheetContent', sheetOpen: 'dialog[open], #side:not([hidden])', sheetTitle: 'h2',
   sidebar: '.sidebar', sidebarItem: 'button.nav-item:not(.nav-width)', topbar: '.topbar', more: 'openMoreSheet()',
   required: ['openSettingsSheet', 'openRefsSheet', 'openSyncSheet', 'openHelpSheet'], scrollScreen: 'today',
@@ -16822,7 +16846,7 @@ async function openSettingsSheet(sub) {
     <div class="section-label" id="set-g-sync">Обмен и сервер</div>
     <div class="list-rows set-list">${typeof openPairInSheet === 'function' ? (typeof nextSrvConfigured === 'function' && nextSrvConfigured() && nextSrvChecked() ? `<button type="button" class="list-btn" id="set-pair" onclick="openPairOutSheet(true)"><span>Подключить телефон или планшет</span><span class="muted">QR-код — адрес и код сервера вводить не нужно</span></button>` : `<button type="button" class="list-btn" id="set-pair" onclick="openPairInSheet('', true)"><span>Подключиться по QR-коду</span><span class="muted">сервер уже работает на другом вашем устройстве</span></button>`) : ''}<button type="button" class="list-btn" id="set-cloud" onclick="openYcSetupSheet()"><span>Свой сервер в Яндекс Облаке</span><span class="muted">${SRV.url && SRV.secret ? 'подключён' : 'создать или подключить — по шагам'}</span></button><button type="button" class="list-btn" id="set-fsync" onclick="openFsyncSheet()"><span>Файл в облаке</span><span class="muted">${typeof fsyncStateText === 'function' && fsyncUsed() ? esc(fsyncStateText()) : 'синхронизация без своего сервера: Google Диск, Яндекс Диск, Dropbox, OneDrive'}</span></button>${typeof openDataStateSheet === 'function' ? '<button type="button" class="list-btn" id="set-datastate" onclick="openDataStateSheet()"><span>Состояние данных</span><span class="muted">что на устройстве, что отправлено, какие есть копии</span></button>' : ''}${typeof openAutomationSheet === 'function' ? `<button type="button" class="list-btn" id="set-auto" onclick="openAutomationSheet()"><span>Автоматизация</span><span class="muted">${esc(autoSettingsLine())}</span></button>` : ''}</div>
     <div class="section-label" id="set-g-notify">Уведомления и календарь</div>
-    <div class="list-rows set-list"><button type="button" class="list-btn" id="set-devremind" onclick="openDevRemindSheet()"><span>Напоминания на устройстве</span><span class="muted">${typeof devrOn === 'function' && devrOn() ? 'включены' : 'выключены'}</span></button><button type="button" class="list-btn" id="set-remind" onclick="openRemindSheet()"><span>Напоминания в Telegram</span><span class="muted">${srvRemindOn() ? 'передаются на сервер' : 'выключены'}</span></button><button type="button" class="list-btn" id="set-calfeed" onclick="openCalFeedSheet()"><span>Лента календаря</span><span class="muted">${typeof calFeedStateText === 'function' ? esc(calFeedStateText()) : 'подписка в календаре телефона'}</span></button><button type="button" class="list-btn" id="set-devcal" onclick="openDevCalSheet()"><span>Google Календарь</span><span class="muted">${typeof devcalStateText === 'function' ? esc(devcalStateText()) : 'в приложении для Android'}</span></button>${typeof widgetApp === 'function' && widgetApp() ? `<button type="button" class="list-btn" id="set-widget" onclick="openWidgetSheet()"><span>Виджет на рабочем столе</span><span class="muted">${esc(widgetStateText())}</span></button>` : ''}${typeof openCalImportSheet === 'function' ? `<button type="button" class="list-btn" id="set-calimp" onclick="openCalImportSheet()"><span>События из календаря</span><span class="muted">${esc(calImpStateText())}</span></button>` : ''}</div>
+    <div class="list-rows set-list"><button type="button" class="list-btn" id="set-devremind" onclick="openDevRemindSheet()"><span>Напоминания на устройстве</span><span class="muted">${typeof devrOn === 'function' && devrOn() ? 'включены' : 'выключены'}</span></button><button type="button" class="list-btn" id="set-remind" onclick="openRemindSheet()"><span>Напоминания в Telegram</span><span class="muted">${!srvRemindOn() ? 'выключены' : SRV.url && SRV.secret ? 'передаются на сервер' : 'сервер не подключён'}</span></button><button type="button" class="list-btn" id="set-calfeed" onclick="openCalFeedSheet()"><span>Лента календаря</span><span class="muted">${typeof calFeedStateText === 'function' ? esc(calFeedStateText()) : 'подписка в календаре телефона'}</span></button><button type="button" class="list-btn" id="set-devcal" onclick="openDevCalSheet()"><span>Google Календарь</span><span class="muted">${typeof devcalStateText === 'function' ? esc(devcalStateText()) : 'в приложении для Android'}</span></button>${typeof widgetApp === 'function' && widgetApp() ? `<button type="button" class="list-btn" id="set-widget" onclick="openWidgetSheet()"><span>Виджет на рабочем столе</span><span class="muted">${esc(widgetStateText())}</span></button>` : ''}${typeof openCalImportSheet === 'function' ? `<button type="button" class="list-btn" id="set-calimp" onclick="openCalImportSheet()"><span>События из календаря</span><span class="muted">${esc(calImpStateText())}</span></button>` : ''}</div>
     <div class="section-label" id="set-g-site">Сайт и доверители</div>
     <div class="list-rows set-list"><button type="button" class="list-btn" id="set-book" onclick="openBookSheet()"><span>Онлайн-запись на консультацию</span><span class="muted">${!SRV.url ? 'нужен свой сервер' : typeof bookCfg === 'function' && bookCfg().enabled ? 'включена' : 'выключена'}</span></button>${typeof openAskSheet === 'function' ? `<button type="button" class="list-btn" id="set-ask" onclick="openAskSheet()"><span>Вопросы с сайта</span><span class="muted">${!SRV.url ? 'нужен свой сервер' : askCfg().enabled ? 'страница «Задать вопрос» принимает вопросы' : 'страница «Задать вопрос» и кнопка для сайта'}</span></button>` : ''}</div>
     <div class="section-label" id="set-g-ext">Внешние службы</div>
@@ -20639,6 +20663,23 @@ function todayClashItems(hearings, meetings, today, caseOf, ack) {
 }
 // аудит 14.10.2026: «сегодня» для скрытия, сворачивания и «Не ошибка» — по тому же поясу, что строит экран (tzNow), а не по дате устройства:
 // в поездке на восток дата устройства опережает, и «×» не скрывал строку, а отметка наложения снималась сразу
+// сборка 367 (проверка на компьютере пользователя 08.12.2026): программа, открытая со вчера, показывала вчерашние «Сегодня» и «Завтра» до перезапуска.
+// Смена суток — по часам раз в минуту и при возврате в окно; открытая карточка, форма или набор текста — ждём следующей проверки
+const DAY_WATCH = { day: '', timer: null };
+function dayWatchCheck() {
+  const d = todayKeyISO(); if (!DAY_WATCH.day) { DAY_WATCH.day = d; return false; }
+  if (d === DAY_WATCH.day || !UI.ready || sheetIsOpen()) return false;
+  const a = document.activeElement; if (a && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName || '') && document.visibilityState === 'visible') return false;
+  DAY_WATCH.day = d; nav(UI.screen); return true;
+}
+function dayWatchStart() {
+  if (DAY_WATCH.timer) return;
+  DAY_WATCH.day = todayKeyISO();
+  const go = () => { try { dayWatchCheck(); } catch (e) { logErr('day:watch', e); } };
+  DAY_WATCH.timer = setInterval(go, 60000);
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') go(); });
+  window.addEventListener('focus', go);
+}
 function todayKeyISO() { return (typeof tzNow === 'function' && typeof localISO === 'function') ? localISO(tzNow()) : todayISO(); }
 async function todayClashAck(key) {
   const x = TODAY_LAST && TODAY_LAST.important.find(i => i.key === key); if (!x || !x.sig) return;
@@ -20778,6 +20819,8 @@ function todayModel(d, now, hidden) {
   // v169 (рассмотрения дела, ui/proceedings.js): суд направил дело на новое рассмотрение — «Создать новое рассмотрение»; событие суда, которое
   // не отнести к рассмотрению, — «Требует привязки»
   if (typeof procTodayItems === 'function') procTodayItems(d.monitorEvents || [], cases, today).forEach(x => imp.push(x));
+  // сборка 367 (O-292): дело нашлось по УИД в вышестоящем суде (ui/uidsearch.js)
+  if (typeof uidTodayItems === 'function') uidTodayItems(cases, today).forEach(x => imp.push(x));
   // 21.10.2026 (разбор ЮрТопоса, п. 1, ui/hints.js): срочные подсказки по делу — судебный акт без срока после него, долг без напоминания
   // сборка 213 (Ш-16): доверитель ждёт ответа, срок задачи ещё не наступил (ui/nextstep.js)
   if (typeof clientWaitTodayItems === 'function') clientWaitTodayItems(tasks, caseOf, today).forEach(x => imp.push(x));
@@ -22608,9 +22651,11 @@ async function openCourtSites(caseId) {
     : `<div class="info-box" id="cs-noinst">Ссылок на дело на сайтах судов в деле нет. Вставьте ссылку на карточку дела с сайта суда в форму дела («Изменить» → вкладка инстанции → «Ссылка на дело») — тогда она откроется отсюда одним нажатием, а мониторинг будет следить за делом.</div>`;
   if (typeof sheetFreeze === 'function') sheetFreeze();
   openSheet('Дело на сайтах судов', `${kad}${inst}
+    ${m.arb || (c.linkApp && c.linkCass) ? '' : `<div class="actions" id="cs-uid">${btn('Найти в апелляции и кассации', `openUidSearch('${jsq(c.id)}')`, 'small-btn', 'search')}</div>`}
     <div class="section-label">${m.arb ? 'Арбитражное дело' : 'Суд общей юрисдикции'}</div>
     ${m.num ? '' : `<p class="small muted" id="cs-nonum">Номер дела в суде не указан — поиск на сайте придётся вести по сторонам или по номеру, когда он появится.</p>`}
     <div class="list-rows" id="cs-quick">${m.quick.filter(x => x.key !== 'fssp').map(x => go(x)).join('')}</div>
+    <div class="actions" id="cs-gas">${btn('Данные для подачи', `openGasSheet('${jsq(c.id)}')`, 'small-btn', 'files')}</div>
     <div class="section-label">Исполнительное производство</div>
     <div class="list-rows" id="cs-fssp">${go(m.quick.find(x => x.key === 'fssp'))}</div>
     <p class="small muted">Сайты открываются в браузере. Номер для поиска программа копирует сама — вставьте его в поле поиска на сайте. Из-за рубежа сайты судов могут не открываться без VPN.</p>
@@ -23561,7 +23606,7 @@ SCREENS.correspondence = async function () {
   // 13.10.2026 (этап 5 плана по ЮрТопосу): у строки — срок ответа и «вручено — задача?» (ui/mailx.js); под фильтрами — когда статусы обновлялись сами
   const today = todayISO(), xb = x => (typeof mailxRowBadges === 'function' ? mailxRowBadges(x, today) : '');
   const rows = m.rows.map(r => { const c = r.m.caseNum ? CASES_BY_NUM[r.m.caseNum] : null; return `<button type="button" class="list-btn mail-row" onclick="openMailSheet('${jsq(r.m.id)}')"><span><span class="task-title">${esc(cap1(r.title))}</span><span class="task-sub">${esc([r.m.dir === 'in' ? 'входящее' : 'исходящее', mailIsPostal(r.m) ? r.m.barcode : r.m.channel, c ? [c.number, c.client].filter(Boolean).join(' · ') : ''].filter(Boolean).join(' · '))}</span></span><span class="mail-right">${badge(r.status, r.cls)}${r.m.needsAction && mailIsPostal(r.m) ? badge('требует действия', 'warn') : ''}${xb(r.m)}${mailRowDate(r.m) ? `<span class="muted small">${esc(mailRowDate(r.m))}</span>` : ''}</span></button>`; }).join('');
-  return pageHead('Переписка', `${m.counts.all} ${plural(m.counts.all, 'запись', 'записи', 'записей')}`, btn('Отправление', 'openMailForm()', '', 'plus') + btn('Обновить статусы', 'mailRefreshAll()', '', 'refresh-cw')) +
+  return pageHead('Переписка', `${m.counts.all} ${plural(m.counts.all, 'запись', 'записи', 'записей')}`, btn('Отправление', 'openMailForm()', '', 'plus') + btn('Письмо из файла', 'sharePick()', '', 'files') + btn('Обновить статусы', 'mailRefreshAll()', '', 'refresh-cw')) +
     `<div class="chips" style="margin-bottom:10px">${chips}</div><div class="choice" style="margin-bottom:12px">${dirs}</div>${hint}${typeof mailxAutoLine === 'function' ? mailxAutoLine() : ''}${typeof cmdResultBox === 'function' ? cmdResultBox('mail') : ''}
     <section class="panel">${m.rows.length ? `<div class="list-rows">${rows}</div>` : emptyState('mail', m.counts.all ? 'По этому фильтру записей нет' : 'Писем и отправлений пока нет', m.counts.all ? (p.chip === 'active' && m.counts.delivered ? `Все отправления вручены — ${m.counts.delivered} во вкладке «Вручено»` : 'Выберите другой фильтр') : 'Добавьте отправление с трек-номером Почты России или письмо по другому каналу', btn('Отправление', 'openMailForm()', 'primary', 'plus'))}</section>`;
 };
@@ -23572,13 +23617,15 @@ let MAIL_FORM_PRESET = {};
 async function openMailForm(id, presetCaseNum) {
   const prev = id ? await getOne('mail', id) : null; if (id && !prev) { toast('Запись не найдена', true); return; }
   const pre = presetCaseNum && typeof presetCaseNum === 'object' ? presetCaseNum : { caseNum: presetCaseNum || '' };
-  const m = prev || { channel: 'Почта России', dir: 'out', date: todayISO(), needsAction: true, caseNum: pre.caseNum || '', title: pre.title || '', to: pre.to || '', toAddr: pre.toAddr || '', toZip: pre.toZip || '' };
-  MAIL_FORM_PRESET = id ? {} : { leadId: pre.leadId || '', docId: pre.docId || '' };
+  const m = prev || { channel: pre.channel || 'Почта России', dir: pre.dir === 'in' ? 'in' : 'out', date: todayISO(), needsAction: true, barcode: pre.barcode || '', body: pre.body || '', caseNum: pre.caseNum || '', title: pre.title || '', to: pre.to || '', toAddr: pre.toAddr || '', toZip: pre.toZip || '' };
+  // сборка 367 (O-293): share — файлы, переданные через «Поделиться» (ui/sharein.js): прикладываются после «Сохранить»
+  MAIL_FORM_PRESET = id ? {} : { leadId: pre.leadId || '', docId: pre.docId || '', share: pre.share || 0 };
   // аудит 14.10.2026: дело самой записи (и дело, из которого открыта форма) — в списке и завершённое: иначе правка письма снимала связь с делом
   const cases = (await getAll('cases')).filter(c => !c._deleted && ((!c.archived && c.status !== 'Завершено') || (!!m.caseNum && c.number === m.caseNum))).sort((a, b) => String(a.number).localeCompare(String(b.number), 'ru', { numeric: true }));
   const body = `<div class="form-grid">
     ${fSelect('ml-channel', 'Канал', m.channel || 'Почта России', MAIL_CHANNELS)}${fSelect('ml-dir', 'Направление', m.dir || 'out', MAIL_DIRS)}
     ${wide(fInput('ml-barcode', 'Трек-номер Почты России *', m.barcode, 'autocomplete="off" inputmode="numeric" placeholder="14 цифр, например 80107204381310" oninput="mailBarcodeHint()"'))}
+    ${typeof bcButtons === 'function' ? bcButtons() : ''}
     <div class="info-box warning" id="ml-barcode-warn" style="grid-column:1/-1" role="status" hidden></div>
     ${wide(fInput('ml-title', 'Тема / описание', m.title, 'autocomplete="off" placeholder="Претензия в ООО «…»"'))}
     ${fInput('ml-from', 'От кого', m.from, 'autocomplete="off"')}${fInput('ml-to', 'Кому', m.to, 'autocomplete="off"')}
@@ -23598,7 +23645,7 @@ async function openMailForm(id, presetCaseNum) {
 // сборка 366: опечатка в трек-номере — сразу под полем
 function mailBarcodeHint() { const w = document.getElementById('ml-barcode-warn'); if (!w) return; const t = fv('ml-channel') === 'Почта России' ? barcodeWarn(fv('ml-barcode')) : ''; w.textContent = t; w.hidden = !t; }
 // трек-номер нужен только Почте России; для остальных каналов поле скрыто
-function mailChannelChanged() { const postal = fv('ml-channel') === 'Почта России'; const bc = document.getElementById('ml-barcode'); if (bc) bc.closest('.field').hidden = !postal; const h = document.getElementById('ml-hint'); if (h) h.hidden = !postal; mailBarcodeHint(); }
+function mailChannelChanged() { const postal = fv('ml-channel') === 'Почта России'; const bc = document.getElementById('ml-barcode'); if (bc) bc.closest('.field').hidden = !postal; const sc = document.getElementById('ml-bc'); if (sc) sc.hidden = !postal; const h = document.getElementById('ml-hint'); if (h) h.hidden = !postal; mailBarcodeHint(); }
 async function saveMailForm(id) {
   const prev = id ? await getOne('mail', id) : null; if (formGone(id, prev, 'Отправление')) return;
   const v = {}; ['channel', 'dir', 'barcode', 'title', 'from', 'to', 'date', 'responseDue', 'caseNum', 'body'].forEach(k => { v[k] = fv('ml-' + k); }); v.needsAction = !!(document.getElementById('ml-needsAction') || {}).checked;
@@ -23615,6 +23662,7 @@ async function saveMailForm(id) {
   const ops = [['mail', r.obj]]; if (link(doc)) ops.push(['documents', link(doc), link]);
   try { if (ops.length > 1) await putMany(ops); else await put('mail', r.obj); } catch (e) { logErr('form:mail', e); fErr((e && e.message) || 'Не удалось сохранить'); return; }
   MAIL_FORM_PRESET = {};
+  if (pre.share && typeof shareAttach === 'function') await shareAttach(r.obj.id, pre.share);
   toast(id ? 'Отправление сохранено' : 'Отправление добавлено'); closeSheet(); await nav(UI.screen); openMailSheet(r.obj.id);
 }
 // ── карточка ──
@@ -27655,7 +27703,8 @@ function mailxAutoLine() {
 const MAIL_FILE_MAX = 8 * 1048576;
 async function mailFileInput(id, inp) { const f = inp && inp.files && inp.files[0]; if (inp) inp.value = ''; if (f) await mailFileAdd(id, f); }
 async function mailSha256(buf) { const h = await crypto.subtle.digest('SHA-256', buf); return Array.from(new Uint8Array(h)).map(b => b.toString(16).padStart(2, '0')).join(''); }
-async function mailFileAdd(id, file) {
+// сборка 367: quiet — несколько файлов подряд (ui/sharein.js): карточку откроет вызвавший
+async function mailFileAdd(id, file, quiet) {
   const m = await getOne('mail', id); if (!m) { toast('Запись не найдена', true); return null; }
   if (!file.size) { toast('Файл пустой', true); return null; }
   if (file.size > MAIL_FILE_MAX) { toast('Файл больше 8 МБ — приложите копию меньшего размера (скан в меньшем разрешении)', true); return null; }
@@ -27668,6 +27717,7 @@ async function mailFileAdd(id, file) {
   const ver = { id: uid('ВЕР'), documentId: doc.id, versionNo: 1, fileName: file.name, mime: file.type || 'application/octet-stream', size: file.size, lastModified: file.lastModified || 0, hash, dataUrl, detached: false, createdAt: now };
   try { await docVersionSave(ver); Object.assign(doc, { currentVersionId: ver.id, fileName: ver.fileName, mime: ver.mime, size: ver.size, detached: false }); await put('documents', doc); }
   catch (e) { logErr('mail:file', e); toast('Файл не сохранён: ' + ((e && e.message) || 'ошибка записи'), true); return null; }
+  if (quiet) return doc;
   toast('Файл приложен: ' + file.name); openMailSheet(id, 'replace'); return doc;
 }
 async function mailFileOpen(docId) {
@@ -27845,9 +27895,12 @@ function tplFioGender(f, i, o) {
   return 'm';
 }
 const tplEnd = (w, cut, ends, ci) => w.slice(0, w.length - cut) + ends[ci];
+// сборка 367: беглая гласная — Павла, Льва, Петра (прежде «Павела», «Лева», «Пётра»)
+const TPL_NAME_STEM = { 'павел': 'Павл', 'лев': 'Льв', 'пётр': 'Петр' };
 function tplDeclName(w, g, ci) {
   const l = w.toLowerCase();
   if (g === 'm') {
+    if (Object.prototype.hasOwnProperty.call(TPL_NAME_STEM, l)) { const r = TPL_NAME_STEM[l] + (l === 'лев' ? ['а', 'у', 'а', 'ом', 'е'] : ['а', 'у', 'а', 'ом', 'е'])[ci]; return w === w.toUpperCase() ? r.toUpperCase() : r; }
     if (/я$/.test(l)) return tplEnd(w, 1, ['и', 'е', 'ю', 'ей', 'е'], ci);
     if (/а$/.test(l)) return /[гкхжшчщ]а$/.test(l) ? tplEnd(w, 1, ['и', 'е', 'у', 'ой', 'е'], ci) : tplEnd(w, 1, ['ы', 'е', 'у', 'ой', 'е'], ci);
     if (/ий$/.test(l)) return tplEnd(w, 1, ['я', 'ю', 'я', 'ем', 'и'], ci);
@@ -28562,7 +28615,7 @@ async function openDocTplPicker(kind, id) {
   const title = { case: 'Документы по делу ' + (ctx.c.number || ''), client: 'Документ по шаблону', lead: 'Документ по обращению' }[kind];
   openSheet(title.trim(), `<p class="small muted">${kind === 'case' ? 'Сведения подставляются из дела, доверителя, участников и ваших реквизитов.' : 'Сведения подставляются из карточки «' + esc(ctx.owner) + '» и ваших реквизитов.'} Чего нет в данных — отмечено «[УКАЗАТЬ: …]»; текст можно поправить перед сохранением.</p>${prof}
     <div class="section-label">Готовые шаблоны</div><div class="list-rows">${bi.map(t => tplRow(`openDocTplDoc('${kind}','${q(id)}','b:${t.key}')`, 'notebook-pen', t.title, t.sub, 'tpl-b-' + t.key)).join('')}</div>
-    <div class="section-label">Мои шаблоны (${users.length})</div>${users.length ? `<div class="list-rows">${users.map((t, i) => tplRow(`openDocTplDoc('${kind}','${q(id)}','u:${q(t.id)}')`, 'pencil', t.title, 'свой шаблон', 'tpl-u-' + i)).join('')}</div>` : '<p class="small muted">Своих шаблонов пока нет — создайте в «Шаблоны документов» или сделайте копию готового.</p>'}
+    <div class="section-label">Мои шаблоны (${users.length})</div>${users.length ? `<div class="list-rows">${users.map((t, i) => tplRow(`openDocTplDoc('${kind}','${q(id)}','u:${q(t.id)}')`, 'pencil', t.title, t.docx ? 'свой файл Word' : 'свой шаблон', 'tpl-u-' + i)).join('')}</div>` : '<p class="small muted">Своих шаблонов пока нет — создайте в «Шаблоны документов» или сделайте копию готового.</p>'}
     ${docs}
     <div class="actions" style="margin-top:12px">${btn('Шаблоны документов', 'openTplListSheet()', 'small-btn', 'list')}${btn(tplProfTitle(), 'openLawyerProfileSheet()', 'small-btn', 'shield-check')}${kind === 'case' && typeof openPackSheet === 'function' ? btn('Пакет в суд', `openPackSheet('${q(id)}')`, 'small-btn', 'files') : ''}${typeof openDocDiffSheet === 'function' ? btn('Сравнить редакции', 'openDocDiffSheet()', 'small-btn', 'columns-3') : ''}</div>`, sheetIsOpen() ? true : undefined);
   return { builtins: bi.length, users: users.length };
@@ -28587,18 +28640,21 @@ function tplProfileFields() {
 async function tplResolve(ref) {
   const r = String(ref || '');
   if (r.startsWith('b:')) { const b = tplBuiltins().find(t => t.key === r.slice(2)); return b ? { title: b.title, body: b.body, cat: b.cat, to: b.to, hint: b.hint || '', builtin: b.key } : null; }
-  if (r.startsWith('u:')) { let t = null; try { t = await getOne('templates', r.slice(2)); } catch (e) { logErr('doctpl:tpl', e); } return t && !t._deleted ? { title: String(t.title || 'Документ'), body: String(t.body || ''), cat: 'Процессуальный документ', to: 'opp', hint: '', userId: t.id } : null; }
+  if (r.startsWith('u:')) { let t = null; try { t = await getOne('templates', r.slice(2)); } catch (e) { logErr('doctpl:tpl', e); } return t && !t._deleted ? { title: String(t.title || 'Документ'), body: String(t.body || ''), cat: 'Процессуальный документ', to: 'opp', hint: '', userId: t.id, docx: t.docx || '' } : null; }
   return null;
 }
 // лист документа: текст правится на месте; сохранить .docx, печать, в документы дела, отправление
 async function openDocTplDoc(kind, id, ref, mode) {
   const ctx = await tplLoadCtx(kind, id); if (!ctx) { toast('Запись не найдена', true); return null; }
   const tpl = await tplResolve(ref); if (!tpl) { toast('Шаблон не найден', true); return null; }
-  const M = tplFieldsModel(ctx); M.today = ctx.today; const r = tplRender(tpl.body, M);
+  const M = tplFieldsModel(ctx); M.today = ctx.today;
   // название в документах дела — как есть («Ходатайство Д-7/2026»), имя файла — без знаков, запрещённых в именах файлов
   const name = (tpl.title + (ctx.owner ? ' ' + ctx.owner : '')).replace(/\s+/g, ' ').trim().slice(0, 120) || 'Документ';
   const file = name.replace(/[\/\\:*?"<>|]+/g, '_');
   DOCTPL = { kind, id, ref, ctx, M, tpl, name, file, savedId: '', savedKey: '', lastXml: '' };
+  // сборка 367: шаблон из своего файла Word (ui/doctplx.js)
+  if (tpl.docx && typeof dtxOpenDoc === 'function') return dtxOpenDoc(DOCTPL, mode);
+  const r = tplRender(tpl.body, M);
   const lbl = r.miss.map(x => x.length > 70 ? x.slice(0, 67) + '…' : x);
   const lst = lbl.slice(0, 6).join('; ') + (lbl.length > 6 ? ' и др.' : ''), end = /[.…]$/.test(lst) ? '' : '.';
   const status = r.miss.length ? `<div class="info-box warning" id="tpl-miss">Заполнить до подписания: ${r.miss.length} ${plural(r.miss.length, 'место', 'места', 'мест')} — отмечены жёлтым «[УКАЗАТЬ: …]»: ${esc(lst)}${end}</div>`
@@ -28613,8 +28669,9 @@ async function openDocTplDoc(kind, id, ref, mode) {
   return r;
 }
 function tplCleanMarks(root) { if (root && root.querySelectorAll) root.querySelectorAll('.tpl-miss').forEach(s => { if (!tplStillMissing(s)) s.classList.remove('tpl-miss'); }); }
-function tplLeftCount() { const el = document.getElementById('tpl-doc'); return el ? (el.textContent.match(/\[УКАЗАТЬ/g) || []).length : 0; }
+function tplLeftCount() { if (DOCTPL && DOCTPL.docxBytes) return DOCTPL.docxLeft || 0; const el = document.getElementById('tpl-doc'); return el ? (el.textContent.match(/\[УКАЗАТЬ/g) || []).length : 0; }
 function tplDocxBuild() {
+  if (DOCTPL && DOCTPL.docxBytes) return DOCTPL.docxBytes;
   const el = document.getElementById('tpl-doc'); if (!el || !DOCTPL) return null;
   tplCleanMarks(el);
   const foot = DOCTPL.ctx.lic && DOCTPL.ctx.lic.ok ? '' : `<w:p><w:r><w:rPr><w:color w:val="999999"/><w:sz w:val="16"/><w:szCs w:val="16"/></w:rPr><w:t xml:space="preserve">${TPL_FOOT_DEMO}</w:t></w:r></w:p>`;
@@ -28686,13 +28743,14 @@ async function tplToMail() {
 async function openTplListSheet() {
   const users = await tplUserList();
   openSheet('Шаблоны документов', `<p class="small muted">Свои шаблоны переносятся на другие устройства. Документ по шаблону — в карточке дела («Документы»), доверителя или обращения («Документ по шаблону»).</p>
-    <div class="section-label">Мои шаблоны (${users.length})</div>${users.length ? `<div class="list-rows">${users.map((t, i) => `<div class="tpl-list-row"><button type="button" class="list-btn" id="tpl-edit-${i}" onclick="openTplForm('${jsq(t.id)}')"><span><span class="task-title">${esc(t.title)}</span><span class="task-sub">свой шаблон · изменить</span></span>${icon('pencil')}</button>${iconBtn('Удалить шаблон «' + t.title + '»', `openDeleteSheet('templates','${jsq(t.id)}')`, 'trash-2')}</div>`).join('')}</div>` : '<p class="small muted">Своих шаблонов пока нет.</p>'}
-    <div class="actions" style="margin:8px 0 12px">${btn('Новый шаблон', "openTplForm('')", 'small-btn', 'plus')}</div>
+    <div class="section-label">Мои шаблоны (${users.length})</div>${users.length ? `<div class="list-rows">${users.map((t, i) => `<div class="tpl-list-row"><button type="button" class="list-btn" id="tpl-edit-${i}" onclick="openTplForm('${jsq(t.id)}')"><span><span class="task-title">${esc(t.title)}</span><span class="task-sub">${t.docx ? 'файл Word' : 'свой шаблон'} · изменить</span></span>${icon('pencil')}</button>${iconBtn('Удалить шаблон «' + t.title + '»', `openDeleteSheet('templates','${jsq(t.id)}')`, 'trash-2')}</div>`).join('')}</div>` : '<p class="small muted">Своих шаблонов пока нет.</p>'}
+    <div class="actions" style="margin:8px 0 12px">${btn('Новый шаблон', "openTplForm('')", 'small-btn', 'plus')}${btn('Из файла Word', 'dtxPick()', 'small-btn', 'files')}${btn('Поля для Word', 'openDtxFields()', 'small-btn', 'list')}</div>
     <div class="section-label">Готовые шаблоны — копия для правки</div><div class="list-rows">${tplBuiltins().map(t => tplRow(`openTplForm('','${t.key}')`, 'notebook-pen', t.title, 'сделать свою копию и поправить', 'tpl-copy-' + t.key)).join('')}</div>`, sheetIsOpen() ? true : undefined);
   return users.length;
 }
 async function openTplForm(id, fromKey) {
   let t = null; if (id) { try { t = await getOne('templates', id); } catch (e) { logErr('doctpl:form', e); } if (!t) { toast('Шаблон не найден', true); return; } }
+  if (t && t.docx && typeof openDtxForm === 'function') return openDtxForm(id);
   const b = !t && fromKey ? tplBuiltins().find(x => x.key === fromKey) : null;
   const title = t ? t.title : b ? b.title + ' (моя копия)' : '', body = t ? t.body : b ? b.body : '';
   const chips = TPL_FIELD_GROUPS.map(([g, keys]) => `<div class="small muted" style="margin:8px 0 4px">${esc(g)}</div><div class="chips">${keys.map(k => `<button type="button" class="chip" onclick="tplInsert('${k}')">${esc(k)}</button>`).join('')}</div>`).join('');
@@ -31971,7 +32029,7 @@ ${typeof helpFig === 'function' ? helpFig('navw') : ''}
 <p>На экране входа — «Забыли PIN-код?». PIN-код хранится только защищённым хэшем, восстановить его нельзя. Если был включён обмен (свой сервер или файл в облаке) или есть резервная копия, данные не потеряны. На этом устройстве удалите данные программы: в браузере — данные сайта программы в настройках браузера; в приложении для Android — Настройки телефона → Приложения → «Санегор» (в версиях до 1.33 — «CRM Адвоката») → Хранилище → «Очистить данные». Затем откройте программу, подключите обмен заново (нужен пароль шифрования) или загрузите копию и задайте новый PIN-код. Без обмена и без копии данные, которые были только на этом устройстве, не вернуть.</p>
 <h3>Новый телефон или компьютер</h3>
 <p>На новом устройстве откройте программу, примите соглашение и вставьте пропуск (Настройки → «Лицензия»). Затем «Синхронизация» → тот же способ обмена, что на прежнем устройстве: «Подключить телефон или планшет» (QR-код с прежнего устройства), свой сервер (адрес и код сервера, пароль шифрования) или «Файл в облаке». Без обмена — на прежнем устройстве «Настройки → Копии базы → Сохранить копию», на новом — «Настройки → Копии базы → Загрузить из файла» → «Проверить файл»: переносятся дела, доверители, деньги и общие настройки (прайс, чек-листы); тема и размер текста — настройки самого устройства. PIN-код задаётся на каждом устройстве свой. Прежнее устройство, которое потеряно, — «Пометить утерянным» (раздел «Синхронизация и свой сервер» → «Утерянное устройство»).</p>
-<p id="help-keysync"><b>Ключи сервисов на новом устройстве.</b> Подключите устройство к своему серверу по QR-коду или откройте «Файл в облаке» — ключи DaData и Checko, пропуск и подключение сбора из судов придут сами вместе с базой. Ключи Почты и Telegram лежат на сервере, вводить их снова не нужно. Вручную — только пароль шифрования и PIN-код. Пропуск действует лишь на оплаченном числе устройств: каждое новое подтверждает сервер лицензий, а лишнее работает без лицензии, пока вы не отвяжете другое («Лицензия» → «Устройства»). Удалённый ключ удаляется только на этом устройстве.</p>
+<p id="help-keysync"><b>Ключи сервисов на новом устройстве.</b> Подключите устройство к своему серверу по QR-коду или откройте «Файл в облаке» — ключи DaData и Checko, пропуск и подключение сбора из судов придут сами вместе с базой. Через «Файл в облаке» придёт и подключение к личному серверу: адрес, код и пароль шифрования. Ключи Почты и Telegram лежат на сервере, вводить их снова не нужно. Вручную — PIN-код, а при подключении по QR-коду ещё пароль шифрования. Пропуск действует лишь на оплаченном числе устройств: каждое новое подтверждает сервер лицензий, а лишнее работает без лицензии, пока вы не отвяжете другое («Лицензия» → «Устройства»). Удалённый ключ удаляется только на этом устройстве.</p>
 <p id="help-backup-srv"><b>Сервер из копии.</b> Копия с паролем хранит и подключение к личному серверу. Если на новом устройстве сервера ещё нет, после «Проверить файл» стоит галочка «Подключить сервер из копии»: вместе с записями переносятся адрес и код сервера, пароль шифрования базы, коллектор судов, пропуск и ключи сервисов; сразу после объединения программа проверит связь и напишет итог. Снимите галочку — подключение останется прежним. Если здесь уже подключён другой сервер, он не меняется: перейти на сервер из копии — «Синхронизация» → «Отключить сервер», затем загрузите файл снова. В учебной базе сервер из копии не подключается.</p>
 <p><b>Реквизиты адвоката</b> (Настройки → «Реквизиты адвоката»): ФИО, регистрационный номер и реестр, адвокатское образование и палата, адрес для документов, телефон, почта, город составления — подставляются в документы по шаблонам (поля {{Адвокат}}, {{АдвокатКратко}}, {{АдвокатскоеОбразование}}, {{АдвокатскаяПалата}} и другие); общие для всех устройств.</p>
 <h3>Справочники</h3>
@@ -32129,6 +32187,7 @@ ${typeof helpFig === 'function' ? helpFig('zaoch') : ''}
 <p><b>Документы</b> (кнопка в карточке дела; у доверителя и обращения — «Документ по шаблону») — претензия, ходатайство, заявление об ознакомлении с материалами дела, заявление о выдаче копии мотивированного решения, заявление о составлении мотивированного решения (мировой судья, упрощённое производство), апелляционная жалоба, заявление о взыскании судебных расходов, сопроводительное письмо, акт об оказании юридической помощи, соглашение и доверенность, а также свои шаблоны. Сведения подставляются из дела, доверителя, участников, расходов, учёта времени и реквизитов адвоката («Настройки» → «Реквизиты адвоката»); ФИО и процессуальное положение склоняются. В своих шаблонах есть фильтры ({{СуммаИска:прописью}}, {{ДатаРешения:словами}}, {{Дата:плюс_дней 10}}, {{Доверитель:кратко}}), условия ({{#если Оппонент}} … {{#иначе}} … {{/если}}) и повторы по спискам дела ({{#каждый расходы}} {{№}}. {{категория}} — {{сумма}} {{/каждый}}; списки: расходы, платежи, заседания, работы); «Проверить шаблон» в форме находит незакрытые блоки и незнакомые поля, прежние версии своего шаблона хранятся в его форме («Вернуть»). Чего нет в данных — на этом месте «[УКАЗАТЬ: …]» с жёлтой отметкой, вверху листа — перечень того, что заполнить до подписания. Нормы подставляются по виду дела (ГПК, АПК, КАС) — проверьте их по действующей редакции. Текст правится прямо в листе; дальше — «Скачать .docx» (Word и редакторы на телефоне), «Печать или PDF», «В документы дела» и «Отправление с этим документом» (запись в «Переписке» с адресатом и приложенным файлом). Свои шаблоны — «Настройки» → «Шаблоны документов»: готовый шаблон можно взять копией и поправить.</p>
 <p><b>Папка документов</b> — путь к папке дела на компьютере и ссылка на папку в облаке. Задаётся в форме дела (группа «Папка документов», видна сразу) или кнопкой «Папка документов» в карточке дела — она есть всегда. Папку называете и раскладываете как удобно. В приложении для компьютера: «Выбрать папку» открывает окно Windows, в карточке — список файлов папки (файл открывается программой, назначенной в Windows), «Открыть папку» — проводник, «Создать папку» — если её ещё нет. В браузере путь копируется — вставьте его в адресную строку проводника.</p>
 <p><b>Фото → PDF.</b> Карточка дела → «Фото → PDF»: «Снять страницу» (камера телефона; в приложении для Android — с версии 1.30, прежние открывали галерею) или «Выбрать фото» (несколько сразу); страницы можно повернуть, переставить стрелками и убрать. Лишние края (стол, пальцы, соседний лист) — кнопка ✂ «Обрезать края» у страницы: под ней появляются четыре ползунка «Сверху», «Снизу», «Слева», «Справа» (до 45 % каждый) и снимок, на котором срезаемые края затемнены; в строке страницы — «края обрезаны». «Без обрезки» возвращает снимок целиком, «Готово» закрывает ползунки; поворот страницы поворачивает и обрезку. «Сохранить PDF в дело» собирает один PDF (каждая страница уменьшается до 1600 точек и обрезается, лист A4 по ориентации снимка) и кладёт его в документы дела с выбранным видом. Если во время загрузки снимков открыть «Фото → PDF» другого дела, загрузка останавливается — снимки одного дела не попадают в другое. Пока выбранные фото ещё загружаются, «Сохранить PDF в дело» отвечает «Подождите: ещё загружаются выбранные фото» — PDF собирается со всеми выбранными страницами.</p>
+<p><b>Шаблон из своего файла Word.</b> Подготовьте в Word свой документ — с бланком, шрифтами, таблицами — и впишите поля: {{Суд}}, {{Доверитель:род}}, {{НомерВСуде}}. Затем «Настройки» → «Шаблоны документов» → «Из файла Word». Список полей и образец — кнопка «Поля для Word» там же. Шаблон появится среди своих в «Документах» дела: программа подставит данные, оформление останется вашим; в листе показан только текст. Файл — .docx до 200 КБ. Условия {{#если …}} работают, повторы {{#каждый …}} и готовые таблицы — нет.</p>
 <p><b>Подача документов.</b> В карточке дела — список «Документы» (файлы писем и документы по шаблонам) с отметкой: «готов к подаче» или «подан …». Нажатие открывает лист документа: «Открыть файл», «Готов к подаче» и блок «Подача» — дата, способ (нарочно, Почта России, «Мой арбитр», ГАС «Правосудие», электронная почта суда, иное), куда подан, входящий номер. Если в деле есть открытые сроки, можно выбрать тот, под который готовился документ, и отметить его исполненным подачей (программа предлагает срок по названию документа; флажок можно снять). «Подано» записывает подачу в журнал дела. Документ по шаблону в суд (ходатайство, жалоба, заявление) при «В документы дела» сразу становится «готов к подаче»; со следующего дня на «Сегодня» — строка «Документ готов, не подан N дней» с кнопкой «Подано». «Снять отметку о подаче» возвращает документ в «готов к подаче» и снова открывает срок, который закрыла эта подача; если срок после подачи изменили (исполнили иначе, закрыли другим документом), программа его не трогает и говорит об этом. У поданного документа срок, закрытый подачей, остаётся в списке с пометкой «исполнен этой подачей»: правка входящего номера, даты или адресата связь не меняет; если выбрать другой срок или снять флажок, прежний срок снова в работе. Если при подаче срок записать не удалось, программа так и пишет: «Подача сохранена, но срок не отмечен исполненным». Два подходящих срока с одним названием (например, разных рассмотрений) программа не выбирает сама — выберите в списке; срок прежнего рассмотрения помечен «прежнее рассмотрение». Исправили дату подачи того же документа — дата исполнения срока, закрытого этой подачей, исправляется вместе с ней; если дату исполнения уже меняли в карточке срока, она остаётся, а программа так и пишет.</p>
 ${typeof helpFig === 'function' ? helpFig('filing') : ''}
 <p><b>Пакет в суд</b> («Документы» → «Пакет в суд» в деле): отметьте документы дела, которые прикладываются, расставьте порядок стрелками, при необходимости поправьте «копия» / «подлинник». Программа составит перечень «Приложения» с нумерацией (число листов — «[УКАЗАТЬ]»: страницы она не считает) и строкой о госпошлине, если сумма записана в деле, и «Опись вложения» для письма. «Скачать .docx» и «Печать». Перечень вставляется в ваш документ вручную — текст документа программа не меняет.</p>
@@ -32282,6 +32341,8 @@ ${typeof fsyncGuideHtml === 'function' ? fsyncGuideHtml('') : ''}
 <h3 id="help-lost">Утерянное устройство</h3>
 <p><b>Утерянное устройство.</b> «Настройки» → «Защита входа» → «Утерянное устройство»: список устройств, которые работали с этой базой (появляются после обмена с сервером или через облако), и когда каждое было на связи. «Пометить утерянным» — отметка уходит обменом; помеченное устройство при следующем обмене стирает у себя базу, настройки, пароли и ключи и открывается пустым. «Данные стёрты» программа пишет, только когда очищены все её базы — основная, локальная (ключ устройства и пароли) и база синхронизации через файл, даже если браузер не умеет перечислять базы; если браузер отказал, на экране «Стирание не завершено» с кнопкой «Повторить», а отметка остаётся — стирание повторится при следующем запуске. Стирание срабатывает, только когда программа на том устройстве запущена и получила отметку. На сервере и на других устройствах данные остаются. Пока устройство не вышло на связь, отметку можно снять. Сразу после отметки смените код сервера и пароль шифрования — тогда утерянное устройство не получит данные, даже если не выйдет в сеть. Там же — «Журнал входов на этом устройстве»: каждый ввод PIN-кода (верный и неверный) и вход по отпечатку, последние 50. Стирание убирает и настройки прежнего адреса /next/ и демонстрации; если хоть один ключ программы не удалился, вместо «Данные стёрты» — «Стирание не завершено» и «Повторить».</p>` },
   { id: 'monitor', title: 'Мониторинг судов', html: `
+<p><b>Дело в апелляции и кассации</b> (карточка дела → «Сайты судов» → «Найти в апелляции и кассации»): программа ищет дело по УИД на сайтах областного и кассационного судов. Нашлось — кнопка «Записать в дело» ставит ссылку и номер, дальше за делом следит мониторинг; «Не это дело» — больше не предлагать. Раз в неделю программа ищет сама, найденное — на «Сегодня». Не ищется: арбитраж, Мосгорсуд, апелляция на акты мировых судей; если сайт суда просит код с картинки, программа даст ссылку.</p>
+<p><b>Данные для подачи в суд</b> (карточка дела → «Сайты судов» → «Данные для подачи»): всё, что спрашивают формы ГАС «Правосудие» и «Моего Арбитра», — по отдельным графам: фамилия, имя, отчество, индекс, серия и номер паспорта. Нажатие на строку копирует её — остаётся вставить в форму на сайте. Чего не хватает, сказано над списком.</p>
 <p><b>Поиск по сайтам судов</b> («Суды и мониторинг» → «Поиск по сайтам судов», в карточке обращения — «Проверить по сайтам судов»): фамилия участника и суды (суды ваших дел и суды региона из справочника, до 8 за раз) — коллектор открывает поиск гражданских дел первой инстанции на сайтах ГАС «Правосудие» и возвращает найденные дела: номер (ссылкой на карточку на сайте суда), дату и кратко. Полезно перед приёмом поручения — проверить доверителя, противную сторону, конфликт интересов. Нужен коллектор 3.28 и новее; запросы идут с вашей облачной функции. Сайты судов меняют страницы — если поиск ничего не находит там, где дела точно есть, сообщите автору.</p>
 <p><b>Тексты актов и расписание судьи</b> (коллектор 3.28 и личный сервер 200). Когда на сайте суда опубликован судебный акт (за последние 14 дней), коллектор кладёт его текст в событие: в листе события — «Текст акта с сайта суда» и «Сохранить в документы дела» (файл .docx в документы дела). Перед ближайшим заседанием (сегодня и два дня вперёд) коллектор читает список дел, назначенных к слушанию, и в форме заседания появляется «Расписание судьи в этот день»: другие дела того же судьи по времени и залу, ваше дело выделено — видно, насколько может задержаться начало.</p>
 <p>Функция-коллектор в вашем облаке по расписанию (07:30 и 15:30 по Москве) открывает карточки дел на сайтах судов общей юрисдикции (ГАС «Правосудие», суды Москвы — с коллектора 3.31 карточки mos-gorsud.ru читаются полностью: заседания и беседы с залом и результатом, история состояний, судья, стороны), сравнивает с прошлым разом и передаёт события — назначенные заседания, движение дела, даты решений и мотивированных актов — на ваш сервер. Программа забирает их оттуда.</p>
@@ -32317,6 +32378,10 @@ ${typeof fsyncGuideHtml === 'function' ? fsyncGuideHtml('') : ''}
 <li>Запишите их на свой сервер: Настройки → «Почта России — отслеживание» → шаг 2 — впишите логин и пароль API → <b>«Сохранить на сервере»</b>. Программа передаёт их только на ваш сервер (сервер 198 и новее) и у себя не хранит; сервер держит их в файле, зашифрованном ключом, которого нет в самом хранилище (с сервера 199 — от ключа хранилища функции; смена секретного кода сервера записанное не теряет). Сервер старше 198 — «Вручную, через консоль Облака» в том же листе: функция <b>crm-bridge</b> → «Редактор» → «Переменные окружения» → <b>POCHTA_LOGIN</b> и <b>POCHTA_PASS</b> → «Создать версию» (переменные функции, если заданы, важнее записанного из программы).</li>
 <li>После «Сохранить на сервере» программа сама спрашивает сервер (или нажмите «Проверить»): он подтверждает, что видит токен или логин и пароль, и делает пробный запрос к Почте. Строка вверху зелёная — всё работает; красная «Почта не приняла доступ» — Почта отказала: проверьте, что доступ к API трекинга активирован, и сохраните его токен заново.</li>
 <li>Добавьте отправление: «Переписка» → «Отправление» → трек-номер (14 цифр без пробелов или вида RA123456789RU) → «Сохранить». Если в номере похоже на опечатку, под полем появится предупреждение; сохранить всё равно можно. Пока программа открыта, статусы обновляются сами: каждое отправление — не чаще раза в 6 часов, с одного устройства — не больше 40 запросов в день (выключается в листе «Почта России — отслеживание»). «Обновить статусы» — сразу все отправления; вручённые повторно не запрашиваются, чтобы не тратить дневной лимит (около 100 запросов в день на бесплатном доступе). Что и когда обновлялось — «Настройки» → «Автоматизация».</li></ol>
+<p><b>Трек-номер по штрихкоду.</b> В форме отправления под трек-номером — «Прочитать штрихкод»: снимите чек или конверт крупно и без бликов либо выберите снимок. Картинка разбирается на самом устройстве и никуда не отправляется.</p>
+<h3>Входящие письма из приложения «Почта России»</h3>
+<p><b>На телефоне Android</b> (приложение «Санегор» 1.37 и новее): откройте письмо или файл в «Почте России», нажмите «Поделиться» и выберите «Санегор». Откроется лист «Входящее письмо»: «Новое входящее письмо» — форма уже заполнена, осталось выбрать дело; «Приложить к нему» — если отправление с таким трек-номером уже есть; «К другому отправлению» — выбрать из списка. Так же принимаются файлы из других приложений, а текст можно отправить «В быстрые записи». Если «Почта России» не предлагает «Поделиться», скачайте файл и поделитесь им из загрузок.</p>
+<p><b>На компьютере и iPhone:</b> «Переписка» → «Письмо из файла» → выберите скачанное письмо. Файл — до 8 МБ, за раз — до десяти.</p>
 <h3>Срок ответа</h3>
 <p>В форме отправления — «Как считать срок ответа». Для претензии по спору о взыскании денег из договора, иной сделки, неосновательного обогащения — ч. 5 ст. 4 АПК РФ: 30 календарных дней со дня <b>направления</b> претензии, если законом или договором не установлены иные срок или порядок. Если срок задан договором или иным законом — «По договору» или «По иному закону»: число дней, календарные или рабочие, и с какого момента считать — с направления или с получения адресатом. Дата направления берётся из отслеживания (приём письма почтой), иначе — дата письма; дата получения — вручение адресату по отслеживанию или дата, которую вы укажете. Отсчёт — со следующего дня (ст. 191 ГК РФ). Если последний день — нерабочий, программа это называет, но дату не переносит: применим ли перенос (ст. 193 ГК РФ), решаете вы. В карточке отправления — паспорт срока: основание, начало, порядок счёта, окончание; проверив, нажмите «Срок проверен». Пришла дата вручения или изменилась дата письма — срок пересчитывается, отметка «проверен» снимается, причина записана в паспорте. Письмо вернулось отправителю — считать ли его доставленным (ст. 165.1 ГК РФ), решаете вы: укажите дату получения вручную.</p>
 <h3>После вручения, файлы, расходы, конверт</h3>
@@ -34152,6 +34217,542 @@ function judgeDayHtml(jd, myNos) {
   return `<details class="judge-day" id="hf-judgeday"><summary class="small">Расписание судьи ${esc(jd.judge)} в этот день — дел: ${jd.list.length} (с сайта суда)</summary><div class="list-rows">${jd.list.map(x => `<div${mine.has(String(x.n).replace(/\s+/g, '')) ? ' class="jd-mine"' : ''}><span class="muted">${esc(x.t || '—')}</span><span>${esc(x.n)}${x.r ? ' · зал ' + esc(x.r) : ''}${x.c ? ' · ' + esc(x.c) : ''}${mine.has(String(x.n).replace(/\s+/g, '')) ? ' · <b>ваше дело</b>' : ''}</span></div>`).join('')}</div></details>`;
 }
 
+// ▼▼▼ ui/uidsearch.js
+// ═══ ui/uidsearch.js — дело в апелляции и кассации по УИД (O-292, п. 3; сборка 367, коллектор 3.36; поручение 08.12.2026) ═══
+// УИД у дела один во всех инстанциях, а суд вышестоящей инстанции выводится из кода региона в УИД. Программа решает, какие суды и картотеки
+// спросить; запрос делает коллектор в облаке пользователя (действие uidsearch). Найденное предлагается — ссылка и номер записываются в дело
+// только по кнопке: от них зависит стадия дела. Сама — раз в 7 дней на дело, не больше трёх дел за раз, пока включено получение событий.
+// Не ищется: арбитраж (карточка КАД общая на все инстанции); Мосгорсуд (свой сайт); апелляция на акты мирового судьи (районный суд по УИД
+// не определить) и областного суда; суды, где сайт требует код с картинки, — их программа называет и даёт ссылку.
+// Областные, краевые и верховные суды республик: код региона → сайт. Источник — справочник судов sudrf.ru, 08.12.2026 (у Нижнего Новгорода там свой
+// домен; картотека — на oblsud.nnov.sudrf.ru).
+const UID_OS = { '01': 'vs.adg', '02': 'vs.ralt', '03': 'vs.bkr', '04': 'vs.bur', '05': 'vs.dag', '06': 'vs.ing', '07': 'vs.kbr', '08': 'vs.kalm', '09': 'vs.kchr', '10': 'vs.kar', '11': 'vs.komi', '12': 'vs.mari', '13': 'vs.mor', '14': 'vs.jak', '15': 'vs.wlk', '16': 'vs.tat', '17': 'vs.tva', '18': 'vs.udm', '19': 'vs.hak', '20': 'vs.chn', '21': 'vs.chv', '22': 'kraevoy.alt', '23': 'kraevoi.krd', '24': 'kraevoy.krk', '25': 'kraevoy.prm', '26': 'kraevoy.stv', '27': 'kraevoy.hbr', '28': 'oblsud.amr', '29': 'oblsud.arh', '30': 'oblsud.ast', '31': 'oblsud.blg', '32': 'oblsud.brj', '33': 'oblsud.wld', '34': 'oblsud.vol', '35': 'oblsud.vld', '36': 'oblsud.vrn', '37': 'oblsud.iwn', '38': 'oblsud.irk', '39': 'oblsud.kln', '40': 'oblsud.klg', '41': 'oblsud.kam', '42': 'oblsud.kmr', '43': 'oblsud.kir', '44': 'oblsud.kst', '45': 'oblsud.krg', '46': 'oblsud.krs', '47': 'oblsud.lo', '48': 'oblsud.lpk', '49': 'oblsud.mag', '50': 'oblsud.mo', '51': 'oblsud.mrm', '52': 'oblsud.nnov', '53': 'oblsud.nvg', '54': 'oblsud.nsk', '55': 'oblsud.oms', '56': 'oblsud.orb', '57': 'oblsud.orl', '58': 'oblsud.pnz', '59': 'oblsud.perm', '60': 'oblsud.psk', '61': 'oblsud.ros', '62': 'oblsud.riz', '63': 'oblsud.sam', '64': 'oblsud.sar', '65': 'oblsud.sah', '66': 'oblsud.svd', '67': 'oblsud.sml', '68': 'oblsud.tmb', '69': 'oblsud.twr', '70': 'oblsud.tms', '71': 'oblsud.tula', '72': 'oblsud.tum', '73': 'oblsud.uln', '74': 'oblsud.chel', '75': 'oblsud.cht', '76': 'oblsud.jrs', '78': 'sankt-peterburgsky.spb', '79': 'os.brb', '83': 'sud.nao', '86': 'oblsud.hmao', '87': 'oblsud.chao', '89': 'oblsud.ynao', '90': 'oblsud.zpr', '91': 'vs.krm', '92': 'gs.sev', '93': 'vs.dnr', '94': 'vs.lnr', '96': 'oblsud.hrs' };
+// кассационные округа — ч. 2 ст. 23.1 ФКЗ «О судах общей юрисдикции в РФ»: номер суда → коды регионов
+const UID_KAS = { 1: '13 31 32 36 40 46 48 50 52 57 58 64 71', 2: '33 37 44 62 67 68 69 76 77 90 93 94 96', 3: '10 11 29 35 39 47 51 53 60 78 83', 4: '01 08 23 30 34 61 91 92', 5: '05 06 07 09 15 20 26', 6: '03 12 16 18 21 43 56 63 73', 7: '45 59 66 72 74 86 89', 8: '02 04 17 19 22 24 38 42 54 55 70 75', 9: '14 25 27 28 41 49 65 79 87' };
+const UID_TABLES = { 'Гражданское': [['g2'], ['g33']], 'КАС': [['p2'], ['p33']], 'Уголовное': [['u2'], ['u33']], 'КоАП': [['adm1', 'adm2'], ['adm33']] };
+const UID_INST = { ap: { title: 'Апелляция', where: 'в апелляции', link: 'linkApp', no: 'courtNoApp', no2: 'apCourtNo' }, cs: { title: 'Кассация', where: 'в кассации', link: 'linkCass', no: 'courtNoCass', no2: 'csCourtNo' } };
+const UID_KEY = 'crm_next_uidsearch', UID_AT = 'crm_next_uidsearch_at', UID_OLD = 'crm_next_uidsearch_old';
+const UID_DAY = 86400000, UID_PER_RUN = 3;
+function uidParse(s) { const u = String(s || '').replace(/\s+/g, '').replace(/[–—−]/g, '-').toUpperCase(), m = u.match(/^(\d{2})([A-Z]{2})\d{4}-\d{2}-\d{4}-\d{6}-\d{2}$/); return m ? { uid: u, region: m[1], type: m[2] } : null; }
+// что спросить по делу: { uid, items:[{ inst, site, q }], notes:[словами, что не ищется], why } — why вместо поиска целиком
+function uidPlan(c) {
+  c = c || {}; const out = { uid: '', items: [], notes: [], why: '' }, kind = String(c.kind || '').trim() || (typeof caseKindGuess === 'function' ? caseKindGuess(c.courtNo) : '');
+  if (kind === 'Арбитраж') { out.why = 'Арбитражное дело: все инстанции — в одной карточке КАД, отдельно искать не нужно.'; return out; }
+  const t = UID_TABLES[kind]; if (!t) { out.why = 'Выберите вид дела («Изменить» → «Вид») — от него зависит, в какой картотеке искать.'; return out; }
+  if (!String(c.caseUid || '').trim()) { out.why = 'В деле не указан УИД. Он есть на странице дела на сайте суда; впишите его в форму дела или нажмите «Данные с сайта суда».'; return out; }
+  const p = uidParse(c.caseUid); if (!p) { out.why = 'УИД «' + String(c.caseUid).trim() + '» записан не так, как на сайте суда (например, 33RS0001-01-2026-000001-11).'; return out; }
+  out.uid = p.uid;
+  const add = (inst, host, qs) => qs.forEach(q => out.items.push({ inst, site: 'https://' + host + '.sudrf.ru/', q }));
+  if (!c.linkApp) {
+    if (p.type === 'MS') out.notes.push('Апелляция: акт мирового судьи проверяет районный суд — по УИД его не определить, ссылку добавьте сами.');
+    else if (p.type !== 'RS') out.notes.push('Апелляция: ищется только для дел районных (городских) судов.');
+    else if (p.region === '77') out.notes.push('Апелляция: у Московского городского суда свой сайт — программа его не ищет.');
+    else if (!UID_OS[p.region]) out.notes.push('Апелляция: суд региона ' + p.region + ' программе не известен.');
+    else add('ap', UID_OS[p.region], t[0]);
+  }
+  if (!c.linkCass) { const n = Object.keys(UID_KAS).find(k => UID_KAS[k].split(' ').includes(p.region)); if (n) add('cs', n + 'kas', t[1]); else out.notes.push('Кассация: суд региона ' + p.region + ' программе не известен.'); }
+  if (!out.items.length && !out.notes.length) out.why = 'Ссылки на апелляцию и кассацию в деле уже есть.';
+  return out;
+}
+// найденное — на этом устройстве: { <id дела>: { at, ok, found:[{ inst, no, date, url }], no:[ссылки «не это дело»] } }; сведений о сторонах нет
+function uidStore() { const s = lsJSON(UID_KEY, {}); return s && typeof s === 'object' && !Array.isArray(s) ? s : {}; }
+function uidStoreSet(id, patch) { const s = uidStore(); s[id] = { ...(s[id] || {}), ...patch }; try { localStorage.setItem(UID_KEY, JSON.stringify(s)); } catch (e) { logErr('uid:store', e); } return s[id]; }
+// что показать: найдено, ссылки этой инстанции в деле ещё нет и пользователь не сказал «не это дело»
+function uidOpenFound(c, rec) { const no = new Set((rec && rec.no) || []); return ((rec && rec.found) || []).filter(x => x && UID_INST[x.inst] && x.url && !no.has(x.url) && !(c && c[UID_INST[x.inst].link])); }
+function uidTodayItems(cases, today) {
+  const s = uidStore(), out = [];
+  for (const c of cases || []) { const rec = c && s[c.id]; if (!rec || c._deleted || (typeof procCaseClosed === 'function' && procCaseClosed(c))) continue; const f = uidOpenFound(c, rec); if (!f.length) continue;
+    out.push({ key: 'us:' + c.id + ':' + f[0].no, kind: 'uid', pr: 2, date: today, title: 'Похоже, дело уже ' + [...new Set(f.map(x => UID_INST[x.inst].where))].join(' и ') + ': № ' + f[0].no, sub: [c.number, c.client].filter(Boolean).join(' · '), when: 'Проверить', open: `openUidSearch('${jsq(c.id)}')`, badges: [] }); }
+  return out;
+}
+// один запрос к коллектору по делу; возвращает { ok, results } или { ok:false, error, old }
+async function uidAsk(c) {
+  const p = uidPlan(c); if (!p.items.length) return { ok: false, error: p.why || p.notes.join(' ') };
+  const w = await crmCollectorCall({ action: 'uidsearch', uid: p.uid, items: p.items }, 150000), r = courtSearchUnwrap(w);
+  if (!r || !r.ok) { const old = /unknown_action/.test(String((r && r.error) || '')); return { ok: false, old, error: old ? 'коллектор в вашем облаке старше версии 3.36 — он обновится сам, когда новая версия будет выложена' : (r && r.error) || 'коллектор не ответил' }; }
+  const res = Array.isArray(r.results) ? r.results : [], found = [];
+  for (const x of res) for (const y of x.rows || []) if (UID_INST[x.inst] && y && /^https:\/\/[a-z0-9.\-]+\.sudrf\.ru\//i.test(String(y.url || '').replace(/^http:/, 'https:'))) found.push({ inst: x.inst, no: String(y.no || '').slice(0, 40), date: String(y.date || '').slice(0, 10), url: String(y.url).replace(/^http:/, 'https:') });
+  // сайт не ответил — прежняя находка не теряется; ответил — список новый
+  const prev = ((uidStore()[c.id] || {}).found || []).filter(f => !found.some(y => y.url === f.url) && res.some(x => x.inst === f.inst && !['found', 'none'].includes(x.state)));
+  uidStoreSet(c.id, { at: Date.now(), ok: res.some(x => ['found', 'none', 'captcha'].includes(x.state)), found: found.concat(prev).slice(0, 20) });
+  return { ok: true, results: res };
+}
+async function openUidSearch(caseId, res) {
+  const c = await getOne('cases', caseId); if (!c) { toast('Дело не найдено', true); return; }
+  const p = uidPlan(c), rec = uidStore()[c.id] || {}, found = uidOpenFound(c, rec), info = {};
+  for (const x of (res && res.results) || []) for (const y of x.rows || []) info[String(y.url).replace(/^http:/, 'https:')] = y.info || '';
+  const row = x => `<div class="info-box uid-hit"><div><b>${esc(UID_INST[x.inst].title)}: № ${esc(x.no)}</b>${x.date ? ' · поступило ' + esc(x.date) : ''}</div>${info[x.url] ? `<p class="small muted">${esc(info[x.url])}</p>` : ''}
+    <div class="actions"><button type="button" class="button primary small-btn" onclick="uidApply('${jsq(c.id)}', '${jsq(x.url)}')">${icon('check')}Записать в дело</button><a class="button small-btn" href="${esc(safeExternalUrl(x.url))}" target="_blank" rel="noopener noreferrer">Открыть на сайте суда</a><button type="button" class="button small-btn" onclick="uidSkip('${jsq(c.id)}', '${jsq(x.url)}')">Не это дело</button></div></div>`;
+  const line = x => { const t = (UID_INST[x.inst] || {}).title || '', where = t + ' (' + esc(x.site || '') + '): '; return x.state === 'none' ? where + 'дела нет.' : x.state === 'captcha' ? where + `сайт просит код с картинки — <a class="contact" href="${esc(safeExternalUrl(x.open || ''))}" target="_blank" rel="noopener noreferrer">откройте поиск сами</a>.` : x.state === 'found' ? '' : where + 'ответ не получен' + (x.err ? ' — ' + esc(x.err) : '') + '.'; };
+  const states = ((res && res.results) || []).map(line).filter(Boolean), cfg = crmCollectorSrvCfg();
+  openSheet('Дело в апелляции и кассации', `<p class="small muted">Дело ${esc(c.number || 'без номера')}${c.client ? ' · ' + esc(c.client) : ''}. Программа ищет его по УИД на сайтах областного и кассационного судов. Найденное записывается в дело только по вашей кнопке.</p>
+    ${found.map(row).join('')}
+    ${res && res.error ? `<div class="info-box warning" id="uid-err">Поиск не выполнен: ${esc(String(res.error).replace(/[.\s]+$/, ''))}.</div>` : ''}
+    ${states.length ? `<div class="info-box" id="uid-states">${states.map(x => `<div>${x}</div>`).join('')}</div>` : ''}
+    ${p.why ? `<div class="info-box" id="uid-why">${esc(p.why)}</div>` : ''}${p.notes.map(x => `<p class="small muted">${esc(x)}</p>`).join('')}
+    ${p.items.length && !cfg.url ? '<div class="info-box warning" id="uid-nocfg">Нужен коллектор судов: Настройки → «Мониторинг судов».</div>' : ''}
+    ${rec.at && !res ? `<p class="small muted">Последний поиск: ${esc(new Date(rec.at).toLocaleString('ru-RU', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }))}.</p>` : ''}
+    <div class="form-actions">${p.items.length && cfg.url ? `<button type="button" class="button${found.length ? '' : ' primary'}" id="uid-go" onclick="uidGo('${jsq(c.id)}')">${icon('search')}${rec.at ? 'Искать заново' : 'Искать'}</button>` : ''}<button type="button" class="button" onclick="openCaseSheet('${jsq(c.id)}')">Вернуться в дело</button></div>`, UI.cur && UI.cur.uidCase === c.id ? 'replace' : sheetIsOpen() ? true : undefined);
+  if (UI.cur) { UI.cur.uidCase = c.id; UI.cur.reopen = ['openUidSearch', [c.id]]; }
+}
+async function uidGo(caseId) {
+  const c = await getOne('cases', caseId); if (!c) return null;
+  const b = document.getElementById('uid-go'); if (b) { if (b.disabled) return null; b.disabled = true; b.textContent = 'Ищу на сайтах судов… до двух минут'; }
+  let r = null; try { r = await uidAsk(c); } catch (e) { logErr('uid:search', e); r = { ok: false, error: (e && e.message) || 'ошибка' }; }
+  // лист за это время закрыли или сменили — итог не выскакивает поверх другой работы
+  if (sheetIsOpen() && UI.cur && UI.cur.uidCase === caseId) await openUidSearch(caseId, r); else if (r.ok && uidOpenFound(c, uidStore()[caseId]).length) toast('Дело найдено в вышестоящем суде — «Сегодня»');
+  return r;
+}
+function uidSkip(caseId, url) { const rec = uidStore()[caseId] || {}; uidStoreSet(caseId, { no: [...new Set([...(rec.no || []), url])].slice(-30) }); toast('Больше не предлагается'); return openUidSearch(caseId); }
+// ссылка и номер — вместе и по свежей записи; занятое другим значением поле не перезаписывается
+async function uidApply(caseId, url) {
+  const hit = ((uidStore()[caseId] || {}).found || []).find(x => x.url === url); if (!hit || !UID_INST[hit.inst]) { toast('Найденное устарело — повторите поиск', true); return false; }
+  const f = UID_INST[hit.inst]; let why = '', was = '';
+  try {
+    const r = await recUpdate('cases', caseId, rec => {
+      const no = String(rec[f.no] || rec[f.no2] || '').trim(), same = (a, b) => String(a).replace(/\s+/g, '').toLowerCase() === String(b).replace(/\s+/g, '').toLowerCase();
+      if (rec[f.link]) { why = 'ссылка на эту инстанцию в деле уже есть'; return false; }
+      if (no && hit.no && !same(no, hit.no)) { why = 'в деле записан другой номер (' + no + '), а найден ' + hit.no + ' — сверьте и исправьте в форме дела'; return false; }
+      was = no; rec[f.link] = url; if (!no) rec[f.no] = hit.no; return true;
+    });
+    if (!r) { toast('Не записано: ' + (why || 'дело не найдено'), true); return false; }
+    const c = await getOne('cases', caseId); addCaseHistoryEvent(c, f.link, '', url, 'monitor'); if (!was && hit.no) addCaseHistoryEvent(c, f.no, '', hit.no, 'monitor');
+  } catch (e) { logErr('uid:apply', e); toast('Не удалось записать: ' + ((e && e.message) || e), true); return false; }
+  await refreshCasesCache(); toast(f.title + ': записано в дело № ' + hit.no);
+  // суд, судья и заседания — с той же страницы, как после сохранения ссылки в форме
+  if (typeof caseFetchCard === 'function') setTimeout(() => caseFetchCard(caseId, { silent: true }).catch(e => logErr('uid:card', e)), 800);
+  if (typeof monLinksSync === 'function') monLinksSync(false).catch(e => logErr('uid:links', e));
+  await openCaseSheet(caseId); return true;
+}
+// ── само ──
+// очередь: живые дела, где есть что искать; удачный поиск — раз в 7 дней, неудачный — через сутки; давно не искавшиеся первыми
+function uidDue(cases, store, now) {
+  const closed = c => typeof procCaseClosed === 'function' ? procCaseClosed(c) : !!c.archived;
+  return (cases || []).filter(c => c && !c._deleted && !closed(c) && uidPlan(c).items.length && !uidOpenFound(c, store[c.id]).length)
+    .filter(c => { const r = store[c.id]; return !r || !r.at || now - r.at > (r.ok ? 7 : 1) * UID_DAY; })
+    .sort((a, b) => ((store[a.id] || {}).at || 0) - ((store[b.id] || {}).at || 0)).slice(0, UID_PER_RUN);
+}
+async function uidAutoRun() {
+  const now = Date.now(), cfg = crmCollectorSrvCfg();
+  if (!cfg.url || !cfg.secret || !monPullAutoOn() || document.visibilityState !== 'visible' || (typeof navigator === 'object' && navigator.onLine === false)) return 0;
+  if (now - Number(localStorage.getItem(UID_AT) || 0) < 6 * 3600000 || now - Number(localStorage.getItem(UID_OLD) || 0) < UID_DAY) return 0;
+  localStorage.setItem(UID_AT, String(now));
+  const cases = await getAll('cases'), due = uidDue(cases, uidStore(), now); let hits = 0;
+  // дела, которых больше нет, из памяти поиска убираются
+  { const s = uidStore(), live = new Set(cases.filter(c => c && !c._deleted).map(c => c.id)); let cut = 0; for (const k of Object.keys(s)) if (!live.has(k)) { delete s[k]; cut++; } if (cut) localStorage.setItem(UID_KEY, JSON.stringify(s)); }
+  for (const c of due) {
+    let r = null; try { r = await uidAsk(c); } catch (e) { logErr('uid:auto', e); }
+    if (r && r.old) { localStorage.setItem(UID_OLD, String(Date.now())); return 0; }
+    if (!r || !r.ok) uidStoreSet(c.id, { at: Date.now(), ok: false }); else hits += uidOpenFound(c, uidStore()[c.id]).length;
+  }
+  if (hits && typeof UI === 'object' && UI.ready && UI.screen === 'today' && !sheetIsOpen()) nav('today');
+  return hits;
+}
+function uidAutoStart() { const go = () => uidAutoRun().catch(e => logErr('uid:auto', e)); setTimeout(go, 60000); setInterval(go, 3600000); }
+
+// ▼▼▼ ui/barcode.js
+// ═══ ui/barcode.js — трек-номер по фотографии штрихкода (O-292, п. 4; сборка 367; поручение 08.12.2026) ═══
+// Снимок разбирает само устройство: картинка никуда не отправляется и не сохраняется. Штрихкоды почтовых отправлений — полосы «2 из 5 чередующиеся»
+// (ITF) и Code 128. Встроенный распознаватель (BarcodeDetector) есть не на всех устройствах, поэтому разбор свой: строки картинки → ширины
+// полос → цифры. Принимается только номер, у которого сошлась контрольная цифра (barcodeCheckOk, sync/pochta.js), — чужой штрихкод трек-номером не станет.
+const BC_ITF = ['00110', '10001', '01001', '11000', '00101', '10100', '01100', '00011', '10010', '01010'];
+const BC_128 = '212222 222122 222221 121223 121322 131222 122213 122312 132212 221213 221312 231212 112232 122132 122231 113222 123122 123221 223211 221132 221231 213212 223112 312131 311222 321122 321221 312212 322112 322211 212123 212321 232121 111323 131123 131321 112313 132113 132311 211313 231113 231311 112133 112331 132131 113123 113321 133121 313121 211331 231131 213113 213311 213131 311123 311321 331121 312113 312311 332111 314111 221411 431111 111224 111422 121124 121421 141122 141221 112214 112412 122114 122411 142112 142211 241211 221114 413111 241112 134111 111242 121142 121241 114212 124112 124211 411212 421112 421211 212141 214121 412121 111143 111341 131141 114113 114311 411113 411311 113141 114131 311141 411131 211412 211214 211232'.split(' ');
+const BC_128_MAP = new Map(BC_128.map((p, i) => [p, i]));
+// пять полос → цифра: ровно две широкие, заметно шире узких
+function bcItfDigit(w) {
+  const s = w.slice().sort((a, b) => b - a); if (s[1] < s[2] * 1.45 || s[0] > s[1] * 1.9 || s[2] > s[4] * 2.6) return -1;
+  const t = (s[1] + s[2]) / 2; return BC_ITF.indexOf(w.map(x => (x > t ? '1' : '0')).join(''));
+}
+// ширины полос (первая — тёмная) → 14 цифр. Начало — четыре узкие, конец — широкая и две узкие
+function bcItf(r) {
+  for (let i = 0; i + 77 <= r.length; i += 2) {
+    const n = (r[i] + r[i + 1] + r[i + 2] + r[i + 3]) / 4; if (Math.max(r[i], r[i + 1], r[i + 2], r[i + 3]) > n * 1.7) continue;
+    let out = '', k = i + 4;
+    for (let g = 0; g < 7; g++, k += 10) { const a = bcItfDigit([r[k], r[k + 2], r[k + 4], r[k + 6], r[k + 8]]), b = a < 0 ? -1 : bcItfDigit([r[k + 1], r[k + 3], r[k + 5], r[k + 7], r[k + 9]]); if (b < 0) { out = ''; break; } out += a + '' + b; }
+    if (out && r[k] > r[k + 2] * 1.45 && r[k] > r[k + 1] * 1.3) return out;
+  }
+  return '';
+}
+function bc128Sym(r, k) { let s = 0; for (let j = 0; j < 6; j++) s += r[k + j]; let p = ''; for (let j = 0; j < 6; j++) { const x = r[k + j] * 11 / s, n = Math.round(x); if (n < 1 || n > 4 || Math.abs(x - n) > 0.48) return -1; p += n; } const v = BC_128_MAP.get(p); return v === undefined ? -1 : v; }
+function bc128(r) {
+  for (let i = 0; i + 25 <= r.length; i += 2) {
+    const st = bc128Sym(r, i); if (st < 103 || st > 105) continue;
+    const v = [st]; let k = i + 6, end = false;
+    for (; k + 6 <= r.length && v.length < 40; k += 6) { const x = bc128Sym(r, k); if (x < 0) { end = k + 7 <= r.length && bc128Stop(r, k); break; } v.push(x); }
+    if (!end || v.length < 4) continue;
+    const chk = v.pop(); if (v.reduce((a, x, j) => a + x * (j || 1), 0) % 103 !== chk) continue;
+    let set = st, out = '', shift = 0;
+    for (const x of v.slice(1)) {
+      const cur = shift || set; shift = 0;
+      if (cur === 105) { if (x < 100) out += String(x).padStart(2, '0'); else if (x === 100) set = 104; else if (x === 101) set = 103; continue; }
+      if (x < 96) out += x < 64 || cur === 104 ? String.fromCharCode(x + 32) : ''; else if (x === 99) set = 105; else if (x === 98) shift = cur === 104 ? 103 : 104; else if (x === 100 && cur === 103) set = 104; else if (x === 101 && cur === 104) set = 103;
+    }
+    if (out) return out;
+  }
+  return '';
+}
+function bc128Stop(r, k) { let s = 0; for (let j = 0; j < 7; j++) s += r[k + j]; return [2, 3, 3, 1, 1, 1, 2].every((n, j) => Math.abs(r[k + j] * 13 / s - n) < 0.6); }
+// прочитанное → трек-номер: 14 цифр или вид RA123456789RU, контрольная цифра сошлась
+function bcTrack(s) { const t = String(s || '').toUpperCase().replace(/[^0-9A-Z]/g, ''); for (const m of [t, ...(t.match(/\d{14}/g) || []), ...(t.match(/[A-Z]{2}\d{9}[A-Z]{2}/g) || [])]) if (barcodeValid(m) && barcodeCheckOk(m)) return m; return ''; }
+// строка яркостей → ширины полос; порог — середина между самым тёмным и самым светлым рядом, граница — с долей точки
+function bcRuns(line, win) {
+  const n = line.length, half = Math.max(8, win >> 1), th = new Float32Array(n), step = Math.max(4, half >> 2);
+  for (let x = 0; x < n; x += step) { let lo = 255, hi = 0; for (let y = Math.max(0, x - half); y < Math.min(n, x + half); y++) { const v = line[y]; if (v < lo) lo = v; if (v > hi) hi = v; } const t = hi - lo < 36 ? -1 : (lo + hi) / 2; for (let y = x; y < Math.min(n, x + step); y++) th[y] = t; }
+  const out = []; let dark = false, at = 0;
+  for (let x = 1; x < n; x++) { const d = th[x] >= 0 && line[x] < th[x]; if (d === dark) continue;
+    const a = line[x - 1], b = line[x], f = th[x] >= 0 && a !== b ? Math.min(1, Math.max(0, (a - th[x]) / (a - b))) : 1, pos = x - 1 + f;
+    if (dark || out.length) out.push(pos - at); dark = d; at = pos; if (!out.length && d) out.start = 1; }
+  return out;
+}
+function bcLine(line, win) {
+  const all = bcRuns(line, win); if (all.length < 25) return '';
+  for (const r of [all, all.slice(0, all.length - (all.length % 2 ? 0 : 1)).reverse()]) { const t = bcTrack(bcItf(r)) || bcTrack(bc128(r)); if (t) return t; }
+  return '';
+}
+// картинка в оттенках серого { g, w, h } → трек-номер; строки и столбцы от середины к краям, каждая — среднее трёх соседних
+function bcScan(g, w, h) {
+  for (const vert of [false, true]) {
+    const len = vert ? h : w, cnt = vert ? w : h, stepN = Math.max(1, Math.floor(cnt / 160)), mid = cnt >> 1, line = new Float32Array(len);
+    for (let i = 0; i <= cnt / stepN; i++) {
+      const c = mid + (i % 2 ? 1 : -1) * Math.ceil(i / 2) * stepN; if (c < 1 || c >= cnt - 1) continue;
+      for (let x = 0; x < len; x++) line[x] = vert ? (g[x * w + c - 1] + g[x * w + c] + g[x * w + c + 1]) / 3 : (g[(c - 1) * w + x] + g[c * w + x] + g[(c + 1) * w + x]) / 3;
+      for (const win of [len >> 4, len >> 6]) { const t = bcLine(line, win); if (t) return t; }
+    }
+  }
+  return '';
+}
+// поворот на несколько градусов: снимок с руки редко ровный
+async function bcFromImage(file) {
+  let img = null; try { img = await createImageBitmap(file); } catch (e) { logErr('barcode:image', e); return { err: 'файл не открылся как картинка' }; }
+  try {
+    if (typeof BarcodeDetector === 'function') { try { const det = new BarcodeDetector(); for (const x of await det.detect(img)) { const t = bcTrack(x.rawValue); if (t) return { track: t }; } } catch (e) { logErr('barcode:native', e); } }
+    for (const max of [2200, 1100]) for (const deg of [0, 45]) {
+      const k = Math.min(1, max / Math.max(img.width, img.height)), w = Math.round(img.width * k), h = Math.round(img.height * k), side = deg ? Math.round(Math.hypot(w, h)) : 0, W = side || w, H = side || h;
+      if (max === 1100 && k === 1) continue;
+      const cv = document.createElement('canvas'); cv.width = W; cv.height = H; const cx = cv.getContext('2d', { willReadFrequently: true }); cx.fillStyle = 'white'; cx.fillRect(0, 0, W, H);
+      cx.translate(W / 2, H / 2); cx.rotate(deg * Math.PI / 180); cx.drawImage(img, -w / 2, -h / 2, w, h);
+      const d = cx.getImageData(0, 0, W, H).data, g = new Uint8Array(W * H); for (let i = 0, j = 0; j < g.length; i += 4, j++) g[j] = (d[i] * 77 + d[i + 1] * 150 + d[i + 2] * 29) >> 8;
+      cv.width = cv.height = 0;
+      const t = bcScan(g, W, H); if (t) return { track: t };
+      await new Promise(r => setTimeout(r, 0));
+    }
+    return { err: 'штрихкод не прочитан' };
+  } finally { if (img.close) img.close(); }
+}
+// кнопки у поля «Трек-номер» в форме отправления
+function bcButtons() { return `<div class="actions" id="ml-bc" style="grid-column:1/-1"><button type="button" class="button small-btn" id="ml-bc-btn" onclick="document.getElementById('ml-bc-file').click()">${icon('search')}Прочитать штрихкод</button><input type="file" id="ml-bc-file" accept="image/*" hidden onchange="bcPick(this)"></div>`; }
+async function bcPick(inp) {
+  const f = inp && inp.files && inp.files[0]; if (!f) return; const b = document.getElementById('ml-bc-btn'); if (b) b.disabled = true; toast('Читаю штрихкод…');
+  let r = null; try { r = await bcFromImage(f); } catch (e) { logErr('barcode:scan', e); r = { err: 'штрихкод не прочитан' }; }
+  inp.value = ''; if (b) b.disabled = false;
+  const el = document.getElementById('ml-barcode'); if (!el) return;
+  if (!r.track) { toast((r.err === 'штрихкод не прочитан' ? 'Штрихкод не прочитан. Снимите его крупно, ровно и без бликов — или впишите номер' : 'Не получилось: ' + r.err), true); return; }
+  const was = barcodeNorm(el.value); el.value = r.track; el.dispatchEvent(new Event('input', { bubbles: true }));
+  toast(was && was !== r.track ? 'Трек-номер заменён на ' + r.track : 'Трек-номер: ' + r.track);
+}
+
+// ▼▼▼ ui/sharein.js
+// ═══ ui/sharein.js — входящее письмо через «Поделиться» (O-293; поручение 08.12.2026 «Да, добавь») ═══
+// Приложение «Почта России» (и любое другое) передаёт файл или текст приложению для Android 1.37: «Поделиться» → «Санегор». Приложение держит
+// переданное у себя и зовёт crmShareIn, пока не услышит «ok»; программа забирает файлы кусками через мост и показывает лист «Входящее письмо».
+// На компьютере и iPhone тот же лист открывает «Переписка» → «Письмо из файла». До выбора пользователя в базу ничего не записывается.
+const SHARE_MAX = 10, SHARE_CHUNK = 384 * 1024;
+let SHARE_IN = null;
+// все трек-номера из текста и имён файлов, у которых сошлась контрольная цифра
+function shareTracks(s) {
+  const out = [], add = t => { const b = barcodeNorm(t); if (barcodeValid(b) && barcodeCheckOk(b) && !out.includes(b)) out.push(b); };
+  const t = String(s || '').toUpperCase();
+  for (const m of t.match(/[A-Z]{2}\s?\d{3}\s?\d{3}\s?\d{3}\s?[A-Z]{2}/g) || []) add(m);
+  for (const m of t.match(/(?:^|\D)(\d(?:[  ]?\d){13})(?!\d)/g) || []) add(m.replace(/\D/g, ''));
+  return out;
+}
+const shareName = f => String(f.name || '').replace(/\.[a-z0-9]{1,5}$/i, '').trim();
+function shareModel(x, mails) {
+  const tracks = shareTracks([x.subject, x.text, ...x.files.map(f => f.name), ...(x.found || [])].join('\n'));
+  const match = (mails || []).filter(m => m && !m._deleted && m.barcode && tracks.includes(barcodeNorm(m.barcode)));
+  const title = String(x.subject || '').trim() || (x.files[0] ? shareName(x.files[0]) : '') || String(x.text || '').trim().split('\n')[0];
+  return { tracks, match, title: title.slice(0, 200) };
+}
+// файлы из приложения: base64 кусками, длина куска кратна трём — склеиваются без потерь
+function shareFromApp() {
+  const app = typeof AndroidApp !== 'undefined' && AndroidApp && typeof AndroidApp.shareMeta === 'function' ? AndroidApp : null; if (!app) return null;
+  let meta = null; try { meta = JSON.parse(app.shareMeta() || 'null'); } catch (e) { logErr('sharein:meta', e); }
+  if (!meta) return null;
+  const files = [], bad = (meta.bad || []).map(String);
+  (meta.files || []).slice(0, SHARE_MAX).forEach((m, i) => {
+    try {
+      const parts = []; let off = 0; const size = Number(m.size) || 0;
+      while (off < size) { const b = app.shareRead(i, off, SHARE_CHUNK); if (!b) throw new Error('файл не дочитан'); const s = atob(b), a = new Uint8Array(s.length); for (let k = 0; k < s.length; k++) a[k] = s.charCodeAt(k); parts.push(a); off += a.length; }
+      files.push(new File(parts, String(m.name || 'файл'), { type: String(m.mime || 'application/octet-stream') }));
+    } catch (e) { logErr('sharein:read', e); bad.push(String(m.name || 'файл')); }
+  });
+  try { app.shareDone(); } catch (e) { logErr('sharein:done', e); }
+  return { text: String(meta.text || '').slice(0, 20000), subject: String(meta.subject || '').slice(0, 300), files, bad };
+}
+// приложение зовёт, пока не получит «ok»; до загрузки и под PIN — «wait»
+function crmShareIn() {
+  if (!window.NEXT_READY || (typeof LOCK_UI === 'object' && LOCK_UI.locked)) return 'wait';
+  const x = shareFromApp(); if (x) shareOpen(x);
+  return 'ok';
+}
+if (typeof window === 'object' && window) window.crmShareIn = crmShareIn;
+function sharePick() { const i = document.createElement('input'); i.type = 'file'; i.multiple = true; i.id = 'sh-file'; i.style.display = 'none'; i.onchange = () => { const list = [...i.files].slice(0, SHARE_MAX); i.remove(); if (list.length) shareOpen({ text: '', subject: '', files: list, bad: [] }); }; document.body.appendChild(i); i.click(); }
+async function shareOpen(x) {
+  const big = x.files.filter(f => f.size > MAIL_FILE_MAX || !f.size); x.files = x.files.filter(f => !big.includes(f)); x.bad = x.bad || []; big.forEach(f => x.bad.push(f.name + (f.size ? ' — больше 8 МБ' : ' — пустой')));
+  x.id = Date.now(); SHARE_IN = x;
+  if (!x.files.length && !x.text.trim()) { toast(x.bad.length ? 'Файл не принят: ' + x.bad[0] : 'Передавать нечего', true); SHARE_IN = null; return; }
+  // снимок конверта или извещения — трек-номер по штрихкоду
+  x.found = [];
+  if (!shareModel(x, []).tracks.length) for (const f of x.files.filter(f => /^image\/(png|jpe?g|webp)$/i.test(f.type)).slice(0, 3)) { try { const r = await bcFromImage(f); if (r.track) x.found.push(r.track); } catch (e) { logErr('sharein:barcode', e); } }
+  if (SHARE_IN !== x) return;
+  const m = shareModel(x, await getAll('mail'));
+  const files = x.files.map(f => `<div><span class="muted">Файл</span><span>${esc(f.name)}</span></div>`).join('');
+  openSheet('Входящее письмо', `<div class="list-rows" id="sh-what">${files}${m.tracks.map(t => `<div><span class="muted">Трек-номер</span><span>${esc(t)}</span></div>`).join('')}${x.text.trim() ? `<div><span class="muted">Текст</span><span>${esc(x.text.trim().slice(0, 300))}</span></div>` : ''}</div>
+    ${x.bad.length ? `<div class="info-box warning" id="sh-bad">Не принято: ${esc(x.bad.join('; '))}</div>` : ''}
+    ${m.match.map(r => `<div class="info-box" style="margin-bottom:10px">Отправление с этим трек-номером уже есть: ${esc(r.title || r.barcode)}</div>`).join('')}
+    <div class="form-actions">${m.match.map(r => btn(x.files.length ? 'Приложить к нему' : 'Открыть его', `shareTo('${jsq(r.id)}')`, 'primary', 'mail')).join('')}${btn('Новое входящее письмо', 'shareNew()', m.match.length ? 'small-btn' : 'primary', 'plus')}${x.files.length ? btn('К другому отправлению', 'shareChoose()', 'small-btn', 'list') : ''}${x.text.trim() ? btn('В быстрые записи', 'shareNote()', 'small-btn', 'notebook-pen') : ''}</div>
+    <p class="small muted">Пока вы не выбрали, ничего не записано. Файл станет документом выбранного дела.</p>`, UI.cur ? true : undefined);
+}
+async function shareNew() {
+  const x = SHARE_IN; if (!x) { toast('Файл уже записан или передан заново', true); return; }
+  const m = shareModel(x, []), t = x.text.trim();
+  await openMailForm('', { dir: 'in', channel: m.tracks[0] ? 'Почта России' : 'Другое', barcode: m.tracks[0] || '', title: m.title, body: t && t !== m.title ? t.slice(0, 2000) : '', share: x.id });
+}
+// файлы — к записанному отправлению; первый сбой не мешает остальным. Возвращает число приложенных
+async function shareAttach(mailId, shareId) {
+  const x = SHARE_IN; if (!x || (shareId && x.id !== shareId)) return 0;
+  SHARE_IN = null; let n = 0; const left = [];
+  for (const f of x.files) { if (await mailFileAdd(mailId, f, true)) n++; else left.push(f.name); }
+  if (left.length) toast('Не приложено: ' + left.join(', '), true);
+  return n;
+}
+async function shareTo(id) {
+  if (!SHARE_IN) { toast('Файл уже записан или передан заново', true); return; }
+  if (!(await getOne('mail', id))) { toast('Запись не найдена', true); return; }
+  const n = await shareAttach(id); if (n) toast(n === 1 ? 'Файл приложен' : 'Приложено файлов: ' + n);
+  closeSheet(); await nav(UI.screen); openMailSheet(id);
+}
+async function shareChoose() {
+  if (!SHARE_IN) return;
+  const list = (await getAll('mail')).filter(m => m && !m._deleted).sort((a, b) => (b._upd || b.createdAt || 0) - (a._upd || a.createdAt || 0)).slice(0, 50);
+  openSheet('К какому отправлению', list.length ? `<div class="list-rows" id="sh-list">${list.map(m => `<button type="button" class="list-btn" onclick="shareTo('${jsq(m.id)}')"><span>${esc(m.title || m.barcode || 'Без темы')}</span><span class="muted small">${esc([m.dir === 'in' ? 'входящее' : 'исходящее', m.caseNum, m.date ? fmtDate(m.date) : ''].filter(Boolean).join(' · '))}</span></button>`).join('')}</div>` : emptyState('mail', 'Отправлений пока нет'), true);
+}
+function shareNote() { const x = SHARE_IN; if (!x) return; inboxAdd([x.subject, x.text].map(s => String(s || '').trim()).filter(Boolean).join('\n')); SHARE_IN = null; closeSheet(); toast('Записано в «Неразобранные»'); }
+
+// ▼▼▼ ui/gasdata.js
+// ═══ ui/gasdata.js — данные дела для электронной подачи (O-292, п. 6; поручение 08.12.2026) ═══
+// Формы ГАС «Правосудие» и «Моего Арбитра» открыты после входа через Госуслуги и программе недоступны, поэтому программа готовит данные так, как
+// их спрашивают формы (фамилия, имя, отчество, индекс, серия и номер паспорта — отдельно), и копирует каждую графу одним нажатием. Наружу ничего
+// не передаётся; паспорт и ИНН попадают только в буфер обмена и только по нажатию.
+let GAS_ROWS = [];
+function gasPassport(s, info) {
+  s = String(s || '').replace(/\s+/g, ' ').trim(); const t = (s + ' ' + String(info || '')).replace(/\s+/g, ' ');
+  const n = /(?:^|\D)(\d{2})\s?(\d{2})\s*(?:№|N|номер)?\s*(\d{6})(?!\d)/i.exec(s), code = /(?:^|[^\d.])(\d{3})\s?-\s?(\d{3})(?!\d)/.exec(t), src = String(info || '') || s;
+  const date = /(?:^|\D)(\d{2}\.\d{2}\.\d{4})(?!\d)/.exec(src);
+  let issuer = src; if (!info) { const m = /выдан[а-я]*\s*:?\s*(.+)$/i.exec(s); issuer = m ? m[1] : ''; }
+  issuer = issuer.replace(/(?:дата выдачи|код подразделения|к\/п)\s*:?/gi, ' ').replace(/\d{2}\.\d{2}\.\d{4}(\s*г(?:ода|\.)?)?/g, ' ').replace(/\d{3}\s?-\s?\d{3}(?!\d)/g, ' ').replace(/^\s*выдан[а-я]*\s*:?/i, '').replace(/\s+/g, ' ').replace(/(\s*,)+/g, ',').replace(/^[\s,.;]+|[\s,;]+$/g, '');
+  return { series: n ? n[1] + n[2] : '', number: n ? n[3] : '', date: date ? date[1] : '', code: code ? code[1] + '-' + code[2] : '', issuer };
+}
+function gasAddr(zip, addr) {
+  const a = String(addr || '').trim(), m = /(?:^|[^\d])(\d{6})(?!\d)/.exec(a); let z = String(zip || '').trim(), t = a;
+  if (!z && m) z = m[1];
+  if (z) t = a.replace(new RegExp('(^|,)\\s*' + z.replace(/\D/g, '') + '\\s*(,|$)'), '$1').replace(/^[\s,]+|[\s,]+$/g, '');
+  return { zip: z, text: t };
+}
+// сторона → графы [название, значение]; need — без чего форма не примет
+function gasParty(x) {
+  const org = x.legal || tplIsOrg(x.name), w = String(x.name || '').replace(/^ИП\s+/i, '').trim().split(/\s+/), ad = gasAddr(x.zip, x.addr), p = org ? {} : gasPassport(x.passport, x.passportInfo);
+  const ip = /^ИП\s/i.test(String(x.name || '')), rows = org && !ip ? [['Наименование', x.name]] : [['Фамилия', w[0]], ['Имя', w[1]], ['Отчество', w.slice(2).join(' ')], ['Дата рождения', tplDate(x.birthDate)], ['Место рождения', x.birthPlace]];
+  rows.push(['ИНН', x.inn], ['ОГРН', x.ogrn], ['Индекс', ad.zip], ['Адрес', ad.text]);
+  if (!org || ip) rows.push(['Паспорт, серия', p.series], ['Паспорт, номер', p.number], ['Паспорт, дата выдачи', p.date], ['Паспорт, кем выдан', p.issuer], ['Код подразделения', p.code]);
+  rows.push(['Телефон', x.phone], ['Email', x.email]);
+  const need = !x.own ? ['Адрес'] : org && !ip ? ['ИНН', 'ОГРН', 'Адрес'] : ['Дата рождения', 'Место рождения', 'ИНН', 'Адрес', 'Паспорт, номер'];
+  const full = rows.map(([k, v]) => [k, String(v == null ? '' : v).trim()]).filter(r => r[1]);
+  return { title: [x.role, x.name].filter(Boolean).join(' — '), rows: full, miss: need.filter(k => !full.some(r => r[0] === k)) };
+}
+// всё по делу: суд и номера, доверитель, остальные участники
+function gasModel(c, cl, profName) {
+  c = c || {}; cl = cl || {};
+  const head = [['Суд', c.court], ['Номер дела', c.courtNo], ['УИД', c.caseUid], ['Судья', c.judge], ['Цена иска', Number(c.amount) > 0 ? String(Number(c.amount)) : ''], ['Госпошлина', Number(c.stateFee) > 0 ? String(Number(c.stateFee)) : '']].map(([k, v]) => [k, String(v || '').trim()]).filter(r => r[1]);
+  const uidCode = /^(\d{2}[A-Z]{2}\d{4})-/.exec(String(c.caseUid || '').toUpperCase()); if (uidCode) head.push(['Код суда (из УИД)', uidCode[1]]);
+  const name = c.client || cl.name || '', parts = [{ title: 'Дело', rows: head, miss: head.some(r => r[0] === 'Суд') ? [] : ['Суд'] }];
+  if (name) parts.push(gasParty({ ...cl, own: true, name, role: c.clientRole || cl.role || 'Доверитель', legal: cl.type === 'Юридическое лицо' }));
+  const ps = (Array.isArray(c.participants) ? c.participants : []).filter(p => p && p.name && !String(p.role || '').startsWith('Доверитель') && p.name !== name), seen = new Set();
+  const opp = caseOpponentOf(c); if (opp && opp.name && !ps.some(p => p.name === opp.name)) ps.unshift(opp);
+  ps.forEach(p => { if (seen.has(p.name)) return; seen.add(p.name); parts.push(gasParty({ ...p, addr: p.addr || p.note || '' })); });
+  if (profName) parts.push({ title: 'Представитель', rows: [['ФИО представителя', profName]], miss: [] });
+  return parts;
+}
+async function openGasSheet(caseId) {
+  const ctx = await tplLoadCtx('case', caseId); if (!ctx) { toast('Дело не найдено', true); return null; }
+  const m = gasModel(ctx.c, ctx.cl, (ctx.prof || {}).name), site = courtSitesModel(ctx.c).arb ? COURT_SITES.myarb : COURT_SITES.ej; GAS_ROWS = [];
+  openSheet('Данные для подачи в суд', `<p class="small muted">Откройте форму подачи и вставляйте графы по одной: нажатие на строку копирует её. Вход на сайт — через Госуслуги, сама программа туда ничего не отправляет.</p>
+    <div class="actions"><button type="button" class="button primary" onclick="courtSiteGo('${jsq(site[1])}', '')">${icon('arrow-right')}${site === COURT_SITES.myarb ? 'Открыть «Мой Арбитр»' : 'Открыть ГАС «Правосудие»'}</button></div>
+    ${m.map(p => `<div class="section-label">${esc(p.title)}</div>${p.miss.length ? `<p class="small muted gas-miss">Не хватает: ${esc(p.miss.join(', ').toLowerCase().replace(/инн/g, 'ИНН').replace(/огрн/g, 'ОГРН'))}</p>` : ''}<div class="list-rows">${p.rows.map(([k, v]) => { GAS_ROWS.push([k, v]); return `<button type="button" class="list-btn gas-row" onclick="gasCopy(${GAS_ROWS.length - 1})" aria-label="Скопировать: ${esc(k)}"><span class="muted">${esc(k)}</span><span style="overflow-wrap:anywhere">${esc(v)}</span></button>`; }).join('')}</div>`).join('')}`, sheetIsOpen() ? true : undefined);
+  return m;
+}
+function gasCopy(i) { const r = GAS_ROWS[i]; if (r) calcCopy(r[1], 'Скопировано: ' + r[0]); }
+
+// ▼▼▼ ui/doctplx.js
+// ═══ ui/doctplx.js — шаблон из своего файла Word (O-292, п. 5; поручение 08.12.2026) ═══
+// Пользователь загружает .docx, в котором расставлены поля {{Доверитель}}, {{Суд}} — те же, что у обычных шаблонов (ui/doctpl.js). Документ — тот же
+// файл: оформление, таблицы, колонтитулы и бланк остаются, меняются только поля. Word часто рвёт поле на куски («{{Дове» и «ритель}}») — текст
+// абзаца читается целиком, значение ставится в первый кусок с его оформлением. Файл лежит в записи шаблона (templates.docx, base64) и переходит
+// на другие устройства вместе с ней, поэтому не больше 200 КБ. Условия {{#если …}} работают, повторы {{#каждый …}} и готовые таблицы — нет.
+const DTX_MAX = 200 * 1024, DTX_ALL_MAX = 1024 * 1024;
+const DTX_PART = /^word\/(document|header\d*|footer\d*|footnotes|endnotes)\.xml$/;
+const dtxB64Bytes = b => { const s = atob(b), a = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) a[i] = s.charCodeAt(i); return a; };
+// куски текста с абзацами: [{ p — номер абзаца, s, e — место <w:t>…</w:t> в xml, text }] и границы абзацев; надписи (абзац внутри абзаца) — отдельно
+function dtxScan(xml) {
+  const re = /<w:p(?=[\s>])[^>]*?(\/?)>|<\/w:p>|<w:t(?=[\s>])[^>]*?(\/?)>|<w:tc(?=[\s>])|<\/w:tc>/g, ts = [], ps = [], st = []; let m;
+  while ((m = re.exec(xml))) {
+    if (m[0] === '</w:p>') { const p = st.pop(); if (p !== undefined) ps[p].e = re.lastIndex; }
+    else if (/^<w:p[\s>]/.test(m[0])) { if (!m[1]) { ps.push({ s: m.index, e: 0 }); st.push(ps.length - 1); } }
+    else if (/^<w:t[\s>]/.test(m[0]) && !m[2] && st.length) { const end = xml.indexOf('</w:t>', re.lastIndex); if (end < 0) break; ts.push({ p: st[st.length - 1], s: m.index, e: end + 6, text: importXmlText(xml.slice(re.lastIndex, end)) }); re.lastIndex = end + 6; }
+  }
+  return { ts, ps };
+}
+// один файл из документа: xml → { xml, miss, unknown, fills, open — незакрытые условия, each — повторы }
+function dtxFill(xml, M) {
+  const { ts, ps } = dtxScan(xml), miss = [], unknown = []; let fills = 0, open = 0, each = 0;
+  // весь текст подряд: у каждого знака — кусок и место; между абзацами — \n, поле через границу абзаца не читается
+  let all = ''; const at = []; let last = -1;
+  ts.forEach((t, i) => { if (last >= 0 && t.p !== last) { all += '\n'; at.push(null); } last = t.p; for (let k = 0; k < t.text.length; k++) at.push([i, k]); all += t.text; });
+  const edits = [], drop = [], st = []; let m;
+  const re = /\{\{([^{}\n]*)\}\}/g;
+  while ((m = re.exec(all))) {
+    const raw = m[1].trim(), s = m.index, e = re.lastIndex, hid = st.some(x => !x.on);
+    const iff = /^#если\s+(.+)$/i.exec(raw);
+    if (iff) { st.push({ on: tplCond(iff[1], M), from: e, s }); edits.push([s, e, '']); continue; }
+    if (/^#иначе$/i.test(raw) && st.length) { const x = st[st.length - 1]; if (!x.on) drop.push([x.from, s]); x.on = !x.on; x.from = e; edits.push([s, e, '']); continue; }
+    if (/^\/если$/i.test(raw)) { const x = st.pop(); if (!x) { open++; continue; } if (!x.on) drop.push([x.from, s]); edits.push([s, e, '']); continue; }
+    if (/^[#/]каждый/i.test(raw)) { each++; continue; }
+    if (hid) continue;
+    const r = tplLookup(M, m[1]);
+    if (r.unknown) { unknown.push(raw); continue; }
+    if (r.miss) { miss.push(r.miss); edits.push([s, e, '[УКАЗАТЬ: ' + r.miss + ']']); continue; }
+    if (!r.def && r.v) fills++;
+    edits.push([s, e, r.v]);
+  }
+  open += st.length;
+  const gone = new Uint8Array(all.length), ins = new Map();
+  edits.forEach(([s, e, v]) => { gone.fill(1, s, e); if (v && !drop.some(d => s >= d[0] && e <= d[1])) ins.set(s, v); }); drop.forEach(([s, e]) => gone.fill(1, s, e));
+  const left = ts.map(() => ''), touched = new Set();
+  for (let i = 0; i < all.length; i++) { const a = at[i]; if (!a) continue; if (ins.has(i)) left[a[0]] += ins.get(i); if (gone[i]) touched.add(a[0]); else left[a[0]] += ts[a[0]].text[a[1]]; }
+  // абзац, от которого остались только убранные условия, печатать нечего — убирается целиком (кроме последнего в ячейке и конца раздела — без них Word не откроет файл)
+  const cut = new Set();
+  ps.forEach((p, pi) => {
+    const mine = ts.map((t, i) => i).filter(i => ts[i].p === pi); if (!mine.length || !mine.some(i => touched.has(i)) || mine.some(i => left[i].trim())) return;
+    const inner = xml.slice(p.s, p.e); if (/<w:sectPr|<w:drawing|<w:pict|<w:object|<w:txbxContent/.test(inner)) return;
+    if (/^\s*<\/w:(tc|txbxContent|hdr|ftr|footnote|endnote|body)>/.test(xml.slice(p.e, p.e + 200))) return;
+    // убирается только абзац, в котором было условие или его скрытая часть; пустое значение поля абзац не убирает
+    const ctl = mine.some(i => { const k = at.findIndex(a => a && a[0] === i); return k >= 0 && (drop.some(d => k >= d[0] && k < d[1]) || /\{\{\s*[#/](если|иначе)/i.test(ts.filter(t => t.p === pi).map(t => t.text).join(''))); });
+    if (ctl) cut.add(pi);
+  });
+  const ops = []; ts.forEach((t, i) => { if (touched.has(i) && !cut.has(t.p)) ops.push([t.s, t.e, left[i].split('\n').map(x => `<w:t xml:space="preserve">${tplXmlEsc(x)}</w:t>`).join('<w:br/>')]); }); cut.forEach(pi => ops.push([ps[pi].s, ps[pi].e, '']));
+  // абзац внутри убираемого абзаца (надпись) второй раз не правится
+  ops.sort((a, b) => b[0] - a[0]); let out = xml; for (const [s, e, v] of ops) out = out.slice(0, s) + v + out.slice(e);
+  return { xml: out, miss, unknown, fills, open, each };
+}
+function dtxText(xml) { const { ts } = dtxScan(xml), out = []; let last = -1; ts.forEach(t => { if (t.p !== last) out.push(''); last = t.p; out[out.length - 1] += t.text; }); return out.filter(s => s.trim()).join('\n\n'); }
+async function dtxRead(bytes) {
+  let z = null; try { z = importZipEntries(bytes); } catch (e) { throw new Error('это не файл Word (.docx)'); }
+  if (!z['word/document.xml']) throw new Error('это не файл Word (.docx)');
+  const files = []; for (const n of Object.keys(z)) if (!/\/$/.test(n)) files.push({ name: n, data: await z[n].bytes() });
+  return files;
+}
+// zip со сжатием; нет сжатия в браузере — без него (zipStore)
+async function dtxZip(files) {
+  if (typeof CompressionStream !== 'function') return zipStore(files);
+  const enc = new TextEncoder(), parts = [], cd = []; let off = 0;
+  for (const f of files) {
+    const name = enc.encode(f.name), data = typeof f.data === 'string' ? enc.encode(f.data) : f.data, z = new Uint8Array(await new Response(new Blob([data]).stream().pipeThrough(new CompressionStream('deflate-raw'))).arrayBuffer());
+    const h = new Uint8Array(30 + name.length), v = new DataView(h.buffer), c = new Uint8Array(46 + name.length), w = new DataView(c.buffer), crc = crc32(data);
+    v.setUint32(0, 0x04034b50, true); w.setUint32(0, 0x02014b50, true); w.setUint16(4, 20, true);
+    for (const [d, o] of [[v, 4], [w, 6]]) { d.setUint16(o, 20, true); d.setUint16(o + 2, 0x0800, true); d.setUint16(o + 4, 8, true); d.setUint16(o + 8, 0x21, true); d.setUint32(o + 10, crc, true); d.setUint32(o + 14, z.length, true); d.setUint32(o + 18, data.length, true); d.setUint16(o + 22, name.length, true); }
+    w.setUint32(42, off, true); h.set(name, 30); c.set(name, 46); parts.push(h, z); cd.push(c); off += h.length + z.length;
+  }
+  const size = cd.reduce((a, c) => a + c.length, 0), e = new Uint8Array(22), x = new DataView(e.buffer); x.setUint32(0, 0x06054b50, true); x.setUint16(8, files.length, true); x.setUint16(10, files.length, true); x.setUint32(12, size, true); x.setUint32(16, off, true);
+  const out = new Uint8Array(off + size + 22); let p = 0; for (const a of [...parts, ...cd, e]) { out.set(a, p); p += a.length; } return out;
+}
+// файл Word + данные → { bytes, text, key, miss, unknown, fills, open, each }
+async function dtxBuild(b64, M, foot) {
+  const files = await dtxRead(dtxB64Bytes(b64)), r = { miss: [], unknown: [], fills: 0, open: 0, each: 0, key: '' };
+  for (const f of files) {
+    if (f.name === '[Content_Types].xml') { f.data = new TextDecoder().decode(f.data).replace('wordprocessingml.template.main+xml', 'wordprocessingml.document.main+xml'); continue; }
+    if (!DTX_PART.test(f.name)) continue;
+    const x = dtxFill(new TextDecoder().decode(f.data), M); let xml = x.xml;
+    if (f.name === 'word/document.xml') { if (foot) { const i = xml.lastIndexOf('<w:sectPr'), j = i > xml.lastIndexOf('</w:p>') ? i : xml.lastIndexOf('</w:body>'); xml = xml.slice(0, j) + foot + xml.slice(j); } r.text = dtxText(xml); }
+    f.data = xml; r.key += xml; r.miss.push(...x.miss); r.unknown.push(...x.unknown); r.fills += x.fills; r.open += x.open; r.each += x.each;
+  }
+  r.miss = [...new Set(r.miss)]; r.unknown = [...new Set(r.unknown)]; r.bytes = await dtxZip(files);
+  return r;
+}
+// лист документа по файлу Word (зовёт openDocTplDoc)
+async function dtxOpenDoc(D, mode) {
+  let r = null;
+  try { r = await dtxBuild(D.tpl.docx, D.M, D.ctx.lic && D.ctx.lic.ok ? '' : `<w:p><w:r><w:rPr><w:color w:val="999999"/><w:sz w:val="16"/></w:rPr><w:t xml:space="preserve">${TPL_FOOT_DEMO}</w:t></w:r></w:p>`); }
+  catch (e) { logErr('doctplx:build', e); toast('Документ не собран: ' + ((e && e.message) || e), true); return null; }
+  D.docxBytes = r.bytes; D.lastXml = r.key; D.docxLeft = (r.text.match(/\[УКАЗАТЬ/g) || []).length;
+  const warn = [r.unknown.length ? 'Незнакомые поля: ' + r.unknown.map(k => '{{' + k + '}}').join(', ') + ' — останутся в тексте как есть.' : '', r.open ? 'Условие не закрыто: проверьте пары {{#если …}} и {{/если}}.' : '', r.each ? 'Повтор {{#каждый …}} в файле Word не работает.' : ''].filter(Boolean).join(' ');
+  openSheet(D.tpl.title, `${r.miss.length ? `<div class="info-box warning" id="tpl-miss">Заполнить в Word: ${esc(r.miss.slice(0, 8).join('; '))}${r.miss.length > 8 ? ' и др.' : ''} — в документе отмечено «[УКАЗАТЬ: …]».</div>` : `<div class="info-box" id="tpl-miss">${r.fills ? 'Все поля заполнены из данных. Проверьте текст перед подписанием.' : 'В файле нет полей — документ скачается без изменений.'}</div>`}
+    ${warn ? `<div class="info-box warning" id="tpl-unknown">${esc(warn)}</div>` : ''}
+    <div class="tpl-doc" id="dtx-view">${r.text.split('\n\n').map(p => `<p class="tpl-l">${esc(p)}</p>`).join('')}</div>
+    <p class="small muted">Здесь — только текст. Оформление, таблицы и бланк — как в вашем файле. Править — в Word после скачивания.</p>
+    <div class="form-actions"><button type="button" class="button primary" id="tpl-docx" onclick="tplDocx()">${icon('cloud-download')}Скачать .docx</button>${D.kind === 'case' ? `<button type="button" class="button" id="tpl-save" onclick="tplSaveDoc()">${icon('briefcase-business')}В документы дела</button>` : ''}${D.kind !== 'client' ? `<button type="button" class="button" id="tpl-mail" onclick="tplToMail()">${icon('mail')}Отправление с этим документом</button>` : ''}</div>
+    <div class="actions">${btn('Изменить шаблон', `openTplForm('${jsq(D.tpl.userId)}')`, 'small-btn', 'pencil')}</div>`, mode === 'replace' ? 'replace' : (sheetIsOpen() ? true : undefined));
+  return r;
+}
+// ── свой шаблон: загрузить, заменить файл, скачать ──
+function dtxPick(id) { const i = document.createElement('input'); i.type = 'file'; i.accept = '.docx,.dotx,' + TPL_DOCX_MIME; i.id = 'dtx-file'; i.style.display = 'none'; i.onchange = () => { const f = i.files[0]; i.remove(); if (f) dtxLoad(f, id || ''); }; document.body.appendChild(i); i.click(); }
+async function dtxCheck(file, others) {
+  if (!/\.do[ct]x$/i.test(file.name)) return { error: /\.doc$/i.test(file.name) ? 'Это старый формат .doc. Откройте файл в Word и сохраните как .docx' : 'Нужен файл Word (.docx)' };
+  if (file.size > DTX_MAX) return { error: 'Файл больше 200 КБ. Уберите из него картинки или сохраните их меньшего размера' };
+  if (file.size + others > DTX_ALL_MAX) return { error: 'Свои файлы Word вместе не должны превышать 1 МБ. Удалите ненужные шаблоны' };
+  const bytes = new Uint8Array(await file.arrayBuffer()); let files; try { files = await dtxRead(bytes); } catch (e) { return { error: 'Файл не прочитан: ' + e.message }; }
+  const text = files.filter(f => DTX_PART.test(f.name)).map(f => dtxText(new TextDecoder().decode(f.data))).filter(Boolean).join('\n\n');
+  return { docx: tplB64(bytes), text, lint: tplLint(text, tplKnownFields()), fields: (text.match(/\{\{[^{}#/]+\}\}/g) || []).length };
+}
+async function dtxLoad(file, id) {
+  const prev = id ? await getOne('templates', id) : null; if (id && !prev) { toast('Шаблон не найден', true); return null; }
+  const others = (await tplUserList()).filter(t => t.docx && t.id !== id).reduce((a, t) => a + t.docx.length * 0.75, 0);
+  let r; try { r = await dtxCheck(file, others); } catch (e) { logErr('doctplx:load', e); r = { error: 'Файл не прочитан' }; }
+  if (r.error) { toast(r.error, true); return null; }
+  const now = Date.now(), title = prev ? prev.title : file.name.replace(/\.do[ct]x$/i, '').trim().slice(0, 200) || 'Шаблон';
+  // body — текст файла: прежняя программа и поиск видят его как обычный шаблон
+  const t = { ...(prev || {}), id: prev ? prev.id : uid('Ш'), title, body: r.text || title, docx: r.docx, docxName: file.name, createdAt: prev ? prev.createdAt : now, updatedAt: now };
+  try { await put('templates', t); } catch (e) { logErr('doctplx:save', e); toast('Шаблон не сохранён: ' + ((e && e.message) || 'ошибка записи'), true); return null; }
+  toast((prev ? 'Файл заменён' : 'Шаблон добавлен') + (r.fields ? '. Полей: ' + r.fields : '. Полей {{…}} в нём нет'), !r.fields);
+  openDtxForm(t.id, prev ? 'replace' : undefined); return t;
+}
+async function openDtxForm(id, mode) {
+  const t = await getOne('templates', id); if (!t || !t.docx) { toast('Шаблон не найден', true); return; }
+  const lint = tplLint(t.body, tplKnownFields()), bad = lint.errors.concat(lint.warnings, /\{\{#каждый/i.test(t.body) ? ['повтор {{#каждый …}} в файле Word не работает'] : []);
+  openSheet('Шаблон из файла Word', `<div class="form-grid">${wide(fInput('tpl-title', 'Название шаблона *', t.title, 'autocomplete="off"'))}</div>
+    <div class="list-rows"><div><span class="muted">Файл</span><span>${esc(t.docxName || 'шаблон.docx')}</span></div></div>
+    <div class="info-box${bad.length ? ' warning' : ''}" id="tpl-lint">${bad.length ? 'Проверьте: ' + esc(bad.join('; ')) + '.' : 'Файл в порядке: поля известны.'}</div>
+    <div class="actions">${btn('Скачать файл', `dtxDownload('${jsq(id)}')`, 'small-btn', 'cloud-download')}${btn('Заменить файл', `dtxPick('${jsq(id)}')`, 'small-btn', 'refresh-cw')}${btn('Список полей', 'openDtxFields()', 'small-btn', 'list')}</div>
+    ${fSaveBar(`dtxSaveTitle('${jsq(id)}')`, 'Сохранить шаблон', `openDeleteSheet('templates','${jsq(id)}')`)}`, mode || (sheetIsOpen() ? true : undefined));
+  if (typeof formRecMark === 'function') formRecMark('templates', t);
+}
+async function dtxSaveTitle(id) {
+  const t = await getOne('templates', id); if (typeof formGone === 'function' && formGone(id, t, 'Шаблон')) return;
+  const title = fv('tpl-title').replace(/\s+/g, ' ').trim(); if (!title || title.length > 200) { fErr(title ? 'Название — не длиннее 200 знаков' : 'Укажите название шаблона'); return; }
+  try { await put('templates', { ...t, title, updatedAt: Date.now() }); } catch (e) { logErr('doctplx:title', e); fErr((e && e.message) || 'Не удалось сохранить'); return; }
+  toast('Шаблон сохранён: ' + title); closeSheet(); openTplListSheet();
+}
+async function dtxDownload(id) { const t = await getOne('templates', id); if (t && t.docx) tplDocxSave(t.docxName || t.title + '.docx', dtxB64Bytes(t.docx)); }
+// образец: файл Word с полями — переделать под себя и загрузить
+function dtxSample() {
+  const p = (s, jc) => `<w:p>${jc ? `<w:pPr><w:jc w:val="${jc}"/></w:pPr>` : ''}<w:r><w:t xml:space="preserve">${tplXmlEsc(s)}</w:t></w:r></w:p>`;
+  tplDocxSave('Образец шаблона.docx', tplDocxBytes([p('В {{Суд}}', 'right'), p('{{Доверитель:род}}', 'right'), p('Дело № {{НомерВСуде}}', 'right'), p('ХОДАТАЙСТВО', 'center'), p('В производстве суда находится дело с участием {{Доверитель:род}} ({{ПоложениеДоверителя}}).'), p('{{#если Судья}}Дело рассматривает судья {{Судья}}.{{/если}}'), p('ПРОШУ:'), p('[УКАЗАТЬ: просительная часть]'), p('{{Дата:словами}}'), p('______________ / {{АдвокатКратко}} /')].join(''), 'Образец шаблона'));
+}
+function openDtxFields() {
+  openSheet('Поля для файла Word', `<p class="small muted">Впишите поле в файл Word вместе с фигурными скобками: {{Доверитель}}. Падеж — через двоеточие: {{Доверитель:род}} (им, род, дат, вин, твор, пред). Сумма словами — {{СуммаИска:прописью}}, дата словами — {{Дата:словами}}. Текст на случай пустого поля — {{Город|г. ______}}. Условие — {{#если Судья}} … {{/если}}.</p>
+    ${TPL_FIELD_GROUPS.map(([g, keys]) => `<div class="section-label">${esc(g)}</div><p class="small" style="overflow-wrap:anywhere">${keys.filter(k => !/^(Таблица|Подписи|Реквизиты)/.test(k)).map(k => esc('{{' + k + '}}')).join(', ')}</p>`).join('')}
+    <div class="actions">${btn('Скачать образец', 'dtxSample()', 'small-btn', 'cloud-download')}</div>`, sheetIsOpen() ? true : undefined);
+}
+
 // ▼▼▼ ui/partycheck.js
 // ═══ ui/partycheck.js — проверка стороны по открытым источникам (Н-10, сборка 223; разбор кода 28.10.2026, поручение пользователя
 // 28.10.2026 18:46 «реализуй все свои предложения, кроме ИИ-сервисов») ═══
@@ -35852,6 +36453,7 @@ const NEXT_BOOT = {
     // сборка 318: в учебной базе напоминания и будильники устройства не запускаются — старая копия не заменит будильники телефона
     // сборка 359 (O-257): лента для виджета на рабочем столе (приложение для Android 1.36, sync/widget.js)
     try { if (typeof widgetStart === 'function') widgetStart(); } catch (e) { logErr('widget:start', e); }
+    try { if (typeof dayWatchStart === 'function') dayWatchStart(); } catch (e) { logErr('day:start', e); }
     try { if (typeof devrStart === 'function' && !(typeof drillOn === 'function' && drillOn())) devrStart(); } catch (e) { logErr('devremind:start', e); }
     // сборка 318: учебная база, закрытая без «Выйти…», стирается на рабочей странице через 15 минут без признаков жизни
     try { if (typeof drillLeftoverClean === 'function') setTimeout(() => { drillLeftoverClean().catch(e => logErr('drill:leftover', e)); }, 6000); } catch (e) { logErr('drill:leftover', e); }
@@ -35868,6 +36470,8 @@ const NEXT_BOOT = {
 document.addEventListener('DOMContentLoaded', () => { NEXT_BOOT.start().then(() => { if (NEXT_BOOT.stopped) return; if (typeof drillOn === 'function' && drillOn()) return; if (typeof nextAutoStart === 'function') setTimeout(() => { try { nextAutoStart(); } catch (e) { logErr('auto:start', e); } }, 2500);
   // 09.10.2026: события судов с личного сервера — сами (sync/monauto.js), через 4 секунды после запуска, чтобы не мешать первому экрану
   if (typeof monAutoStart === 'function') setTimeout(() => { try { monAutoStart(); } catch (e) { logErr('monitor:start', e); } }, 4000);
+  // сборка 367 (O-292): поиск дел в апелляции и кассации по УИД — раз в 7 дней на дело (ui/uidsearch.js)
+  if (typeof uidAutoStart === 'function') { try { uidAutoStart(); } catch (e) { logErr('uid:start', e); } }
   // 12.10.2026: файл в папке облака (sync/fsync.js) — проверка разрешения без вопросов и первый обмен через 3 секунды после запуска
   if (typeof fsyncStart === 'function') setTimeout(() => { fsyncStart().catch(e => logErr('fsync:start', e)); }, 3000);
   // 12.10.2026 (А1): лента календаря — публикация через 8 секунд после запуска, если включена и что-то изменилось (sync/calfeed.js)
