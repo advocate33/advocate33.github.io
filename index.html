@@ -10,8 +10,8 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Санегор">
 <link rel="manifest" id="manifest-placeholder">
-<meta name="build" content="08.12.2026 22:02 · 4122662">
-<meta name="build-no" content="365">
+<meta name="build" content="09.12.2026 00:27 · 410239a">
+<meta name="build-no" content="366">
 <meta name="theme-color" content="#172c48">
 <title>Санегор</title>
 <style>
@@ -10198,6 +10198,15 @@ function mailIsDelivered(m) { if (!mailIsPostal(m)) return true; return /вру�
 function barcodeNorm(s) { return String(s || '').replace(/\s/g, '').toUpperCase(); }
 // внутреннее РПО — 14 цифр; международное — 2 буквы, 9 цифр, 2 буквы (RA123456789RU)
 function barcodeValid(s) { const b = barcodeNorm(s); return /^\d{14}$/.test(b) || /^[A-Z]{2}\d{9}[A-Z]{2}$/.test(b); }
+// сборка 366 (O-292): контрольная цифра. Внутренний номер — веса 3 и 1 по 13 цифрам; международный (S10 Всемирного почтового союза) — веса 8 6 4 2 3 5 9 7.
+// Не запрет: расхождение — предупреждение об опечатке, сохранить можно
+function barcodeCheckOk(s) {
+  const b = barcodeNorm(s), sum = (d, w) => d.split('').reduce((a, x, i) => a + x * w(i), 0);
+  if (/^\d{14}$/.test(b)) return (10 - sum(b.slice(0, 13), i => i % 2 ? 1 : 3) % 10) % 10 === Number(b[13]);
+  if (/^[A-Z]{2}\d{9}[A-Z]{2}$/.test(b)) { const k = 11 - sum(b.slice(2, 10), i => [8, 6, 4, 2, 3, 5, 9, 7][i]) % 11; return (k === 10 ? 0 : k === 11 ? 5 : k) === Number(b[10]); }
+  return false;
+}
+function barcodeWarn(s) { return barcodeValid(s) && !barcodeCheckOk(s) ? 'Похоже на опечатку: контрольная цифра трек-номера не сходится. Сверьте с чеком; если всё верно, сохраняйте.' : ''; }
 // что запрашивать: только почтовые, с трек-номером, не вручённые; не более 30 за раз (лимит сервера v177)
 // сборка 365 (аудит 361, Д4): больше 30 — первыми те, кого дольше не спрашивали (asked: трек → время); остальные — over, а не «вручённые»
 function mailTrackPlan(list, only, asked) {
@@ -10233,9 +10242,38 @@ function formModelMail(v, prev) {
 }
 // ── состояние отслеживания: сервер подключён? параметры Почты на сервере заданы? ──
 const POCHTA_READY_KEY = 'crm_next_pochta_ready';
-function pochtaStateModel(srvUrl, checked, ready) {
+// сборка 366 (O-292): проверка не только «записано на сервере», но и «Почта приняла». Итог пробного запроса — на устройстве, для этого сервера.
+// code: ok — доступ принят; denied — Почта отказала; limit — исчерпан лимит; net — Почта не ответила; '' — по ответу не понять
+const POCHTA_PROBE_KEY = 'crm_next_pochta_probe';
+// 8 и нули с верной контрольной цифрой: когда своих отправлений ещё нет
+const POCHTA_PROBE_CODE = '80000000000006';
+function pochtaProbeModel(j, ver) {
+  if (!j || !j.ok) return { code: '', text: '' };
+  const errs = Object.values(j.errors || {}).map(String), e = errs[0] || '';
+  if (Object.values(j.results || {}).some(x => Array.isArray(x) && x.length)) return { code: 'ok', text: 'Почта приняла доступ, статусы приходят.' };
+  if (/не приняла|авторизац|authoriz|access denied|логин.*парол.*неверн|неверн.*(логин|парол)/i.test(e)) return { code: 'denied', text: e };
+  if (/ответила 429|лимит|limit/i.test(e)) return { code: 'limit', text: e };
+  if (/не ответила|ответила 5\d\d|fetch failed|обрыв|timeout|abort|network/i.test(e)) return { code: 'net', text: e };
+  // сервер до 209 мог назвать отказ словами «нет данных по треку» — по такому ответу судить нельзя
+  if (/нет данных по треку|ответила 40[04]/i.test(e) && Number(ver) >= 209) return { code: 'ok', text: 'Почта ответила и доступ приняла.' };
+  return { code: '', text: e };
+}
+function pochtaProbeSave(p) { try { if (p && p.code) localStorage.setItem(POCHTA_PROBE_KEY, JSON.stringify({ url: SRV.url, at: Date.now(), code: p.code, text: String(p.text || '').slice(0, 300) })); else localStorage.removeItem(POCHTA_PROBE_KEY); } catch (e) { logErr('pochta:probe', e); } }
+function pochtaProbeLoad() { try { const p = JSON.parse(localStorage.getItem(POCHTA_PROBE_KEY) || 'null'); return p && p.url === SRV.url ? p : null; } catch (e) { logErr('pochta:probe', e); return null; } }
+const POCHTA_PROBE_HEAD = { denied: 'Почта не приняла доступ', limit: 'Почта не отвечает на запросы: исчерпан лимит', net: 'Почта сейчас не ответила — нажмите «Проверить» позже' };
+async function pochtaProbe(ver) {
+  let code = POCHTA_PROBE_CODE;
+  try { const own = (await getAll('mail')).filter(m => m && !m._deleted && mailIsPostal(m) && barcodeCheckOk(m.barcode)).sort((a, b) => (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0))[0]; if (own) code = own.barcode; } catch (e) { logErr('pochta:probe', e); }
+  const j = await srvCall('track', { barcodes: [code] });
+  const today = localISO(new Date()); localStorage.setItem(MAIL_QUOTA_KEY, JSON.stringify({ day: today, n: mailQuotaUsed(today) + 1 }));
+  return pochtaProbeModel(j, ver);
+}
+// токен, как его вставили: без пробелов, кавычек и слова «ApiKey» перед ним
+function pochtaTokenClean(s) { return String(s || '').replace(/[\s\u200b\ufeff"'«»`]/g, '').replace(/^(Authorization:)?(ApiKey|Bearer|Token)[:=]?(?=.{8})/i, ''); }
+function pochtaStateModel(srvUrl, checked, ready, probe) {
   if (!srvUrl) return { code: 'nosrv', text: 'Личный сервер не подключён — отслеживание работает через него. Сначала Синхронизация → «Подключить сервер»' };
   if (!checked) return { code: 'unknown', text: 'Сервер подключён, готовность Почты ещё не проверялась — нажмите «Проверить»' };
+  if (ready === '1' && probe && POCHTA_PROBE_HEAD[probe.code]) return { code: probe.code === 'denied' ? 'bad' : 'warn', text: POCHTA_PROBE_HEAD[probe.code] + '. Ответ: ' + probe.text + (probe.code === 'denied' ? ' Проверьте в личном кабинете otpravka.pochta.ru → «Настройки» → раздел интеграций: доступ к API трекинга активирован, токен именно от него; скопируйте его и сохраните заново.' : '') };
   if (ready === '1') return { code: 'ok', text: 'Готово: сервер знает доступ к API Почты (токен или логин и пароль) — статусы обновляются сами, пока программа открыта (если не выключено ниже), и кнопкой «Обновить статусы»' };
   return { code: 'nokeys', text: 'На сервере не задан доступ к API Почты — ни токен API трекинга, ни логин и пароль — выполните шаги 1 и 2 ниже' };
 }
@@ -10246,17 +10284,21 @@ async function pochtaCheck() {
   if (!p || !p.ok) { toast('Сервер не ответил: ' + nextSrvError(p), true); return null; }
   const ready = !!(p.ready && p.ready.pochta);
   localStorage.setItem(POCHTA_READY_KEY, ready ? '1' : '0');
-  toast(ready ? 'Почта России подключена на сервере' : 'Сервер отвечает, но параметры Почты не заданы', !ready);
-  openPochtaSheet('replace'); return ready;
+  let pr = { code: '', text: '' };
+  if (ready) { toast('Спрашиваю Почту России…'); try { pr = await pochtaProbe(p.ver); } catch (e) { logErr('pochta:probe', e); } }
+  pochtaProbeSave(pr);
+  const bad = POCHTA_PROBE_HEAD[pr.code];
+  toast(!ready ? 'Сервер отвечает, но параметры Почты не заданы' : bad || (pr.code === 'ok' ? 'Почта России приняла доступ — всё работает' : 'Почта России подключена на сервере'), !ready || !!bad);
+  openPochtaSheet('replace'); return ready && !bad;
 }
 function openPochtaSheet(mode) {
-  const st = pochtaStateModel(SRV.url, localStorage.getItem(POCHTA_READY_KEY) !== null, localStorage.getItem(POCHTA_READY_KEY));
+  const st = pochtaStateModel(SRV.url, localStorage.getItem(POCHTA_READY_KEY) !== null, localStorage.getItem(POCHTA_READY_KEY), pochtaProbeLoad());
   openSheet('Почта России — отслеживание', `
-    <div class="status-line ${st.code === 'ok' ? 'good' : ''}" id="pochta-state">${esc(st.text)}</div>
+    <div class="status-line ${st.code === 'ok' ? 'good' : st.code === 'bad' || st.code === 'warn' ? st.code : ''}" id="pochta-state">${esc(st.text)}</div>
     <p>Программа сама узнаёт, где находится письмо с трек-номером: принято, в пути, прибыло, вручено, возврат. Запрос идёт с вашего личного сервера в Яндекс Облаке к службе отслеживания Почты России; токен или логин и пароль от API Почты хранятся только там (программа передаёт их серверу в шаге 2 и у себя не сохраняет). Пока программа открыта, статусы обновляются сами: каждое отправление — не чаще раза в 6 часов, с одного устройства — не больше ${MAIL_AUTO_DAY_MAX} запросов в день; в любой момент — кнопкой «Обновить статусы» на экране «Переписка». Вручённые письма повторно не запрашиваются, чтобы не тратить дневной лимит (около 100 запросов в день на бесплатном доступе).</p>
     <label class="check"><input type="checkbox" id="pochta-auto"${mailAutoOn() ? ' checked' : ''} onchange="mailAutoSet(this.checked)"><span>Обновлять статусы сами, пока программа открыта</span></label>
     <div class="section-label">Как подключить, один раз</div>
-    <div class="info-box"><b>Шаг 1. Получить доступ к API отслеживания</b> — одним из двух способов. <b>Токен:</b> личный кабинет otpravka.pochta.ru (для организаций и ИП — адвокатский кабинет, коллегия, бюро) → «Настройки» → токен к API трекинга. <b>Логин и пароль:</b> откройте tracking.pochta.ru, войдите или зарегистрируйтесь (обычная учётная запись Почты России), затем в разделе «Доступ к API» нажмите «Получить доступ» и заполните заявку. Почта пришлёт на электронную почту <b>логин и пароль API</b> — это отдельная пара, не пароль от личного кабинета. Обычно ответ приходит в течение рабочего дня.</div>
+    <div class="info-box"><b>Шаг 1. Получить доступ к API отслеживания</b> — одним из двух способов. <b>Токен:</b> личный кабинет otpravka.pochta.ru (для организаций и ИП — адвокатский кабинет, коллегия, бюро) → «Настройки» → раздел интеграций: активируйте доступ к API трекинга и скопируйте его токен. <b>Логин и пароль:</b> откройте tracking.pochta.ru, войдите или зарегистрируйтесь (обычная учётная запись Почты России), затем в разделе «Доступ к API» нажмите «Получить доступ» и заполните заявку. Почта пришлёт на электронную почту <b>логин и пароль API</b> — это отдельная пара, не пароль от личного кабинета. Обычно ответ приходит в течение рабочего дня.</div>
     <div class="section-label step-label">Шаг 2. Записать доступ на личный сервер</div>
     <div class="form-grid">${fInput('pochta-token', 'Токен API трекинга', '', 'type="password" autocomplete="off" spellcheck="false"')}</div>
     <div class="form-actions"><button type="button" class="button primary" id="pochta-token-save"${SRV.url ? '' : ' disabled'} onclick="pochtaTokenSave()">${icon('shield-check')}Сохранить токен на сервере</button></div>
@@ -10266,7 +10308,7 @@ function openPochtaSheet(mode) {
     <p class="small muted" id="pochta-cfg" role="status"></p>
     <div id="pochta-cfg-reset"></div>
     <details class="help-text" id="pochta-manual"><summary>Вручную, через консоль Облака (сервер старше 198)</summary><p class="small muted">В Яндекс Облаке откройте функцию <b>crm-bridge</b> → вкладка «Редактор» → внизу «Переменные окружения» → добавьте две переменные: <b>POCHTA_LOGIN</b> (логин API) и <b>POCHTA_PASS</b> (пароль API) или одну — <b>POCHTA_TOKEN</b> (токен API трекинга, сервер 206 и новее) → «Создать версию». Остальные переменные не меняйте. Если вы уже задавали их раньше, шаг 2 пропускается: переменные функции важнее записанного из программы.</p></details>
-    <div class="info-box"><b>Шаг 3. Проверить.</b> После «Сохранить на сервере» программа сама спросит сервер; или нажмите «Проверить» ниже. Если всё в порядке, строка вверху станет зелёной. Затем на экране «Переписка» добавьте отправление с трек-номером и нажмите «Обновить статусы».</div>
+    <div class="info-box"><b>Шаг 3. Проверить.</b> После «Сохранить на сервере» программа сама спросит сервер и пробным запросом — Почту; или нажмите «Проверить» ниже. Если всё в порядке, строка вверху станет зелёной. Затем на экране «Переписка» добавьте отправление с трек-номером и нажмите «Обновить статусы».</div>
     <div class="info-box">Если статусы не приходят: проверьте, что трек-номер введён без пробелов (14 цифр), что заявка на доступ к API одобрена (письмо от Почты), и что токен или логин и пароль API вписаны без ошибок (сохраните их ещё раз). Статус всегда можно посмотреть и вручную на pochta.ru — ссылка есть в карточке отправления, а статус можно отметить одним нажатием.</div>
     <div class="form-actions">${btn('Проверить', 'pochtaCheck()', 'primary', 'refresh-cw')}${btn('Синхронизация', 'openSyncSheet()', '', 'refresh-cw')}${btn('Переписка', "closeSheet(); nav('correspondence')", '', 'mail')}</div>`, mode || true);
   if (SRV.url) pochtaCfgShow();
@@ -10290,7 +10332,7 @@ function pochtaCfgText(j, env) {
   return 'На сервере доступ к API Почты не записан — ни токен, ни логин и пароль.' + old;
 }
 async function pochtaTokenSave() {
-  const t = document.getElementById('pochta-token'), token = String((t && t.value) || '').trim();
+  const t = document.getElementById('pochta-token'), token = pochtaTokenClean(t && t.value);
   if (!token) { toast('Впишите токен API трекинга — из «Настроек» otpravka.pochta.ru', true); return; }
   const b = document.getElementById('pochta-token-save'); if (b) b.disabled = true;
   const j = await srvCfgCall('cfgput', { set: { POCHTA_TOKEN: token } });
@@ -10355,6 +10397,8 @@ async function mailTrackRun(plan) {
       return { ok: false, j };
     }
     localStorage.setItem(POCHTA_READY_KEY, '1');
+    // сборка 366: обычный запрос тоже показывает, приняла ли Почта доступ; неясный ответ прежний итог не стирает
+    const seen = pochtaProbeModel(j, 0); if (seen.code) pochtaProbeSave(seen);
     const asked = lsJSON(MAIL_ASKED_KEY, {}) || {};
     plan.toTrack.forEach(m => { asked[m.barcode] = now; });
     // спрошенные больше 30 дней назад — из памяти устройства убираются
@@ -16782,7 +16826,7 @@ async function openSettingsSheet(sub) {
     <div class="section-label" id="set-g-site">Сайт и доверители</div>
     <div class="list-rows set-list"><button type="button" class="list-btn" id="set-book" onclick="openBookSheet()"><span>Онлайн-запись на консультацию</span><span class="muted">${!SRV.url ? 'нужен свой сервер' : typeof bookCfg === 'function' && bookCfg().enabled ? 'включена' : 'выключена'}</span></button>${typeof openAskSheet === 'function' ? `<button type="button" class="list-btn" id="set-ask" onclick="openAskSheet()"><span>Вопросы с сайта</span><span class="muted">${!SRV.url ? 'нужен свой сервер' : askCfg().enabled ? 'страница «Задать вопрос» принимает вопросы' : 'страница «Задать вопрос» и кнопка для сайта'}</span></button>` : ''}</div>
     <div class="section-label" id="set-g-ext">Внешние службы</div>
-    <div class="list-rows set-list"><button type="button" class="list-btn" onclick="openMonitorSettingsSheet()"><span>Мониторинг судов</span><span class="muted">${!SRV.url ? 'сервер не подключён' : crmCollectorSrvCfg().url ? 'сбор в облаке настроен' : 'сбор в облаке не настроен'}</span></button><button type="button" class="list-btn" onclick="openPochtaSheet()"><span>Почта России — отслеживание</span><span class="muted">${!SRV.url ? 'сервер не подключён' : localStorage.getItem(POCHTA_READY_KEY) === '1' ? 'подключено' : localStorage.getItem(POCHTA_READY_KEY) === '0' ? 'на сервере нет параметров' : 'не проверено'}</span></button><button type="button" class="list-btn" onclick="openDadataSheet()"><span>Реквизиты по ИНН и адреса</span><span class="muted">${DADATA.token ? 'ключ DaData сохранён' : 'ключ не задан'}</span></button><button type="button" class="list-btn" onclick="openCheckoSheet()"><span>Проверка контрагента</span><span class="muted">${typeof CHECKO !== 'undefined' && CHECKO.key ? 'ключ Checko сохранён' : 'ключ не задан'}</span></button></div>
+    <div class="list-rows set-list"><button type="button" class="list-btn" onclick="openMonitorSettingsSheet()"><span>Мониторинг судов</span><span class="muted">${!SRV.url ? 'сервер не подключён' : crmCollectorSrvCfg().url ? 'сбор в облаке настроен' : 'сбор в облаке не настроен'}</span></button><button type="button" class="list-btn" onclick="openPochtaSheet()"><span>Почта России — отслеживание</span><span class="muted">${!SRV.url ? 'сервер не подключён' : localStorage.getItem(POCHTA_READY_KEY) === '1' ? ((pochtaProbeLoad() || {}).code === 'denied' ? 'Почта не приняла доступ' : 'подключено') : localStorage.getItem(POCHTA_READY_KEY) === '0' ? 'на сервере нет параметров' : 'не проверено'}</span></button><button type="button" class="list-btn" onclick="openDadataSheet()"><span>Реквизиты по ИНН и адреса</span><span class="muted">${DADATA.token ? 'ключ DaData сохранён' : 'ключ не задан'}</span></button><button type="button" class="list-btn" onclick="openCheckoSheet()"><span>Проверка контрагента</span><span class="muted">${typeof CHECKO !== 'undefined' && CHECKO.key ? 'ключ Checko сохранён' : 'ключ не задан'}</span></button></div>
     <div class="section-label" id="set-g-app">Программа</div>
     <div class="list-rows set-list"><button type="button" class="list-btn" id="set-license" onclick="openLicenseSheet()"><span>Лицензия</span><span class="muted">${localStorage.getItem('crm_license') ? 'пропуск введён' : 'пропуск не введён · без лицензии'}</span></button><button type="button" class="list-btn" id="set-appupd" onclick="appUpdCheckManual()"><span>Проверить обновления</span><span class="muted">${typeof appVersionLine === 'function' ? appVersionLine() : ''}</span></button>${typeof appEnv === 'function' && appEnv() === 'android' && typeof AndroidApp.changeUrl === 'function' ? `<button type="button" class="list-btn" id="set-appaddr" onclick="AndroidApp.changeUrl()"><span>Адрес программы</span><span class="muted">сайт, который открывает приложение</span></button>` : ''}<button type="button" class="list-btn" onclick="openTrashSheet(true)"><span>Корзина</span><span class="muted">${nTrash ? 'записей: ' + nTrash : 'пусто'}</span></button></div>
     <details class="set-group" id="set-svc"><summary class="section-label">Служебное — журнал ошибок, диагностика</summary>
@@ -23513,7 +23557,7 @@ SCREENS.correspondence = async function () {
   const chips = MAIL_CHIPS.map(([k, t]) => `<button type="button" class="chip" aria-pressed="${p.chip === k}" onclick="mailSet('chip','${k}')">${esc(t)} <span class="chip-n">${m.counts[k] || 0}</span></button>`).join('');
   const dirs = [['all', 'Все направления'], ['in', 'Входящие'], ['out', 'Исходящие']].map(([k, t]) => `<button type="button" class="button small-btn" aria-pressed="${p.dir === k}" onclick="mailSet('dir','${k}')">${esc(t)}</button>`).join('');
   const ready = localStorage.getItem(POCHTA_READY_KEY);
-  const hint = !SRV.url ? `<div class="info-box">Статусы Почты России обновляются через личный сервер. Как подключить — Настройки → «Почта России — отслеживание». Пока статус можно отмечать вручную в карточке отправления.</div>` : ready === '0' ? `<div class="info-box warning">На сервере не задан доступ к API Почты (токен или логин и пароль) — Настройки → «Почта России — отслеживание».</div>` : '';
+  const hint = !SRV.url ? `<div class="info-box">Статусы Почты России обновляются через личный сервер. Как подключить — Настройки → «Почта России — отслеживание». Пока статус можно отмечать вручную в карточке отправления.</div>` : ready === '0' ? `<div class="info-box warning">На сервере не задан доступ к API Почты (токен или логин и пароль) — Настройки → «Почта России — отслеживание».</div>` : (pochtaProbeLoad() || {}).code === 'denied' ? `<div class="info-box warning">Почта не приняла доступ — статусы не приходят. Что делать: Настройки → «Почта России — отслеживание».</div>` : '';
   // 13.10.2026 (этап 5 плана по ЮрТопосу): у строки — срок ответа и «вручено — задача?» (ui/mailx.js); под фильтрами — когда статусы обновлялись сами
   const today = todayISO(), xb = x => (typeof mailxRowBadges === 'function' ? mailxRowBadges(x, today) : '');
   const rows = m.rows.map(r => { const c = r.m.caseNum ? CASES_BY_NUM[r.m.caseNum] : null; return `<button type="button" class="list-btn mail-row" onclick="openMailSheet('${jsq(r.m.id)}')"><span><span class="task-title">${esc(cap1(r.title))}</span><span class="task-sub">${esc([r.m.dir === 'in' ? 'входящее' : 'исходящее', mailIsPostal(r.m) ? r.m.barcode : r.m.channel, c ? [c.number, c.client].filter(Boolean).join(' · ') : ''].filter(Boolean).join(' · '))}</span></span><span class="mail-right">${badge(r.status, r.cls)}${r.m.needsAction && mailIsPostal(r.m) ? badge('требует действия', 'warn') : ''}${xb(r.m)}${mailRowDate(r.m) ? `<span class="muted small">${esc(mailRowDate(r.m))}</span>` : ''}</span></button>`; }).join('');
@@ -23534,7 +23578,8 @@ async function openMailForm(id, presetCaseNum) {
   const cases = (await getAll('cases')).filter(c => !c._deleted && ((!c.archived && c.status !== 'Завершено') || (!!m.caseNum && c.number === m.caseNum))).sort((a, b) => String(a.number).localeCompare(String(b.number), 'ru', { numeric: true }));
   const body = `<div class="form-grid">
     ${fSelect('ml-channel', 'Канал', m.channel || 'Почта России', MAIL_CHANNELS)}${fSelect('ml-dir', 'Направление', m.dir || 'out', MAIL_DIRS)}
-    ${wide(fInput('ml-barcode', 'Трек-номер Почты России *', m.barcode, 'autocomplete="off" inputmode="numeric" placeholder="14 цифр, например 80107204381310"'))}
+    ${wide(fInput('ml-barcode', 'Трек-номер Почты России *', m.barcode, 'autocomplete="off" inputmode="numeric" placeholder="14 цифр, например 80107204381310" oninput="mailBarcodeHint()"'))}
+    <div class="info-box warning" id="ml-barcode-warn" style="grid-column:1/-1" role="status" hidden></div>
     ${wide(fInput('ml-title', 'Тема / описание', m.title, 'autocomplete="off" placeholder="Претензия в ООО «…»"'))}
     ${fInput('ml-from', 'От кого', m.from, 'autocomplete="off"')}${fInput('ml-to', 'Кому', m.to, 'autocomplete="off"')}
     ${fInput('ml-date', 'Дата письма', m.date, 'type="date"')}${fInput('ml-responseDue', 'Ответить / действовать до', m.responseDue, 'type="date"')}
@@ -23550,8 +23595,10 @@ async function openMailForm(id, presetCaseNum) {
   const ch = document.getElementById('ml-channel'); if (ch) { ch.onchange = mailChannelChanged; mailChannelChanged(); }
   if (typeof mailxFormBind === 'function') mailxFormBind(prev);
 }
+// сборка 366: опечатка в трек-номере — сразу под полем
+function mailBarcodeHint() { const w = document.getElementById('ml-barcode-warn'); if (!w) return; const t = fv('ml-channel') === 'Почта России' ? barcodeWarn(fv('ml-barcode')) : ''; w.textContent = t; w.hidden = !t; }
 // трек-номер нужен только Почте России; для остальных каналов поле скрыто
-function mailChannelChanged() { const postal = fv('ml-channel') === 'Почта России'; const bc = document.getElementById('ml-barcode'); if (bc) bc.closest('.field').hidden = !postal; const h = document.getElementById('ml-hint'); if (h) h.hidden = !postal; }
+function mailChannelChanged() { const postal = fv('ml-channel') === 'Почта России'; const bc = document.getElementById('ml-barcode'); if (bc) bc.closest('.field').hidden = !postal; const h = document.getElementById('ml-hint'); if (h) h.hidden = !postal; mailBarcodeHint(); }
 async function saveMailForm(id) {
   const prev = id ? await getOne('mail', id) : null; if (formGone(id, prev, 'Отправление')) return;
   const v = {}; ['channel', 'dir', 'barcode', 'title', 'from', 'to', 'date', 'responseDue', 'caseNum', 'body'].forEach(k => { v[k] = fv('ml-' + k); }); v.needsAction = !!(document.getElementById('ml-needsAction') || {}).checked;
@@ -32268,8 +32315,8 @@ ${typeof fsyncGuideHtml === 'function' ? fsyncGuideHtml('') : ''}
 <li><b>Если раздела «Доступ к API» на tracking.pochta.ru нет или заявку не принимают.</b> Почта России выдаёт новый доступ к отслеживанию через личный кабинет <b>otpravka.pochta.ru</b>; регистрация там — для организаций и ИП (адвокатский кабинет, коллегия, бюро), бесплатно — до 100 запросов в сутки. Такой доступ выдаётся токеном: в личном кабинете otpravka.pochta.ru — «Настройки» → токен к API трекинга. Программа принимает его с сервера 206: Настройки → «Почта России — отслеживание» → шаг 2 → «Токен API трекинга» → <b>«Сохранить токен на сервере»</b>. Если на сервере записаны и токен, и логин с паролем, запрос идёт по токену; не примет Почта токен — по логину и паролю.</li></ul>
 <ol><li>Доступ к API отслеживания: откройте <b>tracking.pochta.ru</b> → войдите или зарегистрируйтесь (обычная учётная запись Почты России) → раздел «Доступ к API» → «Получить доступ» → заполните заявку. Почта пришлёт на электронную почту <b>логин и пароль API</b> — это отдельная пара, не пароль от личного кабинета. Обычно в течение рабочего дня.</li>
 <li>Запишите их на свой сервер: Настройки → «Почта России — отслеживание» → шаг 2 — впишите логин и пароль API → <b>«Сохранить на сервере»</b>. Программа передаёт их только на ваш сервер (сервер 198 и новее) и у себя не хранит; сервер держит их в файле, зашифрованном ключом, которого нет в самом хранилище (с сервера 199 — от ключа хранилища функции; смена секретного кода сервера записанное не теряет). Сервер старше 198 — «Вручную, через консоль Облака» в том же листе: функция <b>crm-bridge</b> → «Редактор» → «Переменные окружения» → <b>POCHTA_LOGIN</b> и <b>POCHTA_PASS</b> → «Создать версию» (переменные функции, если заданы, важнее записанного из программы).</li>
-<li>После «Сохранить на сервере» программа сама спрашивает сервер (или нажмите «Проверить»): он должен подтвердить, что видит логин и пароль — строка вверху станет зелёной.</li>
-<li>Добавьте отправление: «Переписка» → «Отправление» → трек-номер (14 цифр без пробелов или вида RA123456789RU) → «Сохранить». Пока программа открыта, статусы обновляются сами: каждое отправление — не чаще раза в 6 часов, с одного устройства — не больше 40 запросов в день (выключается в листе «Почта России — отслеживание»). «Обновить статусы» — сразу все отправления; вручённые повторно не запрашиваются, чтобы не тратить дневной лимит (около 100 запросов в день на бесплатном доступе). Что и когда обновлялось — «Настройки» → «Автоматизация».</li></ol>
+<li>После «Сохранить на сервере» программа сама спрашивает сервер (или нажмите «Проверить»): он подтверждает, что видит токен или логин и пароль, и делает пробный запрос к Почте. Строка вверху зелёная — всё работает; красная «Почта не приняла доступ» — Почта отказала: проверьте, что доступ к API трекинга активирован, и сохраните его токен заново.</li>
+<li>Добавьте отправление: «Переписка» → «Отправление» → трек-номер (14 цифр без пробелов или вида RA123456789RU) → «Сохранить». Если в номере похоже на опечатку, под полем появится предупреждение; сохранить всё равно можно. Пока программа открыта, статусы обновляются сами: каждое отправление — не чаще раза в 6 часов, с одного устройства — не больше 40 запросов в день (выключается в листе «Почта России — отслеживание»). «Обновить статусы» — сразу все отправления; вручённые повторно не запрашиваются, чтобы не тратить дневной лимит (около 100 запросов в день на бесплатном доступе). Что и когда обновлялось — «Настройки» → «Автоматизация».</li></ol>
 <h3>Срок ответа</h3>
 <p>В форме отправления — «Как считать срок ответа». Для претензии по спору о взыскании денег из договора, иной сделки, неосновательного обогащения — ч. 5 ст. 4 АПК РФ: 30 календарных дней со дня <b>направления</b> претензии, если законом или договором не установлены иные срок или порядок. Если срок задан договором или иным законом — «По договору» или «По иному закону»: число дней, календарные или рабочие, и с какого момента считать — с направления или с получения адресатом. Дата направления берётся из отслеживания (приём письма почтой), иначе — дата письма; дата получения — вручение адресату по отслеживанию или дата, которую вы укажете. Отсчёт — со следующего дня (ст. 191 ГК РФ). Если последний день — нерабочий, программа это называет, но дату не переносит: применим ли перенос (ст. 193 ГК РФ), решаете вы. В карточке отправления — паспорт срока: основание, начало, порядок счёта, окончание; проверив, нажмите «Срок проверен». Пришла дата вручения или изменилась дата письма — срок пересчитывается, отметка «проверен» снимается, причина записана в паспорте. Письмо вернулось отправителю — считать ли его доставленным (ст. 165.1 ГК РФ), решаете вы: укажите дату получения вручную.</p>
 <h3>После вручения, файлы, расходы, конверт</h3>
