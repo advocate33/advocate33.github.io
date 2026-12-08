@@ -10,8 +10,8 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Санегор">
 <link rel="manifest" id="manifest-placeholder">
-<meta name="build" content="08.12.2026 00:56 · a690499">
-<meta name="build-no" content="361">
+<meta name="build" content="08.12.2026 06:06 · 17c5a72">
+<meta name="build-no" content="362">
 <meta name="theme-color" content="#172c48">
 <title>Санегор</title>
 <style>
@@ -49,7 +49,8 @@
 :root[data-theme=dark]{--inv:var(--text);--inv-ink:var(--bg);--inv-muted:color-mix(in srgb,var(--bg) 72%,var(--text))}
 html{font:calc(16px * var(--font-scale))/1.5 var(--app-font);-webkit-text-size-adjust:100%}
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--text)}
+/* 362 (O-282): длинная ссылка или номер без пробелов переносится, а не растягивает страницу */
+body{margin:0;background:var(--bg);color:var(--text);overflow-wrap:break-word}
 /* v181 (21.10.2026, урок 180, снимки пользователя с iPhone): программа на экране «Домой» открывается с apple-mobile-web-app-status-bar-style
    black-translucent и viewport-fit=cover — iPhone рисует страницу от самого верха, под часами и значками. Отступ безопасной зоны (--sa-*)
    даёт место строке состояния и вырезу в альбомной ориентации; полоса body::before закрывает строку состояния, когда страница прокручена.
@@ -186,6 +187,7 @@ html[data-prof=law] .adv-only,html:not([data-prof=law]) .law-only{display:none!i
 .task-title{display:block;font-size:var(--fs-base);font-weight:600;overflow-wrap:anywhere}
 .task-sub{font-size:var(--fs-sm);color:var(--text-muted);margin-top:4px;overflow-wrap:anywhere}
 .task-badges{display:flex;gap:var(--sp-3);flex-wrap:wrap;margin-top:7px}
+.case-row .task-badges .badge{overflow-wrap:anywhere}
 .task-date{font-size:var(--fs-sm);color:var(--text-muted);white-space:nowrap;padding-top:2px}
 .task-date.overdue{color:var(--bad);font-weight:600}
 .imp-row{display:grid;grid-template-columns:minmax(0,1fr) auto auto;grid-template-areas:"main done x";align-items:start;gap:4px 10px;padding:14px 10px 14px 20px;border-bottom:1px solid var(--line)}
@@ -2250,13 +2252,33 @@ function dlHistPush(d, pd, ts) {
   h.push(Object.assign({ at: ts, from: pd.date || '', to: d.date || '', why, dev: dev.slice(0, 12) }, !!pd.done !== !!d.done ? { done: !!d.done } : {}));
   d.hist = h.slice(-20);
 }
+// сборка 362 (O-282): у срока — метка правки каждого поля (_ch); поля, относящиеся к дате (основание, расчёт, подтверждение), идут вместе с датой.
+// Прежде слияние брало срок целиком по _u: правка одной заметки на телефоне возвращала старую дату, перенесённую на компьютере
+const DL_DATE_KEYS = ['date', 'confirmedAt', 'confirmedDate', 'calcDate', 'calc', 'baseDate', 'baseEv', 'norm', 'srcDate', 'rulesVer'], DL_DONE_KEYS = ['done', 'doneAt', 'closedWhy', 'sideDone'];
+const dlFieldKey = k => DL_DATE_KEYS.includes(k) ? 'date' : DL_DONE_KEYS.includes(k) ? 'done' : k;
+const dlFieldJ = v => v === undefined || v === null || v === '' || v === false ? '' : recCanon({ v });
+function dlFieldStamps(d, pd, ts) {
+  const ch = Object.assign({}, pd && pd._ch), keys = new Set([...Object.keys(d), ...Object.keys(pd || {})]);
+  for (const k of keys) { if (k.startsWith('_') || k === 'id' || k === 'createdAt' || k === 'hist') continue; if (pd && dlFieldJ(d[k]) !== dlFieldJ(pd[k])) ch[dlFieldKey(k)] = ts; }
+  if (Object.keys(ch).length) d._ch = ch; else delete d._ch;
+}
+// win — срок, выбранный целиком, lose — другая его версия: поле, правленное в ней позже, берётся из неё
+function dlMergeFields(win, lose) {
+  const cw = win._ch, cl = lose._ch; if (!cl || typeof cl !== 'object' || (cw && typeof cw !== 'object')) return win;
+  const take = new Set(Object.keys(cl).filter(k => Number(cl[k] || 0) > Number((cw || {})[k] || 0))); if (!take.size) return win;
+  const m = JSON.parse(JSON.stringify(win));
+  for (const k of new Set([...Object.keys(win), ...Object.keys(lose)])) { if (k.startsWith('_') || k === 'id' || k === 'createdAt' || k === 'hist' || !take.has(dlFieldKey(k))) continue; if (lose[k] === undefined) delete m[k]; else m[k] = JSON.parse(JSON.stringify(lose[k])); }
+  if (Array.isArray(win.hist) || Array.isArray(lose.hist)) { const seen = new Set(); m.hist = [...(win.hist || []), ...(lose.hist || [])].filter(h => { const j = recCanon(h || {}); if (seen.has(j)) return false; seen.add(j); return true; }).sort((a, b) => Number(a && a.at || 0) - Number(b && b.at || 0)).slice(-20); }
+  m._ch = {}; for (const k of new Set([...Object.keys(cw || {}), ...Object.keys(cl)])) m._ch[k] = Math.max(Number((cw || {})[k] || 0), Number(cl[k] || 0));
+  return m;
+}
 function fieldStamps(obj, prev, ts) {
   // v169 (аудит «Переезд и рассмотрения дела» 17.10.2026, P2): у каждого срока дела — своя версия _u (метка записи, в которой срок изменился);
   // слияние дел выбирает срок по ней, а не по версии дела целиком — поздняя правка заметки дела на другом устройстве не возвращает старый срок
   if (obj && Array.isArray(obj.deadlines)) {
     const pm = new Map((prev && Array.isArray(prev.deadlines) ? prev.deadlines : []).filter(d => d && d.id != null).map(d => [d.id, d]));
-    const bare = d => { const o = Object.assign({}, d); delete o._u; return JSON.stringify(o); };
-    for (const d of obj.deadlines) { if (!d || d.id == null) continue; const pd = pm.get(d.id); if (pd && ((pd.date || '') !== (d.date || '') || !!pd.done !== !!d.done)) dlHistPush(d, pd, ts); if (!pd || bare(pd) !== bare(d)) d._u = ts; else if (pd._u) d._u = pd._u; else delete d._u; }
+    const bare = d => { const o = Object.assign({}, d); delete o._u; delete o._ch; return JSON.stringify(o); };
+    for (const d of obj.deadlines) { if (!d || d.id == null) continue; const pd = pm.get(d.id); if (pd && ((pd.date || '') !== (d.date || '') || !!pd.done !== !!d.done)) dlHistPush(d, pd, ts); if (!pd || bare(pd) !== bare(d)) d._u = ts; else if (pd._u) d._u = pd._u; else delete d._u; dlFieldStamps(d, pd, ts); }
   }
   // v177 (аудит сборки 176, N4; урок 175): у каждого элемента рассмотрения (прежнего, параллельного) — метка правки КАЖДОГО поля: fields —
   // fieldsCh, состояние и связи (status, basis, cancelled, after, from, conflictOf…) — metaCh. Слияние (mergeProceeding) выбирает значение
@@ -2503,7 +2525,7 @@ function mergeCaseRecords(cur, rec, base, events) {
   // v169 (P2): срок с одним id — из той версии дела, где сам срок менялся позже (_u, fieldStamps); без отметок — из более новой версии дела
   const dlOld = new Map((Array.isArray(older.deadlines) ? older.deadlines : []).filter(d => d && d.id != null).map(d => [d.id, d]));
   // сборка 199 (аудит сборки 198, N3-B): равные _u при разном содержимом — меньшее по записи, а не срок «более новой» записи дела
-  const dlPick = d => { const o = d && d.id != null ? dlOld.get(d.id) : null; if (!o) return d; const uo = Number(o._u || 0), ud = Number(d._u || 0); if (uo !== ud) return uo > ud ? o : d; return recCanon(o) < recCanon(d) ? o : d; };
+  const dlPick = d => { const o = d && d.id != null ? dlOld.get(d.id) : null; if (!o) return d; const uo = Number(o._u || 0), ud = Number(d._u || 0), win = uo !== ud ? (uo > ud ? o : d) : recCanon(o) < recCanon(d) ? o : d; return typeof dlMergeFields === 'function' ? dlMergeFields(win, win === o ? d : o) : win; };
   m.deadlines = unionBy((Array.isArray(newer.deadlines) ? newer.deadlines : []).map(dlPick), older.deadlines, d => d && d.id).filter(d => !(d && d.id && m._delDl[d.id] > (d.createdAt || 0))).sort((a, b) => (a.date || '').localeCompare(b.date || ''));
   if (!Object.keys(m._delDl).length) delete m._delDl;
   // сборка 278 (O-171): «не ставить срок» (dlSkip) — по ключу правила, запись с большей меткой at (при равной — из более новой версии дела);
@@ -2625,7 +2647,24 @@ async function mergeIncoming(parsed, allowSecrets, opts) {
         // (_restoredAt); иначе автоматическая правка устройства, не видевшего удаления (статус «Дата прошла» при запуске), возвращала запись
         { const dead = cur._deleted && !rec._deleted ? cur : rec._deleted && !cur._deleted ? rec : null;
           if (dead) { const live = dead === cur ? rec : cur, D = Number(dead._deletedAt || 0);
-            if (D && !(Number(live._restoredAt || 0) > D)) { if (dead === cur) { skipped++; continue; } if (!dry) { if (await writeRaw(s, rec)) { updated++; CLOUD.dirty = true; } } else updated++; continue; } } }
+            if (D && !(Number(live._restoredAt || 0) > D)) {
+              // сборка 362 (O-282): запись правили на одном устройстве и удалили на другом — удаление побеждает, но правка полей остаётся в
+              // удалённой записи (прежде пропадала: возвращённая из корзины запись была без неё)
+              let out = dead;
+              if (s !== 'refs' && dead._ch && live._ch) {
+                const m = s === 'cases' ? mergeCaseRecords(cur, rec, base, []) : mergeByFields(cur, rec);
+                m._deleted = true; m._deletedAt = D; { const R = Math.max(Number(dead._restoredAt || 0), Number(live._restoredAt || 0)); if (R) m._restoredAt = R; else delete m._restoredAt; }
+                if (recBody(m) !== recBody(dead)) out = m;
+              }
+              if (out === cur) { skipped++; continue; }
+              if (!dry) { if (await writeRaw(s, out)) { updated++; CLOUD.dirty = true; } } else updated++; continue; }
+            // сборка 362 (O-282): запись восстановлена из корзины позже удаления — остаётся рабочей, даже если удалённая версия вобрала более
+            // позднюю правку другого устройства (прежде состояние бралось из версии с большей _upd, и запись снова уходила в корзину)
+            if (D && s !== 'refs') {
+              const m = dead._ch && live._ch ? (s === 'cases' ? mergeCaseRecords(cur, rec, base, []) : mergeByFields(cur, rec)) : JSON.parse(JSON.stringify(live));
+              delete m._deleted; delete m._deletedAt; delete m._deletedWith; m._restoredAt = Number(live._restoredAt); m._upd = Math.max(curT, newT) + 1;
+              if (recBody(m) === recBody(cur)) { skipped++; continue; }
+              if (!dry) { if (await writeRaw(s, m)) { updated++; CLOUD.dirty = true; } } else updated++; continue; } } }
         // сборка 222 (Д-08): у обеих версий есть метки полей — слияние по полям, даже если одна из них старше базы коллизий (правка другого
         // устройства, сделанная до моего обмена, а пришедшая позже, не заменяется целиком)
         const fieldsBoth = !!(cur._ch && rec._ch && typeof cur._ch === 'object' && typeof rec._ch === 'object');
@@ -2981,6 +3020,8 @@ function cleanImportedValue(value, depth) {
   }
   return out;
 }
+// сборка 362 (O-282): списки, растущие от работы (быстрые записи — до 200 по 2000 знаков, отметки удалений), — до 4 млн знаков
+function settingMax(k) { return k === 'crm_inbox' || k === 'crm_inbox_del' || k === 'crm_purged' ? 4000000 : 200000; }
 function validateBackup(parsed) {
   if (!parsed || parsed._fmt !== SYNC_FMT || !parsed.data || typeof parsed.data !== 'object') return {ok:false,error:'Это не файл данных программы'};
   const clean = { _fmt:SYNC_FMT, _ver:Number(parsed._ver||0), _exportedAt:Number(parsed._exportedAt||0), data:{}, settings:{} };
@@ -3009,7 +3050,7 @@ function validateBackup(parsed) {
   clean.settings._upd = Number.isFinite(settingsUpd) ? Math.max(0, Math.min(settingsUpd, Date.now()+86400000)) : 0;
   SYNC_SETTINGS_KEYS.forEach(k => {
     const v = incomingSettings[k];
-    if (typeof v === 'string' && v.length <= 200000) clean.settings[k] = v;
+    if (typeof v === 'string' && v.length <= settingMax(k)) clean.settings[k] = v;
   });
   // сборка 257 (аудит 256, E11): метки ключей настроек (сборка 222, Д-02) переносятся. Прежде они отбрасывались здесь, и слияние настроек
   // из копии, файла и сервера шло «всё или ничего»: на устройстве с принятым соглашением из копии не восстанавливались прайс, тема, чек-листы
@@ -3018,6 +3059,8 @@ function validateBackup(parsed) {
     clean.settings._stamps = {};
     SYNC_SETTINGS_KEYS.forEach(k => {
       const n = Number(rawStamps[k]);
+      // слишком длинное значение отброшено — и его метка тоже: иначе оно выглядело бы как «удалено на другом устройстве»
+      if (incomingSettings[k] !== undefined && clean.settings[k] === undefined) return;
       if (Number.isFinite(n) && n > 0) clean.settings._stamps[k] = Math.min(n, Date.now() + 86400000);
     });
   }
@@ -5959,7 +6002,7 @@ function srvNote(slot, kind, err) {
 const SRV_FWD_KEY = 'crm_next_fwd';
 const srvFwd = slot => localStorage.getItem(srvKey(SRV_FWD_KEY, slot)) === '1';
 function srvFwdMark(fromSlot) {
-  for (const s of [0, 1]) { if (s === fromSlot) continue; const S = srvOf(s); if (S.url && S.secret) localStorage.setItem(srvKey(SRV_FWD_KEY, s), '1'); }
+  for (const s of [0, 1]) { if (s === fromSlot) continue; const S = srvOf(s); if (S.url && S.secret) { localStorage.setItem(srvKey(SRV_FWD_KEY, s), '1'); const q = srvKey(SRV_FWD_KEY, s) + '_seq'; localStorage.setItem(q, String(Number(localStorage.getItem(q) || 0) + 1)); } }
   // файл в папке облака (sync/fsync.js) — ещё один канал: записанное с серверов или из копии должно попасть и в файл
   // счётчик отметок (аудит 14.10.2026): «Положить в облако» снимает отметку, только если за время меню «Поделиться» новых отметок не было
   if (fromSlot !== 'fs' && typeof fsyncUsed === 'function' && fsyncUsed()) { localStorage.setItem('crm_next_fwd_fs', '1'); localStorage.setItem('crm_next_fwd_fs_seq', String(Number(localStorage.getItem('crm_next_fwd_fs_seq') || 0) + 1)); if (typeof fsyncTouch === 'function') fsyncTouch(); }
@@ -6217,7 +6260,7 @@ async function nextServerPull(slot) {
   if (!SRVDB.pass) return { ok: false, error: 'сначала укажите пароль шифрования' };
   NEXT_SYNC.busy = true; syncStatusRender();
   // аудит GPT 03.10.2026: неотправленные правки устройства не считаются отправленными после загрузки — отметку снимает только отправка
-  const hadLocal = nextLocalChanges(slot), revBefore = syncRevision();
+  const hadLocal = nextLocalChanges(slot) || (typeof getAllRaw === 'function' && await nextFirstPullLocal(slot)), revBefore = syncRevision();
   try {
     // Д6: сначала одни изменения с версии устройства (sync/delta.js), при любом сомнении — снимок целиком
     const pm = typeof nextPullMerge === 'function' ? await nextPullMerge(slot) : null;
@@ -6363,6 +6406,12 @@ function nextUnsentText(m) {
     // что сервер ещё не подтвердил; настройки, удаления и файлы документов учитываются отдельно
     : name + ': есть что отправить — ' + (x.n ? 'после последнего обмена изменено ' + x.n + ' ' + plural(x.n, 'запись', 'записи', 'записей') + ' этого устройства' :'изменения этого устройства (настройки, удаления или правки во время прошлой отправки)') + (x.fwd ? ' и данные, полученные с другого сервера или из файла' : '');
   return [line('Основной сервер', m.main), line('Запасной сервер', m.s2)].filter(Boolean).join('. ');
+}
+// сборка 362 (O-282): первая загрузка на устройство, где уже есть свои записи, — они ещё не отправлялись: отметка «всё отправлено» не ставится
+async function nextFirstPullLocal(slot) {
+  const D = slot ? SRVDB2 : SRVDB, sk = k => slot ? k + '_s2' : k; if (D.lastPull || localStorage.getItem(sk('crm_next_push_at'))) return false;
+  for (const s of ['cases', 'clients', 'hearings', 'tasks', 'finance', 'meetings', 'leads', 'documents']) if ((await getAllRaw(s)).some(x => x && !x._deleted)) return true;
+  return false;
 }
 // slot — номер сервера (sync/srv2.js). Кроме своих правок, «есть что отправить» — данные, записанные слиянием с другого сервера или из файла
 // (отметка crm_next_fwd…). Запасной сервер, с которым обмена ещё не было, ждёт всю базу устройства.
@@ -6611,7 +6660,8 @@ async function nextServerPush(slot) {
         if (blobs && PUSH_RUN) PUSH_RUN.notes.files = blobs.skipped ? 'внутри снимка (сервер старше 180)' : blobs.total ? 'положено ' + blobs.uploaded + (blobs.failed ? ', не удалось ' + blobs.failed : '') : 'новых файлов нет';
         pushStage('prepare');
         // at — время сборки снимка: после подтверждения всё, что правилось до него, есть на сервере (база коллизий, sync/pull.js)
-        const revision = syncRevision(), at = Date.now();
+        // сборка 362 (O-282): отметка пересылки, поставленная после сборки снимка (вторая вкладка), отправкой этого снимка не снимается
+        const revision = syncRevision(), at = Date.now(), fwdSeq = localStorage.getItem(sk('crm_next_fwd') + '_seq') || '';
         const dump = typeof collectForSync === 'function' ? await collectForSync() : await collectAll();
         // сборка 331 (O-49): контрольные суммы снимка — по тому же содержимому, что уходит в шифр; изменения (syncDeltaOf) их не берут
         if (typeof backupSums === 'function') dump._sums = await backupSums(dump);
@@ -6620,9 +6670,9 @@ async function nextServerPush(slot) {
         let encDelta = null, deltaN = 0;
         if (remote && typeof syncDeltaOf === 'function' && nextSnapKnown(slot) !== false) { try { const dl = syncDeltaOf(remote, dump, baseVer); if (dl) { encDelta = await encryptDump(dl.dump, SRVDB.pass); deltaN = dl.n; } } catch (e) { logErr('push:delta', e); encDelta = null; } }
         // v180: снимок — напрямую в хранилище по подписанной ссылке; сервер старше 180 — через функцию (dbput)
-        if (nextSnapKnown(slot) !== false) { const j = await nextSnapSend(enc, baseVer, encDelta, slot); if (j && j.error !== 'unknown_action') return { revision, at, bytes: enc.length, j, direct: true, omitted, deltaN: encDelta ? deltaN : null }; nextSnapSet(false, slot); }
+        if (nextSnapKnown(slot) !== false) { const j = await nextSnapSend(enc, baseVer, encDelta, slot); if (j && j.error !== 'unknown_action') return { revision, at, fwdSeq, bytes: enc.length, j, direct: true, omitted, deltaN: encDelta ? deltaN : null }; nextSnapSet(false, slot); }
         pushStage('upload', mbText(enc.length) + ' через функцию');
-        return { revision, at, bytes: enc.length, j: await nextSrvPost('dbput', { data: enc, baseVer }, undefined, slot), omitted };
+        return { revision, at, fwdSeq, bytes: enc.length, j: await nextSrvPost('dbput', { data: enc, baseVer }, undefined, slot), omitted };
       } finally { NEXT_PUSH.on = false; }
     };
     let got = await takeIn(); if (got.err) return fail('получение базы с сервера', got.err);
@@ -6637,7 +6687,7 @@ async function nextServerPush(slot) {
     localStorage.setItem(sk('crm_next_pull_rev'), sent.revision); localStorage.setItem(sk('crm_next_push_at'), String(Date.now()));
     // аудит 14.10.2026: база коллизий этого сервера — время сборки отправленного снимка (не раньше прежней)
     { const bk = sk('crm_merge_base'), b0 = Number(localStorage.getItem(bk) || 0); if (sent.at > b0) localStorage.setItem(bk, String(sent.at)); }
-    if (fwdBefore) localStorage.removeItem(sk('crm_next_fwd'));
+    if (fwdBefore && (localStorage.getItem(sk('crm_next_fwd') + '_seq') || '') === sent.fwdSeq) localStorage.removeItem(sk('crm_next_fwd'));
     note('push'); pushStage('confirm'); PUSH_RUN.done = true;
     return { ok: true, ver: D.ver, bytes: sent.bytes, added: got.added, updated: got.updated, retried, blobs: blobs || null, blobsOmitted: sent.omitted || 0 };
   } catch (e) { logErr('push', e); return fail('отправка', String((e && e.message) || e).slice(0, 120)); }
@@ -7003,18 +7053,22 @@ async function blobNetFetch(url, opts, verb) {
 async function nextBlobsPush() {
   if (typeof nextSnapKnown !== 'function' || nextSnapKnown() !== true) return { ok: true, uploaded: 0, failed: 0, total: 0, skipped: true };
   const list = await nextBlobsPending(); let uploaded = 0, failed = 0; const errors = [];
+  // сборка 362 (O-282): подключение сменили посреди отправки — файл записывается за тем сервером, куда загружен, остальные не грузятся
+  const srv = nextBlobSrv(), pass = SRVDB.pass;
   for (const x of list) {
+    if (nextBlobSrv() !== srv || SRVDB.pass !== pass) { failed++; errors.push('подключение изменено во время отправки'); continue; }
     try {
       if (!x.ver) { failed++; errors.push('у файла нет версии документа'); continue; } // файл-сирота — остаётся в снимке
       const file = nextDataUrlToBlob(x.blob.data); if (!file) { failed++; errors.push('файл не прочитан'); continue; }
       if (file.size > BLOB_UPLOAD_MAX) { failed++; errors.push('файл больше 50 МБ'); continue; }
-      const key = await nextBlobKey(SRVDB.pass), cloudId = await nextBlobCloudId(x.ver.id, key), enc = await nextBlobEncrypt(file, SRVDB.pass);
+      const key = await nextBlobKey(pass), cloudId = await nextBlobCloudId(x.ver.id, key), enc = await nextBlobEncrypt(file, pass);
+      if (nextBlobSrv() !== srv) { failed++; errors.push('подключение изменено во время отправки'); continue; }
       const j = await nextSrvPost('blobput', { id: cloudId, size: enc.size });
       if (!j || !j.ok) { failed++; errors.push(nextSrvError(j)); continue; }
       // аудит GPT 13.10.2026, B4 (тот же дефект, второй путь): загрузка файла — с пределом BLOB_NET_MS, иначе зависший запрос держит очередь обмена
       const r = await blobNetFetch(j.url, { method: 'PUT', body: enc, cache: 'no-store', credentials: 'omit', referrerPolicy: 'no-referrer' }, 'загрузился');
       if (!r.ok) { failed++; errors.push('хранилище: HTTP ' + r.status); continue; }
-      x.ver.cloudId = cloudId; x.ver.cloudAt = Date.now(); x.ver.cloudSize = enc.size; x.ver.cloudSrv = nextBlobSrv(); x.ver.cloudKey = key; await put('docVersions', x.ver); uploaded++;
+      x.ver.cloudId = cloudId; x.ver.cloudAt = Date.now(); x.ver.cloudSize = enc.size; x.ver.cloudSrv = srv; x.ver.cloudKey = key; await put('docVersions', x.ver); uploaded++;
     } catch (e) { logErr('blobs:push', e); failed++; errors.push(String(e && e.message || e).slice(0, 80)); }
   }
   return { ok: true, uploaded, failed, total: list.length, errors: errors.slice(0, 3) };
@@ -7223,7 +7277,7 @@ async function nextAutoPullSlot(slot, force) {
   if (!v || !v.ok) { note('err', nextSrvError(v)); return v; }
   if (v.ver && (force || Number(v.ver) !== D.ver)) {
     // аудит GPT 03.10.2026: неотправленные правки не считаются отправленными после загрузки; недосохранённые записи — ошибка и повтор
-    const hadLocal = nextLocalChanges(slot), revBefore = syncRevision();
+    const hadLocal = nextLocalChanges(slot) || (typeof nextFirstPullLocal === 'function' && await nextFirstPullLocal(slot)), revBefore = syncRevision();
     // Д6: сначала одни изменения с версии устройства (sync/delta.js), при любом сомнении — снимок целиком
     const pm = typeof nextPullMerge === 'function' ? await nextPullMerge(slot) : null;
     const g = pm ? pm.g : await nextDbGet(undefined, slot);
@@ -8795,7 +8849,8 @@ function openBackupSheet(sub) {
   if (typeof premergeBoxFill === 'function') premergeBoxFill();
 }
 async function backupSaveNow(noFiles, share) {
-  const bad = backupPassCheck(fv('bk-p1'), fv('bk-p2')); if (bad) { fErr(bad); return null; }
+  // сборка 362 (O-282): пароль читается один раз — поле, изменённое во время подкачки файлов, копию другим паролем не зашифрует
+  const pass = fv('bk-p1'), bad = backupPassCheck(pass, fv('bk-p2')); if (bad) { fErr(bad); return null; }
   const b = document.getElementById(noFiles ? 'bk-save-nofiles' : share ? 'bk-share' : 'bk-save'); if (b) b.disabled = true;
   try {
     // разбор GPT 05.10.2026 (3), п. 1: полная копия — с файлами документов: недостающие подкачиваются из хранилища, итог называется
@@ -8806,7 +8861,7 @@ async function backupSaveNow(noFiles, share) {
     dump._files = { state: st.state, text: st.text, at: Date.now(), total: files && files.total || 0, have: files && files.have || 0, missing: files && files.failed || 0 };
     // v162: контрольные суммы записей и файлов документов — проверяются при загрузке копии (backupVerify)
     dump._sums = await backupSums(dump);
-    const text = await encryptDump(dump, fv('bk-p1')), name = backupFileName(noFiles ? 'bez-faylov' : 'kopiya');
+    const text = await encryptDump(dump, pass), name = backupFileName(noFiles ? 'bez-faylov' : 'kopiya');
     const how = share ? await fileShare(name, text) : await fileSaveAs(name, text);
     if (!how) { fErr('Браузер не дал сохранить файл. Попробуйте в другом браузере или на компьютере'); return null; }
     if (how === 'cancel') { toast(fileDeskApp() ? 'Окно сохранения закрыто — копия не сохранена' : 'Отправка отменена — копия не передана'); return { name, bytes: text.length, how }; }
@@ -8948,6 +9003,8 @@ function snapRbRecord(store, cur, snap, now) {
   const after = t => Math.max(now, (Number(t) || 0) + 1);
   // аудит 293, G03 (сборка 301): и позже отметки удаления этой записи
   if (c._deleted) o._restoredAt = after(c._deletedAt);
+  // сборка 362 (O-282): запись уже возвращали из корзины — отметка возврата не теряется
+  else if (Number(c._restoredAt) > Number(o._restoredAt || 0)) o._restoredAt = c._restoredAt;
   // надгробия обеих версий — по максимуму (как при слиянии)
   const dels = {};
   for (const src of [c._delItems, snap._delItems]) if (src && typeof src === 'object') for (const f of Object.keys(src)) { dels[f] = dels[f] || {}; for (const id of Object.keys(src[f] || {})) dels[f][id] = Math.max(Number(dels[f][id]) || 0, Number(src[f][id]) || 0); }
@@ -9483,13 +9540,17 @@ async function fsyncBuild(ctx) {
 // fillMs — сколько можно скачивать недостающие файлы документов (0 — не скачивать: в фоне раньше чем через 30 минут после прошлой попытки)
 async function fsyncWriteMain(h, fillMs) {
   // скачанные файлы записываются в базу и двигают редакцию — поэтому до запоминания редакции, иначе запись по кругу
+  // сборка 362 (O-282): файл, который облако подменило новой редакцией, пока готовилась запись, не затирается — сначала он будет прочитан
+  const fh0 = await fsyncMainHandle(h, true), sig0 = fsyncSig(await fh0.getFile());
   const fill = fillMs ? await fsyncFilesFill(fillMs) : { fetched: 0, err: '' };
   const revAt = syncRevision(), at = Date.now(); localStorage.removeItem(FS_K.fwd);
   try {
     // сборка 223 (мелочь A2-7): незавершённая запись — поток отменяется (иначе в папке облака остаётся временный .crswap); отметка «пишу»
     // переживает закрытие страницы посреди записи — при следующем запуске файл будет записан
     localStorage.setItem(FS_K.fwd + '_w', '1');
-    const b = await fsyncBuild({ err: fill.err }), fh = await fsyncMainHandle(h, true), w = await fh.createWritable();
+    const b = await fsyncBuild({ err: fill.err }), fh = await fsyncMainHandle(h, true);
+    if (fsyncSig(await fh.getFile()) !== sig0) { localStorage.removeItem(FS_K.fwd + '_w'); fsyncLater(); throw new Error('файл изменило другое устройство — объединю и запишу при следующем обмене'); }
+    const w = await fh.createWritable();
     try { await w.write(b.text); await w.close(); } catch (e) { try { await w.abort(); } catch (x) { /* штатно: поток уже закрыт */ } throw e; }
     localStorage.removeItem(FS_K.fwd + '_w');
     const f = await fh.getFile();
@@ -16919,6 +16980,8 @@ async function syncSaveAndCheck() {
   const url = fv('sy-url'), secret = fv('sy-secret') || SRV.secret, pass = fv('sy-pass') || SRVDB.pass;
   const bad = nextSrvUrlCheck(url) || (!secret ? 'Укажите секретный код сервера (переменная SECRET функции crm-bridge в Яндекс Облаке)' : '') || (!pass ? 'Укажите пароль шифрования базы — его знаете только вы, в Облаке его нет' : '');
   if (bad) { openSyncSheet('replace', { text: bad, bad: true }); return; }
+  // сборка 362 (O-282): во время обмена подключение не меняется (как у запасного сервера)
+  if (typeof NEXT_SYNC === 'object' && NEXT_SYNC.busy && (url.trim() !== SRV.url || secret !== SRV.secret || pass !== SRVDB.pass)) { openSyncSheet('replace', { text: 'Идёт обмен с сервером — измените подключение после его окончания.', bad: true }); return; }
   // п. 6 аудита 11.10.2026: смена сервера или пароля — сколько файлов документов останется только у прежнего подключения
   let stranded = 0; const oldSrv = String(SRV.url || '').trim().replace(/\/+$/, '');
   if (oldSrv && typeof nextBlobsStranded === 'function' && (url.trim().replace(/\/+$/, '') !== oldSrv || pass !== SRVDB.pass)) { try { stranded = await nextBlobsStranded(oldSrv, await nextBlobKey(SRVDB.pass)); } catch (e) { logErr('sync:stranded', e); } }
@@ -17841,6 +17904,7 @@ function caseOfRec(x) {
 function formCaseLink(caseNum, prev) {
   const num = String(caseNum || '').trim(); if (!num) return { caseNum: '', caseId: '' };
   const by = typeof CASES_BY_NUM === 'object' && CASES_BY_NUM ? CASES_BY_NUM : {};
+  { const id = typeof casePickChosen === 'function' ? casePickChosen(num) : ''; if (id) return { caseNum: num, caseId: id }; }
   if (prev && prev.caseNum === num && prev.caseId) { const pc = caseById(prev.caseId); if (pc && pc.number === num) return { caseNum: num, caseId: prev.caseId }; }
   if (by[num] && by[num].id) return { caseNum: num, caseId: by[num].id };
   // дела с таким номером в кэше нет: прежняя связь держится, только если номер тот же
@@ -18674,9 +18738,12 @@ async function comboRememberAll(root, allow) {
 // иначе строка возвращается к выбранному делу или очищается. casePickSet(id, ключ) — задать значение из кода и из живых сценариев.
 // Чистые функции для тестов: casePickItems, casePickFilter.
 const CASE_PICK = {}, CASE_PICK_AT = {};
+// сборка 362 (O-282): номер одинаков у двух дел — запоминается, какое именно выбрано в открытой форме (значение поля — номер, он их не различает)
+const CASE_PICK_CHOICE = {};
+function casePickChosen(num) { const id = CASE_PICK_CHOICE[num] || '', c = id && typeof CASES_BY_ID === 'object' ? CASES_BY_ID[id] : null; return c && c.number === num ? id : ''; }
 function casePickLabel(c) { return [c.number, c.client].filter(Boolean).join(' · '); }
 function casePickItems(cases, keyOf) {
-  return (cases || []).filter(c => c && !c._deleted).map(c => ({ k: String(keyOf === 'id' ? c.id : c.number || ''), label: casePickLabel(c),
+  return (cases || []).filter(c => c && !c._deleted).map(c => ({ k: String(keyOf === 'id' ? c.id : c.number || ''), id: c.id, label: casePickLabel(c),
     sub: [typeof caseOpponentName === 'function' ? caseOpponentName(c) : c.opponent, c.court, c.courtNo ? '№ ' + c.courtNo : ''].filter(Boolean).join(' · '),
     s: comboNorm([c.number, c.client, typeof caseOpponentName === 'function' ? caseOpponentName(c) : c.opponent, c.court, c.courtNo, c.subject, c.caseUid].filter(Boolean).join(' ')) }));
 }
@@ -18689,7 +18756,7 @@ function casePickFilter(items, q, limit) {
 }
 // id — скрытое поле (как у прежнего <select>), val — текущее значение, cases — дела, keyOf — 'number' (по умолчанию) или 'id'
 function fCasePick(id, label, val, cases, keyOf, allowEmpty) {
-  const items = casePickItems(cases, keyOf); CASE_PICK[id] = items;
+  const items = casePickItems(cases, keyOf); CASE_PICK[id] = items; for (const k of Object.keys(CASE_PICK_CHOICE)) delete CASE_PICK_CHOICE[k];
   const v = String(val == null ? '' : val), cur = items.find(it => it.k === v);
   // значение есть, а дела в списке нет (удалено, в архиве) — значение не теряется: показывается как есть
   return `<label class="field combo case-pick"><span>${esc(label)}</span><input type="hidden" id="${id}" value="${esc(cur ? cur.k : v)}"><div class="combo-box"><input id="${id}-txt" value="${esc(cur ? cur.label : v)}" autocomplete="off" spellcheck="false" data-pick="${id}" placeholder="${allowEmpty ? 'Без дела — или номер, фамилия…' : 'Номер дела или фамилия…'}"><button type="button" class="combo-toggle" tabindex="-1" aria-label="Показать список дел" data-pick-for="${id}">${icon('chevron-down', 'icon-sm')}</button></div><div class="combo-list" id="${id}-menu" hidden></div></label>`;
@@ -18698,14 +18765,15 @@ function casePickMenu(id) { return document.getElementById(id + '-menu'); }
 function casePickRender(txt) {
   const id = txt.dataset.pick, menu = casePickMenu(id); if (!menu) return;
   const all = CASE_PICK[id] || [], items = casePickFilter(all, txt.value);
-  menu.innerHTML = items.map(it => `<button type="button" class="combo-item" data-k="${esc(it.k)}" data-pick-id="${esc(id)}"><span>${esc(it.label)}${it.sub ? ` <span class="muted small">· ${esc(it.sub)}</span>` : ''}</span></button>`).join('') || `<div class="combo-empty">${all.length ? 'Такого дела нет — проверьте написание' : 'Дел пока нет'}</div>`;
+  menu.innerHTML = items.map(it => `<button type="button" class="combo-item" data-k="${esc(it.k)}" data-cid="${esc(it.id || '')}" data-pick-id="${esc(id)}"><span>${esc(it.label)}${it.sub ? ` <span class="muted small">· ${esc(it.sub)}</span>` : ''}</span></button>`).join('') || `<div class="combo-empty">${all.length ? 'Такого дела нет — проверьте написание' : 'Дел пока нет'}</div>`;
   menu.hidden = false;
 }
 function casePickClose(id) { const m = casePickMenu(id); if (m) { m.hidden = true; m.innerHTML = ''; } }
 // задать значение: k — ключ дела ('' — без дела); silent — без события change. Возвращает true, если ключ найден (или пуст)
-function casePickSet(id, k, silent) {
+function casePickSet(id, k, silent, cid) {
   const hid = document.getElementById(id), txt = document.getElementById(id + '-txt'); if (!hid) return false;
-  const key = String(k == null ? '' : k), it = (CASE_PICK[id] || []).find(x => x.k === key);
+  const key = String(k == null ? '' : k), it = (CASE_PICK[id] || []).find(x => x.k === key && (!cid || x.id === cid));
+  if (it) { if (cid) CASE_PICK_CHOICE[key] = cid; else delete CASE_PICK_CHOICE[key]; }
   hid.value = it ? it.k : ''; if (txt) { txt.value = it ? it.label : ''; delete txt.dataset.dirty; } CASE_PICK_AT[id] = Date.now();
   if (!silent) hid.dispatchEvent(new Event('change', { bubbles: true }));
   return !!it || !key;
@@ -18718,17 +18786,17 @@ function casePickSet(id, k, silent) {
 function casePickResolve(id) {
   const hid = document.getElementById(id), txt = document.getElementById(id + '-txt'); if (!hid || !txt) return 'ok';
   if (!txt.dataset.dirty) return 'ok';
-  const q = String(txt.value || '').trim(), cur = (CASE_PICK[id] || []).find(x => x.k === hid.value);
+  const q = String(txt.value || '').trim(), ch = casePickChosen(hid.value), cur = (CASE_PICK[id] || []).find(x => x.k === hid.value && (!ch || x.id === ch));
   if (!q) { delete txt.dataset.dirty; if (hid.value) casePickSet(id, ''); return 'ok'; }
   if (cur && comboNorm(cur.label) === comboNorm(q)) { delete txt.dataset.dirty; return 'ok'; }
   const hits = casePickFilter(CASE_PICK[id] || [], q, 2);
-  if (hits.length === 1) { delete txt.dataset.dirty; casePickSet(id, hits[0].k); return 'ok'; }
+  if (hits.length === 1) { delete txt.dataset.dirty; casePickSet(id, hits[0].k, false, hits[0].id); return 'ok'; }
   return 'ambiguous';
 }
 // вернуть строку к выбранному делу (неоднозначный ввод при уходе из строки)
 function casePickRevert(id) {
   const hid = document.getElementById(id), txt = document.getElementById(id + '-txt'); if (!hid || !txt) return;
-  const cur = (CASE_PICK[id] || []).find(x => x.k === hid.value); txt.value = cur ? cur.label : hid.value; delete txt.dataset.dirty;
+  const ch = casePickChosen(hid.value), cur = (CASE_PICK[id] || []).find(x => x.k === hid.value && (!ch || x.id === ch)); txt.value = cur ? cur.label : hid.value; delete txt.dataset.dirty;
 }
 // уход из строки: разрешение; неоднозначно — возврат к выбранному делу (или к пустой строке)
 function casePickBlur(txt) {
@@ -18765,13 +18833,13 @@ if (typeof document !== 'undefined' && typeof document.addEventListener === 'fun
     const m = casePickMenu(t.dataset.pick);
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); if (!m || m.hidden) { casePickRender(t); return; } const items = [...m.querySelectorAll('.combo-item')]; if (!items.length) return; const cur = items.findIndex(x => x.classList.contains('active')); let i = cur + (e.key === 'ArrowDown' ? 1 : -1); if (i < 0) i = items.length - 1; if (i >= items.length) i = 0; items.forEach(x => x.classList.remove('active')); items[i].classList.add('active'); items[i].scrollIntoView({ block: 'nearest' }); }
     else if (e.key === 'Escape' && m && !m.hidden) { e.preventDefault(); casePickClose(t.dataset.pick); }
-    else if (e.key === 'Enter' && m && !m.hidden) { e.preventDefault(); const a = m.querySelector('.combo-item.active') || (t.dataset.dirty && casePickFilter(CASE_PICK[t.dataset.pick] || [], t.value, 2).length > 1 ? null : m.querySelector('.combo-item')); if (a) { casePickSet(t.dataset.pick, a.dataset.k); casePickClose(t.dataset.pick); } else if (typeof toast === 'function') toast('Найдено несколько дел — выберите из списка'); }
+    else if (e.key === 'Enter' && m && !m.hidden) { e.preventDefault(); const a = m.querySelector('.combo-item.active') || (t.dataset.dirty && casePickFilter(CASE_PICK[t.dataset.pick] || [], t.value, 2).length > 1 ? null : m.querySelector('.combo-item')); if (a) { casePickSet(t.dataset.pick, a.dataset.k, false, a.dataset.cid); casePickClose(t.dataset.pick); } else if (typeof toast === 'function') toast('Найдено несколько дел — выберите из списка'); }
     else if (e.key === 'Enter') { if (casePickResolve(t.dataset.pick) === 'ambiguous') { e.preventDefault(); casePickRender(t); } }
   });
   document.addEventListener('click', e => {
     const t = e.target, item = t.closest && t.closest('.combo-item');
     // v174: строка списка дел — свой обработчик (у поля выбора дела нет input[data-combo])
-    if (item && item.dataset.pickId) { e.preventDefault(); casePickSet(item.dataset.pickId, item.dataset.k); casePickClose(item.dataset.pickId); return; }
+    if (item && item.dataset.pickId) { e.preventDefault(); casePickSet(item.dataset.pickId, item.dataset.k, false, item.dataset.cid); casePickClose(item.dataset.pickId); return; }
     const tgp = t.closest && t.closest('.combo-toggle[data-pick-for]');
     if (tgp) { e.preventDefault(); const id = tgp.dataset.pickFor, txt = document.getElementById(id + '-txt'), m = casePickMenu(id); if (!txt) return; if (m && !m.hidden) casePickClose(id); else { comboCloseAll(null); casePickRender(txt); txt.focus(); } return; }
     // 07.10.2026: список и кнопка лежат внутри <label> поля. Chromium 141+: если нажатая строка списка исчезает из разметки во время
@@ -19745,8 +19813,9 @@ async function openPurgeSheet(store, id) {
 async function purgeConfirmed(store, id) {
   const items = trashItems(await trashRaw()), list = store ? items.filter(i => (i.store === store && i.id === id) || i.withId === id) : items;
   // сборка 306 (аудит 293, N06): 'pending' — запись не стёрта сейчас, но удаление записано и доделается при следующем обмене
-  let n = 0, pend = 0; for (const i of list) { try { const r = await purge(i.store, i.id); if (r === 'pending') pend++; else if (r) n++; } catch (e) { logErr('trash:purge', e); } }
-  toast(n === list.length ? 'Удалено окончательно: ' + n : pend && n + pend === list.length ? 'Удалено ' + n + ' из ' + list.length + '; остальные стереть сейчас не удалось — удаление записано и завершится при следующем обмене, или повторите' : 'Удалено ' + n + ' из ' + list.length + ' — повторите', n !== list.length);
+  // сборка 362 (O-282): запись, возвращённая из корзины, пока шла очистка (вторая вкладка), не стирается
+  let n = 0, pend = 0, back = 0; for (const i of list) { try { const now = (await getAllRaw(i.store)).find(x => x && x.id === i.id); if (now && !now._deleted) { back++; continue; } const r = await purge(i.store, i.id); if (r === 'pending') pend++; else if (r) n++; } catch (e) { logErr('trash:purge', e); } }
+  toast(back && n + back === list.length ? 'Удалено окончательно: ' + n + '; возвращённых тем временем не тронуто: ' + back : n === list.length ? 'Удалено окончательно: ' + n : pend && n + pend === list.length ? 'Удалено ' + n + ' из ' + list.length + '; остальные стереть сейчас не удалось — удаление записано и завершится при следующем обмене, или повторите' : 'Удалено ' + n + ' из ' + list.length + ' — повторите', n + back !== list.length);
   openTrashSheet();
 }
 
@@ -24508,7 +24577,7 @@ function formModelFinance(v, prev, ctx) {
   let clientRec = (v.clientId && same.find(c => c.id === v.clientId)) || (p.clientId && clientKey(p.client) === clientKey(client) && (same.find(c => c.id === p.clientId) || live.find(c => c.id === p.clientId))) || null;
   if (!clientRec && same.length > 1) return { error: 'Доверителей с ФИО «' + client + '» несколько (' + same.length + '). Выберите нужного в списке поля «Плательщик» — рядом с ФИО указан телефон или ИНН' };
   if (!clientRec) clientRec = same[0] || null;
-  const caseRec = v.caseNum ? (ctx.cases || []).find(c => c && c.number === v.caseNum) : null;
+  const picked = v.caseNum && typeof casePickChosen === 'function' ? casePickChosen(v.caseNum) : '', caseRec = v.caseNum ? (ctx.cases || []).find(c => c && c.number === v.caseNum && (!picked || c.id === picked)) : null;
   const obj = { ...p, id: p.id || uid('Ф'), client, clientId: clientRec ? clientRec.id : '', caseNum: v.caseNum || '', caseId: caseRec ? caseRec.id : (v.caseNum ? (p.caseId || '') : ''), service: String(v.service || '').trim(), billType, amount, ...extra,
     pending: billType === 'success' ? (prev ? p.pending !== false : true) : false, comment: String(v.comment || '').trim(), createdAt: v.createdAt || p.createdAt || todayISO(), dueDate: v.dueDate || '',
     ...(v.no !== undefined || p.no ? { no: String(v.no !== undefined ? v.no : p.no).trim() } : {}),
@@ -24516,7 +24585,7 @@ function formModelFinance(v, prev, ctx) {
   if (billType !== 'hourly') { delete obj.rate; delete obj.hours; } if (billType !== 'success') { delete obj.successBase; delete obj.successPct; }
   // замечание пользователя 30.09.2026: оплата при выставлении — сразу в форме счёта, без отдельного захода в карточку
   const paidNow = num(v.paidNow);
-  if (paidNow > 0 && !obj.pending) { if (!Array.isArray(obj.payments)) { const old = Number(p.paid || 0); obj.payments = old > 0 ? [{ id: uid('ПЛ'), at: p.paidAt || p.createdAt || obj.createdAt, sum: old, method: '', note: 'до журнала' }] : []; } obj.payments.push({ id: uid('ПЛ'), at: prev ? todayISO() : obj.createdAt, sum: r2(paidNow), method: PAY_METHODS[v.payMethod] !== undefined ? v.payMethod : '', note: prev ? '' : 'при выставлении', createdAt: Date.now(), updatedAt: Date.now() }); }
+  if (paidNow > 0 && !obj.pending) { if (!Array.isArray(obj.payments)) { const old = Number(p.paid || 0); obj.payments = old > 0 ? [{ id: 'ПЛ0-' + obj.id, at: p.paidAt || p.createdAt || obj.createdAt, sum: old, method: '', note: 'до журнала' }] : []; } obj.payments.push({ id: uid('ПЛ'), at: prev ? todayISO() : obj.createdAt, sum: r2(paidNow), method: PAY_METHODS[v.payMethod] !== undefined ? v.payMethod : '', note: prev ? '' : 'при выставлении', createdAt: Date.now(), updatedAt: Date.now() }); }
   if (Array.isArray(obj.payments) && obj.payments.length) finRecalc(obj); else { obj.paid = Number(p.paid || 0); obj.status = obj.paid <= 0 ? 'Не оплачено' : (obj.paid >= amount ? 'Оплачено' : 'Частично оплачено'); }
   return { obj, paidNow: paidNow > 0 && !obj.pending ? r2(paidNow) : 0 };
 }
@@ -24668,11 +24737,12 @@ function payGoneHtml(f) {
   const day = t => { const d = new Date(t); return isNaN(d) ? '' : fmtDate(d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0')); };
   return `<div class="section-label">Удалённые платежи · ${g.length}</div><p class="small muted">В оплату не входят — оставлены, чтобы было видно, что удалялось.</p><div class="list-rows" id="pay-gone">${g.slice().reverse().map(x => `<div><span class="muted">${esc(x.at ? fmtDate(x.at) : '')}</span><span>${esc([fmtMoney(x.sum), PAY_METHODS[x.method || ''] || x.method, x.note].filter(Boolean).join(' · '))} · удалён ${esc(day(x.goneAt))}</span></div>`).join('')}</div>`;
 }
+// сборка 362 (O-282): прежняя оплата без журнала платежей становится строкой с одним id на всех устройствах — иначе слияние считало её дважды
 function formModelPayment(f, v, payId, now) {
   // аудит 14.10.2026: сумма платежа — в копейках (как счёт и депозиты), «100,005» не даёт дробных копеек в итоге счёта
   const sum = Math.round((Number(String(v.sum || '').replace(/\s/g, '').replace(',', '.')) || 0) * 100) / 100; if (!(sum > 0 && sum <= FIN_MAX)) return { error: 'Укажите сумму платежа — больше нуля и не больше 1 млрд ₽' };
   if (v.at && !/^\d{4}-\d{2}-\d{2}$/.test(v.at)) return { error: 'Дата платежа — из поля даты' };
-  const obj = { ...f }; if (!Array.isArray(obj.payments)) { const paid = Number(f.paid || 0); obj.payments = paid > 0 ? [{ id: uid('ПЛ'), at: f.paidAt || f.createdAt || todayISO(), sum: paid, method: '', note: 'до журнала' }] : []; } else obj.payments = obj.payments.map(x => ({ ...x }));
+  const obj = { ...f }; if (!Array.isArray(obj.payments)) { const paid = Number(f.paid || 0); obj.payments = paid > 0 ? [{ id: 'ПЛ0-' + f.id, at: f.paidAt || f.createdAt || todayISO(), sum: paid, method: '', note: 'до журнала' }] : []; } else obj.payments = obj.payments.map(x => ({ ...x }));
   const method = PAY_METHODS[v.method] !== undefined ? v.method : '', note = String(v.note || '').trim(), at = v.at || todayISO();
   if (payId) { const pm = obj.payments.find(x => x.id === payId); if (!pm) return { error: 'Платёж не найден' }; if (typeof payHistPush === 'function') payHistPush(pm, { sum, at, method, note }, now); Object.assign(pm, { sum, at, method, note, updatedAt: now }); }
   else obj.payments.push({ id: uid('ПЛ'), at, sum, method, note, createdAt: now, updatedAt: now });
@@ -25915,7 +25985,8 @@ async function inboxUndo() {
     else await del(u.store, u.id);
   } catch (e) { logErr('inbox:undo', e); toast('Не удалось отменить: ' + ((e && e.message) || 'ошибка записи'), true); return; }
   // запись возвращается в «Неразобранные» (набранная в строке — тоже, чтобы не потерялась)
-  if (u.item && u.item.id) inboxSave([u.item, ...inboxItems().filter(x => x.id !== u.item.id)]); else if (u.item && u.item.text) inboxAdd(u.item.text);
+  // сборка 362 (O-282): с новым id — прежний уже отмечен удалённым, и при обмене запись исчезла бы
+  if (u.item && u.item.id) inboxSave([{ ...u.item, id: uid('ИБ') }, ...inboxItems().filter(x => x.id !== u.item.id)]); else if (u.item && u.item.text) inboxAdd(u.item.text);
   if (u.item && u.item.cal && typeof calImpLinked === 'function') calImpLinked(u.item.cal.key, '', '');
   await refreshCasesCache(); toast('Отменено — запись снова в «Неразобранных»'); inboxRefresh();
 }
@@ -28387,7 +28458,7 @@ async function openTplForm(id, fromKey) {
   openSheet(t ? 'Изменить шаблон' : 'Новый шаблон', `<div class="form-grid">${wide(fInput('tpl-title', 'Название шаблона *', title, 'autocomplete="off" placeholder="Ходатайство об отложении заседания"'))}
     ${fText('tpl-body', 'Текст шаблона *', body, 14)}</div>
     <div class="info-box" id="tpl-lint" hidden></div>
-    <div class="actions" style="margin:4px 0 8px"><button type="button" class="button small-btn" id="tpl-check" onclick="tplFormCheck()">${icon('check', 'icon-sm')}Проверить шаблон</button><button type="button" class="button small-btn" onclick="tplInsertText('{{#если СуммаИска}}\n…\n{{#иначе}}\n…\n{{/если}}')">Вставить условие</button><button type="button" class="button small-btn" onclick="tplInsertText('{{#каждый расходы}}\n{{№}}. {{категория}} — {{сумма}} ({{дата}})\n{{/каждый}}')">Вставить повтор</button></div>
+    <div class="actions" style="margin:4px 0 8px"><button type="button" class="button small-btn" id="tpl-check" onclick="tplFormCheck()">${icon('check', 'icon-sm')}Проверить шаблон</button><button type="button" class="button small-btn" onclick="tplInsertText('{{#если СуммаИска}}\\n…\\n{{#иначе}}\\n…\\n{{/если}}')">Вставить условие</button><button type="button" class="button small-btn" onclick="tplInsertText('{{#каждый расходы}}\\n{{№}}. {{категория}} — {{сумма}} ({{дата}})\\n{{/каждый}}')">Вставить повтор</button></div>
     <details class="tpl-help"><summary>Как писать шаблон</summary><p class="small">Поле — в двойных фигурных скобках: {{Доверитель}}, {{Суд}}. Падеж — через двоеточие: {{Доверитель:род}}, {{ПоложениеДоверителя:род}} (им, род, дат, вин, твор, пред). Текст на случай пустого поля — через черту: {{Город|г. ____________}}. Пустая строка — новый абзац. В начале строки: «# » — заголовок по центру, «## » — подзаголовок, «> » — строка шапки справа, «?» — строка не печатается, если поле в ней пустое. Место, которое нужно заполнить вручную, — «[УКАЗАТЬ: что]». Таблицы и подписи — отдельным абзацем: {{ТаблицаРасходов}}, {{ПодписиСторон}}.</p>
     <p class="small"><b>Фильтры</b> — тоже через двоеточие: {{СуммаИска:прописью}} — сумма словами; {{Госпошлина:число}} — число с пробелами и «руб.»; {{ДатаРешения:словами}} — дата словами; {{Дата:плюс_дней 10}} — дата через 10 дней; {{ДатаРешения:дней_до}} — сколько дней осталось; {{Суд:верхний}} и {{Суд:нижний}} — буквы; {{Доверитель:кратко}} — фамилия с инициалами; можно вместе с падежом: {{Доверитель:род:верхний}}.</p>
     <p class="small"><b>Условие</b>: {{#если Оппонент}} текст, если противная сторона указана {{#иначе}} иначе {{/если}}; сравнения — {{#если ВидДела = Арбитраж}}, {{#если СуммаИска > 100000}}, {{#если не Судья}}. <b>Повтор по списку</b>: {{#каждый расходы}} {{№}}. {{категория}} — {{сумма}} ({{дата}}) {{/каждый}}; списки — расходы (категория, сумма, сумма_число, дата, примечание, возмещается), платежи (сумма, дата, примечание, способ, счёт), заседания (дата, время, суд, зал, судья, статус, результат), работы (дата, содержание, время, минуты, сумма). «Проверить шаблон» находит незакрытые блоки и незнакомые поля до сохранения.</p></details>
