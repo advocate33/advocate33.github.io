@@ -10,6 +10,7 @@
 //  v173: события хранят crmNumber — точная привязка к делу CRM (коллектор v3.6)
 //  v179: запись базы быстрее — независимые операции с хранилищем идут одновременно (при небольшом таймауте функции 178
 //  не успевал: «сервер не ответил»); порядок, от которого зависит сохранность, прежний.
+//  v209: Почта — отказ по токену и отказ по логину с паролем называются в ошибке, а не «нет данных по треку» (08.12.2026).
 //  v207: Почта — ответ по токену без операций: при логине и пароле — прежним способом; операции ищутся по всему ответу;
 //  пустой ответ — в ошибке имена полей (жалоба 28.11.2026 на старые отправления).
 //  v206: O-191 — отслеживание Почты по токену API трекинга (REST postapi.pochta.ru, POCHTA_TOKEN); логин и пароль (SOAP) — как
@@ -365,7 +366,7 @@ module.exports.handler = async function (event, context) {
     // v198: «готовность» учитывает файл настроек
     await cfgLoad();
     return reply({
-      ok: true, service: 'CRM Адвоката — личный сервер', module: 'lichny-server', ver: 207,
+      ok: true, service: 'CRM Адвоката — личный сервер', module: 'lichny-server', ver: 209,
       ready: readiness()
     });
   }
@@ -394,7 +395,7 @@ module.exports.handler = async function (event, context) {
     if (body.action === 'cfgput') return reply(await cfgPut(body));
     if (body.action === 'tgfind') return reply(await tgFind());
     if (body.action === 'tgtest') return reply(await tgTest());
-    if (body.action === 'ping')  return reply({ ok: true, ready: readiness(), ver: 207, aiNoLog: true, pochtaToken: true, cal: true, ask: true, askCats: true, casePage: true, casePageReg: true, casePageGen: true, casePageGuard: true, ical: true, cfg: true, cfgReset: true });
+    if (body.action === 'ping')  return reply({ ok: true, ready: readiness(), ver: 209, aiNoLog: true, pochtaToken: true, cal: true, ask: true, askCats: true, casePage: true, casePageReg: true, casePageGen: true, casePageGuard: true, ical: true, cfg: true, cfgReset: true });
     if (body.action === 'track') return reply(await trackBarcodes(body.barcodes || []));
     if (body.action === 'ics')   return reply(await publishIcs(body.ics));
     if (body.action === 'calcheck') return reply(await calCheck());
@@ -477,9 +478,13 @@ async function trackBarcodes(barcodes) {
     try {
       // v206: по токену; отказ в доступе по токену при заданных логине и пароле — прежним способом
       let r = token ? await trackRest(b) : await trackOne(b);
-      if (token && r.denied && soap) r = await trackOne(b);
       // v207: по токену операций нет — прежним способом, если он задан (старые отправления, жалоба 28.11.2026)
-      else if (token && !r.list.length && soap) { const o = await trackOne(b); if (o.list.length || !r.err) r = o; else if (o.err) r = { list: [], err: r.err + '; логин и пароль: ' + o.err }; }
+      // v209: не помогло — причина отказа токена остаётся первой (программа показывает первые 100 знаков)
+      if (token && !r.list.length && soap) {
+        let o; try { o = await trackOne(b); } catch (e) { o = { list: [], err: 'Почта не ответила: ' + scrub(e && e.message || e) }; }
+        if (o.list.length || !r.err) r = o;
+        else if (o.err) r = { list: [], err: (r.denied ? r.err.split(' — ')[0] : r.err) + '; логин и пароль: ' + o.err };
+      }
       results[b] = r.list;
       if (!r.list.length && r.err) errors[b] = r.err;
     } catch (e) { results[b] = []; errors[b] = String(e && e.message || e); }
@@ -535,7 +540,11 @@ async function trackOne(barcode) {
   // Пусто? Достаём причину из ответа Почты (fault / сообщение об ошибке)
   let err = '';
   if (!out.length) {
-    err = pick(xml, 'faultstring') || pickAfter(xml, 'Fault', 'Text') || pick(xml, 'message') || '';
+    err = pick(xml, 'faultstring') || (xml.match(/<(?:\w+:)?Fault[\s>][\s\S]*?<(?:\w+:)?Text(?:\s[^>]*)?>([^<]+)</) || [])[1] || pick(xml, 'message') || '';
+    // v209: отказ в доступе назван словами; прочий отказ — словами Почты; ответ с кодом ошибки — кодом
+    if (/<(?:\w+:)?AuthorizationFault/.test(xml)) err = 'Почта не приняла логин и пароль' + (err ? ' (' + err + ')' : '');
+    if (!err && resp.status >= 400) err = 'Почта ответила ' + resp.status;
+    err = scrub(err).slice(0, 200);
     if (!err && !/historyRecord/.test(xml)) err = 'нет данных по треку (проверьте номер)';
   }
   return { list: out, err };
