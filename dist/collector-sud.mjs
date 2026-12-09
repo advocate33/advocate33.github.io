@@ -102,7 +102,7 @@ import dns from 'node:dns';
 import tls from 'node:tls';
 import crypto from 'node:crypto';
 
-const COLLECTOR_VER = '3.36';
+const COLLECTOR_VER = '3.37';
 // v3.27 (аудит сборки 188, R6): сетевые послабления (самоподписанные и просроченные сертификаты, устаревший TLS у многих *.sudrf.ru) —
 // ТОЛЬКО у запросов к сайтам судов ГАС «Правосудие» и только через отдельный транспорт (courtDispatcher). Процесс целиком их больше не
 // получает: личный сервер (с кодом), хранилище (с IAM-токеном), Telegram, API Assist, СУДиДЕЛО и загрузка обновлений проверяют сертификаты.
@@ -540,6 +540,17 @@ function buildEvents(page, ctx) {
   return ev;
 }
 
+// v3.37 (Су3): какие будущие заседания ссылки сейчас на сайте суда. Ключ — дело и инстанция (сервер хранит один список на ссылку и
+// заменяет его новым); ids — ключи событий hearing, at — время чтения страницы. Заседание, которого в свежем списке нет, программа
+// считает снятым с сайта (перенос, отмена) и не держит его дату рядом с новой
+function hearListEvent(ids, ctx, today) {
+  // проверка ChatGPT 09.12.2026 (П10): список длиннее 100 обрезается с признаком more — программа по нему даты не снимает
+  const all = ids || [], list = all.slice(0, 100), more = all.length > 100;
+  return { externalId: `hl|${ctx.courtNo || ctx.number || ctx.url}|${ctx.stage || ''}`, title: `Заседания на сайте суда${ctx.stage ? ' (' + ctx.stage + ')' : ''}: будущих ${list.length}`,
+    date: today, eventType: 'hearlist', courtNo: ctx.courtNo || '', caseUid: ctx.uid || '', source: 'Коллектор судов', crmNumber: ctx.number || '', court: ctx.court || '',
+    raw: JSON.stringify({ at: new Date().toISOString(), today, ids: list, ...(more ? { more: true } : {}), st: ctx.stage || '', url: ctx.url || '' }) };
+}
+
 // ── v3.4: слепок прошлого прогона и точные изменения ─────────────────
 // Слепок: { at, items: { externalId: { d: дата, t: заголовок, r: результат, k: тип, c: courtNo, s: состояние жалобы (v3.21, только у complaint) } } }
 function snapshotOf(events, at) {
@@ -713,7 +724,10 @@ const normCaseNo = x => String(x || '').replace(/&#(\d+);/g, (m, d) => String.fr
   .replace(/&nbsp;/g, ' ').replace(/[\u2010-\u2015\u2212\u00ad]/g, '-').replace(/№/g, '').replace(/\s/g, '').toLowerCase();
 function pageHasNumber(html, courtNo) {
   const n = normCaseNo(courtNo); if (!n) return true;
-  return normCaseNo(String(html || '').replace(/<[^>]+>/g, ' ')).includes(n);
+  // v3.37 (Су1): номер целиком — перед ним не цифра, после него не цифра; пробелы внутри номера допускаются, как и прежде
+  const t = String(html || '').replace(/<[^>]+>/g, ' ').replace(/&#(\d+);/g, (m, d) => String.fromCharCode(+d)).replace(/&#x([0-9a-f]+);/gi, (m, h) => String.fromCharCode(parseInt(h, 16)))
+    .replace(/&nbsp;/g, ' ').replace(/[\u2010-\u2015\u2212\u00ad]/g, '-').replace(/№/g, ' ').toLowerCase();
+  return new RegExp('(?<!\\d)' + [...n].map(ch => ch.replace(/[.*+?^${}()|[\]\\\/]/g, '\\$&')).join('\\s*') + '(?!\\d)').test(t);
 }
 // v3.17: что за страница пришла (заголовок, размер, адрес после переадресаций) — чтобы по сообщению было видно, что отдал сайт суда
 function pageBrief(r) {
@@ -884,11 +898,17 @@ async function collectRun(pack, cfg, logf, deadlineMs) {
     const h = hostOf(l.url); (groups.get(h) || groups.set(h, []).get(h)).push({ c, l });
   }
   const queue = [...groups.values()];
+  // v3.37 (Су5): номер суда, который стоит у разных дел программы (одинаковые номера в разных судах), — ключи их событий различаются
+  const noOwners = new Map();
+  for (const c of pack.cases) for (const l of (c.links || [])) { const k = normCaseNo(l.courtNo || c.courtNo || ''); if (k) (noOwners.get(k) || noOwners.set(k, new Set()).get(k)).add(String(c.number || '')); }
   async function one({ c, l, sd: viaSd }) {
+    const dupNo = (noOwners.get(normCaseNo(l.courtNo || c.courtNo || '')) || new Set()).size > 1;
+    const colKey = id => dupNo && !/^jd\|/.test(id) ? id + '|n:' + h8(String(c.number || '')) : id;
+    const mk = e => { if (e) e.externalId = colKey(String(e.externalId)); return pidMark(e, l.pid, l.cpid); };
     if (viaSd) { // v3.5: КАД через СУДиДЕЛО
       try {
         const r = await sdCollectLink(sd, c, l, cfg, logf, sdCache);
-        for (const e of r.events) { pidMark(e, l.pid, l.cpid); byId.set(e.externalId, e); }
+        for (const e of r.events) { mk(e); byId.set(e.externalId, e); }
         if (r.created) stats.kadCreated++; else if (!r.missing) { stats.kadViaSudodelo++; stats.pages++; stats.flowRows += r.flow || 0; logf(`✓ ${c.number} (${l.stage}, КАД через СУДиДЕЛО): заседаний ${r.hearings || 0}, движение ${r.flow || 0}`); }
       } catch (e) { stats.failed++; stats.errors.push({ number: c.number, stage: l.stage, err: errText(e) }); logf(`✗ ${c.number} (${l.stage}, СУДиДЕЛО): ${errText(e)}`); }
       return;
@@ -899,14 +919,19 @@ async function collectRun(pack, cfg, logf, deadlineMs) {
       stats.flowRows += flow.length;
       // v3.30: у материала свой номер (из ссылки или карточки), номер основного дела ему чужой
       const ctx = { number: c.number, uid: uidOnPage, courtNo: l.courtNo || (l.mat ? cardP.number || '' : c.courtNo), stage: l.stage, url: l.url, sinceDays, judge: page.judge || cardP.judge || '', court: cardP.court || '' };
-      for (const e of buildEvents(page, ctx)) { pidMark(e, l.pid, l.cpid); byId.set(e.externalId, e); }
-      for (const e of buildFlowEvents(flow, ctx)) { pidMark(e, l.pid, l.cpid); byId.set(e.externalId, e); }
-      const cardEv = buildCardEvent(cardP, ctx); if (cardEv) { pidMark(cardEv, l.pid, l.cpid); byId.set(cardEv.externalId, cardEv); } // v3.7
+      // v3.37 (Су3): ключи будущих заседаний этой ссылки — для списка hearlist ниже
+      const today0 = todayISO(), fut = [];
+      for (const e of buildEvents(page, { ...ctx, today: today0 })) { mk(e); byId.set(e.externalId, e); if (e.eventType === 'hearing' && e.date >= today0) fut.push(e.externalId); }
+      for (const e of buildFlowEvents(flow, ctx)) { mk(e); byId.set(e.externalId, e); }
+      const cardEv = buildCardEvent(cardP, ctx); if (cardEv) { mk(cardEv); byId.set(cardEv.externalId, cardEv); } // v3.7
       // v3.20: жалобы — событиями complaint
-      const cmpEv = buildComplaintEvents(cmpP || [], ctx); for (const e of cmpEv) { pidMark(e, l.pid, l.cpid); byId.set(e.externalId, e); } stats.complaints = (stats.complaints || 0) + cmpEv.length;
+      const cmpEv = buildComplaintEvents(cmpP || [], ctx); for (const e of cmpEv) { mk(e); byId.set(e.externalId, e); } stats.complaints = (stats.complaints || 0) + cmpEv.length;
       const empty = !page.hearings.length && !page.acts.length && !flow.length && !cmpEv.length;
       if (empty) { stats.unparsed++; logf(`· ${c.number} (${l.stage}${via ? ', ' + via : ''}): таблицы не распознаны — откройте страницу глазами`); }
       else logf(`✓ ${c.number} (${l.stage}${via ? ', ' + via : ''}): заседаний ${page.hearings.length}, актов ${page.acts.length}, движение ${flow.length}${cmpEv.length ? ', жалоб ' + cmpEv.length : ''}${uidOnPage ? ', УИД ✓' : ''}`);
+      // v3.37 (Су3): страница прочитана и таблица заседаний на ней узнана (хоть одна строка) — список будущих заседаний ссылки;
+      // без узнанной таблицы список не уходит: пустой список снял бы с календаря все даты дела
+      if (!empty && page.hearings.length) { const hl = hearListEvent(fut, ctx, today0); mk(hl); byId.set(hl.externalId, hl); }
       return !empty;
     };
     // v3.28: тексты свежих актов (до ACT_TEXT_PER_CASE на ссылку) и расписание судьи на день ближайшего заседания (до JD_PER_RUN за прогон)
@@ -914,7 +939,7 @@ async function collectRun(pack, cfg, logf, deadlineMs) {
     const extras = async (html, page, cardP, pageUrl) => {
       const no = l.courtNo || c.courtNo || '', today = todayISO(), base = pageUrl || l.url;
       // v3.29 (Д-52): у ссылки рассмотрения ключ события несёт хвост «|p:<id>» (pidMark); (мелочь 15) предел — после отбора своих событий
-      const evOf = a => { const k = `sud|${no || c.number || l.url}|${isoOf(a.date)}|-|act`, p = String(l.pid || '').trim(); return byId.get(k) || (p ? byId.get(k + '|p:' + p) : null); };
+      const evOf = a => { const k = colKey(`sud|${no || c.number || l.url}|${isoOf(a.date)}|-|act`), p = String(l.pid || '').trim(); return byId.get(k) || (p ? byId.get(k + '|p:' + p) : null); };
       const todo = parseActLinks(html, base).filter(x => isoOf(x.date) && isoOf(x.date) >= shiftISO(today, -ACT_TEXT_DAYS)).map(a => ({ a, ev: evOf(a) })).filter(x => x.ev && !x.ev.actText).slice(0, ACT_TEXT_PER_CASE);
       for (const { a, ev } of todo) {
         try { await sleep(Math.min(delay, 1500)); const t = await fetchPageSmart(a.url, cfg.timeoutMs, logf);
@@ -1741,9 +1766,13 @@ async function collectOne(body) {
   const full = body.full !== false; // v3.9: по умолчанию — вся история заседаний
   const ctx = { number, uid: card.uid || '', courtNo: courtNo || card.number || '', stage, url, sinceDays: full ? 36500 : 45, allPast: full, judge: page.judge || card.judge || '', court: card.court || '' };
   // v3.20: события жалоб; match — номер своей инстанции на странице не найден, дело узнано по УИД или другому номеру
-  const events = [...buildEvents(page, ctx), ...buildFlowEvents(flow, ctx), ...buildComplaintEvents(cmp, ctx)];
-  // v3.32: события ссылки рассмотрения — с его id (ключ «|p:<id>»), как в плановом сборе
-  for (const e of events) pidMark(e, pid, cpid);
+  const today0 = todayISO(), events = [...buildEvents(page, { ...ctx, today: today0 }), ...buildFlowEvents(flow, ctx), ...buildComplaintEvents(cmp, ctx)];
+  // v3.37 (Су3): список будущих заседаний — когда таблица заседаний на странице узнана
+  if (page.hearings.length) events.push(hearListEvent([], ctx, today0));
+  // v3.32: события ссылки рассмотрения — с его id (ключ «|p:<id>»), как в плановом сборе; v3.37 (Су5): общий номер — отметка дела
+  const dupNo = body.dupNo === true || body.dupNo === '1';
+  for (const e of events) { if (dupNo && !/^jd\|/.test(e.externalId)) e.externalId += '|n:' + h8(number); pidMark(e, pid, cpid); }
+  { const hl = events.find(e => e.eventType === 'hearlist'); if (hl) { const r0 = JSON.parse(hl.raw); const fu = events.filter(e => e.eventType === 'hearing' && e.date >= today0).map(e => e.externalId); r0.ids = fu.slice(0, 100); if (fu.length > 100) r0.more = true; hl.raw = JSON.stringify(r0); hl.title = hl.title.replace(/\d+$/, String(r0.ids.length)); } }
   return Object.assign({ ok: true, card, events, hearings: page.hearings.length, flow: flow.length, complaints: cmp.length, via, ver: COLLECTOR_VER, matOk: true }, mat ? { mat: '1' } : {}, pid ? { pid } : {}, match ? { match } : {});
 }
 // v3.33 (O-178): контакты суда со страницы суда. Страница — по ссылке дела: sudrf.ru — «Общая информация», суды Москвы — страница суда,
