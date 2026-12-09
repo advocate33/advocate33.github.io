@@ -10,8 +10,8 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Санегор">
 <link rel="manifest" id="manifest-placeholder">
-<meta name="build" content="09.12.2026 09:31 · 5575d42">
-<meta name="build-no" content="368">
+<meta name="build" content="09.12.2026 15:37 · 3e6362b">
+<meta name="build-no" content="369">
 <meta name="theme-color" content="#172c48">
 <title>Санегор</title>
 <style>
@@ -10777,7 +10777,65 @@ function crmMonBind(cases,e){
 // описание заседания: главнее то, в котором есть результат («…: Заседание отложено»); при равенстве — последнее полученное
 function monHearRes(e) { return !!(e && typeof crmMonHearingBits === 'function' && crmMonHearingBits({ title: e.title || '' }).result); }
 function monHearBest(list) { return (list || []).reduce((m, e) => (!m ? e : (monHearRes(e) !== monHearRes(m) ? (monHearRes(e) ? e : m) : ((e.receivedAt || 0) >= (m.receivedAt || 0) ? e : m))), null); }
-function monEvKey(e) { const hear = (e.eventType || '') === 'hearing' && e.externalId; return [e.eventType || '', e.externalId || '', hear ? '' : crmMonNorm(e.title), e.date || '', crmMonNorm(e.courtNo), crmMonNorm(e.caseUid)].join('|'); }
+// сборка 369 (O-289, Су5): у события без внешнего id в ключе и суд страницы — одинаковые номер, дата и текст в разных судах не сливаются
+// (у событий коллектора различие — в самом id: коллектор 3.37 отмечает дела с общим номером)
+function monEvKey(e) { const hear = (e.eventType || '') === 'hearing' && e.externalId; return [e.eventType || '', e.externalId || '', hear ? '' : crmMonNorm(e.title), e.date || '', crmMonNorm(e.courtNo), crmMonNorm(e.caseUid)].join('|') + (e.externalId ? '' : '|' + crmMonNorm(e.court)); }
+// сборка 369 (O-289, Су4): будущее заседание не состоится — дата снята с сайта суда (gone, Су3) или итог в строке суда: отменено, отложено,
+// снято с рассмотрения. Возвращает причину словами или ''
+const MON_HEAR_OFF_RE = /отмен|отлож|снят\S* с (рассмотрени|слушани)|перенес[её]н|не состоял/i;
+// сегодня отменой считается только прямая отмена или снятие: «Отложено» в день заседания — итог прошедшего заседания («После заседания»)
+const MON_HEAR_OFF_TODAY_RE = /отмен|снят\S* с (рассмотрени|слушани)/i;
+// проверка ChatGPT 09.12.2026 (П2): состояние строки суда без оглядки на дату — по нему отмена снимается; наступление даты отмену не снимает
+function monHearOffRaw(e) {
+  if (!e || e.eventType !== 'hearing') return '';
+  if (e.gone) return 'дата снята с сайта суда';
+  const r = crmMonHearingBits(e).result; return r && MON_HEAR_OFF_RE.test(r) ? r : '';
+}
+function monHearOff(e, today) {
+  if (!e || e.eventType !== 'hearing' || !e.date || e.date < String(today || '')) return '';
+  const r = monHearOffRaw(e); if (!r) return '';
+  // проверка ChatGPT 09.12.2026 (П9): сегодняшнее «Отменено» и «Снято с рассмотрения» — отмена, сегодняшнее «Отложено» — нет
+  if (e.date === String(today || '') && !e.gone && !MON_HEAR_OFF_TODAY_RE.test(r)) return '';
+  return r;
+}
+// проверка ChatGPT 09.12.2026 (П4): ключ события без отметки коллектора 3.37 «дело с общим номером» (|n:…) — сравнение списка заседаний с
+// записанными событиями не зависит от того, появилась ли отметка после записи события
+// проверка ChatGPT 09.12.2026 (П1): суд убрал из строки будущего заседания «Отменено» — строка без итога заменяет прежнюю (итог
+// прошедшего заседания по-прежнему не затирается пустой строкой)
+function monHearOffGoneBack(prev) { const r = crmMonHearingBits(prev).result; return !!(prev && prev.date && prev.date >= crmMonToday() && r && MON_HEAR_OFF_RE.test(r)); }
+const monHlKey = s => String(s || '').replace(/\|n:[0-9a-f]{8}(?=\||$)/, '');
+// сборка 369 (O-289, Су3): список будущих заседаний ссылки (hearlist, коллектор 3.37). Заседание того же дела, номера, инстанции и
+// рассмотрения, полученное раньше чтения страницы и не попавшее в список, отмечается gone; снова появилось на сайте — отметка снимается.
+// Возвращает число изменённых событий
+async function crmMonHearListApply(lists) {
+  if (!lists || !lists.length) return 0;
+  const live = (await getAllRaw('monitorEvents')).filter(x => x && !x._deleted && x.eventType === 'hearing' && x.caseId && /^sud\|/.test(String(x.externalId || '')));
+  let n = 0;
+  // проверка ChatGPT 09.12.2026 (П3, П6): время последнего принятого списка каждой ссылки — список не новее принятого не применяется ни
+  // для снятия, ни для возврата даты. Время записи события на устройстве (receivedAt) не сравнивается: событие и список одного прогона
+  // приходят вместе, а сервер хранит только последний список ссылки
+  const marks = (typeof kvGet === 'function' ? await kvGet('monHlAt') : null) || {};
+  let marksDirty = false;
+  for (const L of lists) {
+    if (!L || !L.caseId) continue;
+    const j = crmMonRawObj(L), at = Date.parse(j.at || '') || 0, from = String(j.today || L.date || ''), st = String(j.st || '');
+    if (!at || !from || !Array.isArray(j.ids)) continue;
+    const mk = L.caseId + '|' + monHlKey(L.externalId);
+    if (Number(marks[mk] || 0) >= at) continue;
+    marks[mk] = at; marksDirty = true;
+    // П10: список обрезан коллектором (more) — отсутствие даты в нём ничего не значит, только возврат
+    const ids = new Set(j.ids.map(x => monHlKey(x))), pid = crmMonSrcPid(null, L.externalId), no = crmMonNorm(L.courtNo), part = !!j.more;
+    for (const e of live) {
+      if (e.caseId !== L.caseId || !e.date || e.date < from || crmMonNorm(e.courtNo) !== no || crmMonSrcPid(null, e.externalId) !== pid) continue;
+      const est = crmMonStageOf(e); if (st && est && est !== st) continue;
+      if (ids.has(monHlKey(e.externalId))) { if (e.gone) { delete e.gone; await put('monitorEvents', e); n++; } continue; }
+      if (e.gone || part) continue;
+      e.gone = at; await put('monitorEvents', e); n++;
+    }
+  }
+  if (marksDirty && typeof kvSet === 'function') await kvSet('monHlAt', marks);
+  return n;
+}
 const MON_DUP_RANK = { applied: 4, ignored: 3, flow: 2, new: 1 };
 // v173: отметки происхождения и владельца (actWrote, actSeen, proceedingId, procManual…) тоже переходят к оставшейся копии — иначе удаление
 // дубля стирало бы доказательство происхождения даты и выбор пользователя (найдено при исправлении S2 аудита сборки 172)
@@ -10830,7 +10888,10 @@ async function monEvDedupe() {
 // событие снова становится новым: сайт мог дописать результат («Заседание отложено») — автоприменение перенесёт его в заседание (пропуск пользователя autoSkip держится)
 // сборка 219 (Ш-18, коллектор 3.28): текст акта, пришедший позже самого события, — в уже сохранённое событие (по хэшу или externalId)
 async function crmMonActTextFill(rows){const w=(rows||[]).filter(r=>r&&r.actText);if(!w.length)return 0;const live=(await getAllRaw('monitorEvents')).filter(x=>!x._deleted&&!x.actText);let n=0;for(const r of w){const x=live.find(y=>y.hash===r.hash||(r.externalId&&y.externalId===r.externalId));if(x){x.actText=r.actText;await put('monitorEvents',x);n++;}}return n;}
-async function crmMonPersist(rows,opts){opts=opts||{};try{await crmMonActTextFill(rows);}catch(e){logErr('monitor:acttext',e);}const old=await getAllRaw('monitorEvents'),live=old.filter(x=>!x._deleted),hashes=new Set(live.map(x=>x.hash)),keys=new Set(live.map(monEvKey)),flowByExt=new Map(live.filter(x=>(x.eventType==='caseflow'||x.eventType==='complaint')&&x.externalId).map(x=>[x.externalId,x])),hearByKey=new Map(live.filter(x=>x.eventType==='hearing'&&x.externalId).map(x=>[monEvKey(x),x])),byHash=new Map(live.map(x=>[x.hash,x])),byKey=new Map(live.map(x=>[monEvKey(x),x])),added=[],again=[];let updated=0;for(const x of rows){/* v170 (аудит сборки 169, А1): повторная доставка того же события с id источника (сервер 193 его больше не вырезает) — id переносится в записанное событие, хотя текст и дата те же; владельца (proceedingId) это не меняет */if(x.srcPid){const st0=byHash.get(x.hash)||byKey.get(monEvKey(x))||((x.eventType==='caseflow'||x.eventType==='complaint')&&x.externalId?flowByExt.get(x.externalId):null);if(st0&&st0.srcPid!==x.srcPid){st0.srcPid=x.srcPid;await put('monitorEvents',st0);updated++;}}if(!hashes.has(x.hash)&&x.eventType==='hearing'&&x.externalId&&hearByKey.has(monEvKey(x))){const prevH=hearByKey.get(monEvKey(x));if(prevH.title!==x.title&&!(monHearRes(prevH)&&!monHearRes(x))){prevH.title=x.title;prevH.raw=x.raw;prevH.hash=x.hash;prevH.receivedAt=Date.now();if(prevH.status==='applied'&&!prevH.autoSkip)prevH.status='new';await put('monitorEvents',prevH);hashes.add(x.hash);updated++;}continue;}/* v158 (аудит сборки 157, A3): жалоба с новым ключом коллектора 3.22 (в ключе — вид жалобы) узнаётся среди прежних записей по делу, дате, инстанции, подавшему и виду; запись переводится на новый ключ (legacyExt — прежний, по нему находятся сроки), при том же содержимом — только переименование */if(x.eventType==='complaint'&&x.externalId&&!flowByExt.has(x.externalId)){/* v159 (аудит сборки 158, R1): запись под прежним ключом того же события (сервер хранит оба поколения) — устаревшая, пропускается без обратного переноса ключа и содержимого */if(crmComplaintStaleKey(live,x)){hashes.add(x.hash);keys.add(monEvKey(x));continue;}const lg=crmComplaintLegacyMatch(live,x);if(lg){/* поколение ключа (raw.keyVer, коллектор 3.23): меньшее — устаревшая запись, её ключ запоминается как прежний, содержимое не применяется; равное или без отметки — пришедшая запись новее (сервер отдаёт записи в порядке появления) */const kvX=Number(crmMonRawObj(x).keyVer||0),kvL=Number(crmMonRawObj(lg).keyVer||0);if(kvX<kvL){crmComplaintAddLegacy(lg,x.externalId);await put('monitorEvents',lg);hashes.add(x.hash);keys.add(monEvKey(x));continue;}const oldExt=lg.externalId;flowByExt.delete(oldExt);lg.externalId=x.externalId;crmComplaintAddLegacy(lg,oldExt);flowByExt.set(x.externalId,lg);if(String(lg.raw||'')===String(x.raw||'')){lg.hash=x.hash;await put('monitorEvents',lg);hashes.add(x.hash);keys.add(monEvKey(lg));updated++;continue;}}}/* v156 (урок 133): та же жалоба с тем же заголовком, но иным содержимым (дата возврата у коллектора 3.20 в заголовок не попадала) — обновление, не дубль */if(hashes.has(x.hash)||keys.has(monEvKey(x))){const sameCmp=x.eventType==='complaint'&&x.externalId&&flowByExt.has(x.externalId)&&String(flowByExt.get(x.externalId).raw||'')!==String(x.raw||'');if(!sameCmp){if(x.eventType==='casecard'&&x.caseId)again.push(x);continue;}}const prev=(x.eventType==='caseflow'||x.eventType==='complaint')&&x.externalId?flowByExt.get(x.externalId):null;if(prev){/* v190: то же событие движения — сервер дополнил результат/основание; обновляем запись, дубль не создаём */prev.title=x.title;prev.date=x.date||prev.date;prev.raw=x.raw;prev.hash=x.hash;prev.receivedAt=Date.now();if(!prev.caseId&&x.caseId){prev.caseId=x.caseId;prev.caseNum=x.caseNum;if(prev.status==='new'&&prev.eventType==='caseflow')prev.status='flow';}/* 15.10.2026: та же жалоба с новым состоянием (без движения, срок, результат) — снова применяется к делу и снова видна на «Сегодня»; «не применять» держится */if(x.eventType==='complaint'){delete prev.cmpApplied;if(prev.status==='applied')prev.status='new';}await put('monitorEvents',prev);hashes.add(x.hash);keys.add(monEvKey(prev));updated++;continue;}await put('monitorEvents',x);hashes.add(x.hash);keys.add(monEvKey(x));if((x.eventType==='caseflow'||x.eventType==='complaint')&&x.externalId)flowByExt.set(x.externalId,x);if(x.eventType==='hearing'&&x.externalId)hearByKey.set(monEvKey(x),x);/* v159 (R1): жалоба, записанная в этой же пачке, участвует в сопоставлении ключей следующих строк пачки */if(x.eventType==='complaint')live.push(x);added.push(x);}
+// сборка 369 (O-289, Су3): список будущих заседаний ссылки (коллектор 3.37) — не событие ленты: не записывается, а снимает с сайта даты
+async function crmMonPersist(rows,opts){opts=opts||{};const hlRows=(rows||[]).filter(x=>x&&x.eventType==='hearlist');rows=(rows||[]).filter(x=>!(x&&x.eventType==='hearlist'));try{await crmMonActTextFill(rows);}catch(e){logErr('monitor:acttext',e);}const old=await getAllRaw('monitorEvents'),live=old.filter(x=>!x._deleted),hashes=new Set(live.map(x=>x.hash)),keys=new Set(live.map(monEvKey)),flowByExt=new Map(live.filter(x=>(x.eventType==='caseflow'||x.eventType==='complaint')&&x.externalId).map(x=>[x.externalId,x])),hearByKey=new Map(live.filter(x=>x.eventType==='hearing'&&x.externalId).map(x=>[monEvKey(x),x])),byHash=new Map(live.map(x=>[x.hash,x])),byKey=new Map(live.map(x=>[monEvKey(x),x])),added=[],again=[];let updated=0;for(const x of rows){/* v170 (аудит сборки 169, А1): повторная доставка того же события с id источника (сервер 193 его больше не вырезает) — id переносится в записанное событие, хотя текст и дата те же; владельца (proceedingId) это не меняет */if(x.srcPid){const st0=byHash.get(x.hash)||byKey.get(monEvKey(x))||((x.eventType==='caseflow'||x.eventType==='complaint')&&x.externalId?flowByExt.get(x.externalId):null);if(st0&&st0.srcPid!==x.srcPid){st0.srcPid=x.srcPid;await put('monitorEvents',st0);updated++;}}if(!hashes.has(x.hash)&&x.eventType==='hearing'&&x.externalId&&hearByKey.has(monEvKey(x))){const prevH=hearByKey.get(monEvKey(x));if(prevH.title!==x.title&&!(monHearRes(prevH)&&!monHearRes(x)&&!monHearOffGoneBack(prevH))){prevH.title=x.title;prevH.raw=x.raw;prevH.hash=x.hash;prevH.receivedAt=Date.now();if(prevH.status==='applied'&&!prevH.autoSkip)prevH.status='new';await put('monitorEvents',prevH);hashes.add(x.hash);updated++;}continue;}/* v158 (аудит сборки 157, A3): жалоба с новым ключом коллектора 3.22 (в ключе — вид жалобы) узнаётся среди прежних записей по делу, дате, инстанции, подавшему и виду; запись переводится на новый ключ (legacyExt — прежний, по нему находятся сроки), при том же содержимом — только переименование */if(x.eventType==='complaint'&&x.externalId&&!flowByExt.has(x.externalId)){/* v159 (аудит сборки 158, R1): запись под прежним ключом того же события (сервер хранит оба поколения) — устаревшая, пропускается без обратного переноса ключа и содержимого */if(crmComplaintStaleKey(live,x)){hashes.add(x.hash);keys.add(monEvKey(x));continue;}const lg=crmComplaintLegacyMatch(live,x);if(lg){/* поколение ключа (raw.keyVer, коллектор 3.23): меньшее — устаревшая запись, её ключ запоминается как прежний, содержимое не применяется; равное или без отметки — пришедшая запись новее (сервер отдаёт записи в порядке появления) */const kvX=Number(crmMonRawObj(x).keyVer||0),kvL=Number(crmMonRawObj(lg).keyVer||0);if(kvX<kvL){crmComplaintAddLegacy(lg,x.externalId);await put('monitorEvents',lg);hashes.add(x.hash);keys.add(monEvKey(x));continue;}const oldExt=lg.externalId;flowByExt.delete(oldExt);lg.externalId=x.externalId;crmComplaintAddLegacy(lg,oldExt);flowByExt.set(x.externalId,lg);if(String(lg.raw||'')===String(x.raw||'')){lg.hash=x.hash;await put('monitorEvents',lg);hashes.add(x.hash);keys.add(monEvKey(lg));updated++;continue;}}}/* v156 (урок 133): та же жалоба с тем же заголовком, но иным содержимым (дата возврата у коллектора 3.20 в заголовок не попадала) — обновление, не дубль */if(hashes.has(x.hash)||keys.has(monEvKey(x))){const sameCmp=x.eventType==='complaint'&&x.externalId&&flowByExt.has(x.externalId)&&String(flowByExt.get(x.externalId).raw||'')!==String(x.raw||'');if(!sameCmp){if(x.eventType==='casecard'&&x.caseId)again.push(x);continue;}}const prev=(x.eventType==='caseflow'||x.eventType==='complaint')&&x.externalId?flowByExt.get(x.externalId):null;if(prev){/* v190: то же событие движения — сервер дополнил результат/основание; обновляем запись, дубль не создаём */prev.title=x.title;prev.date=x.date||prev.date;prev.raw=x.raw;prev.hash=x.hash;prev.receivedAt=Date.now();if(!prev.caseId&&x.caseId){prev.caseId=x.caseId;prev.caseNum=x.caseNum;if(prev.status==='new'&&prev.eventType==='caseflow')prev.status='flow';}/* 15.10.2026: та же жалоба с новым состоянием (без движения, срок, результат) — снова применяется к делу и снова видна на «Сегодня»; «не применять» держится */if(x.eventType==='complaint'){delete prev.cmpApplied;if(prev.status==='applied')prev.status='new';}await put('monitorEvents',prev);hashes.add(x.hash);keys.add(monEvKey(prev));updated++;continue;}await put('monitorEvents',x);hashes.add(x.hash);keys.add(monEvKey(x));if((x.eventType==='caseflow'||x.eventType==='complaint')&&x.externalId)flowByExt.set(x.externalId,x);if(x.eventType==='hearing'&&x.externalId)hearByKey.set(monEvKey(x),x);/* v159 (R1): жалоба, записанная в этой же пачке, участвует в сопоставлении ключей следующих строк пачки */if(x.eventType==='complaint')live.push(x);added.push(x);}
+  // сборка 369 (O-289, Су3): даты, которых нет в свежем списке заседаний ссылки, — «сняты с сайта»; изменение считается обновлением
+  try { updated += await crmMonHearListApply(hlRows); } catch (e) { logErr('monitor:hearlist', e); }
   // 04.10.2026: дубли, записанные до исправления или пришедшие обменом, удаляются
   await monEvDedupe();
   { /* v238: УИД с сайта суда запоминается в деле при первой привязке по номеру — дальше привязка идёт по УИД */
@@ -10943,9 +11004,13 @@ async function crmMonAutoApply(rows) {
   if (!rows) { try { await crmMonRestoreHearings(); } catch (e) { if (typeof logErr === "function") logErr("", e); } try { await crmMonBindOrphans(); } catch (e) { if (typeof logErr === "function") logErr("", e); } } // v265: вернуть заседания из движения и привязать события без дела
   // 19.10.2026: заседания-двойники (одно событие применено на разных устройствах до обмена) сводятся до разбора новых событий (sync/heardup.js)
   if (!rows && typeof hearingDedupe === 'function') { try { await hearingDedupe(); } catch (e) { if (typeof logErr === "function") logErr("monitor:heardup", e); } }
+  // проверка ChatGPT 09.12.2026 (П5): событие, пропущенное как отменённое без записи заседания, снова на сайте без отмены — снова новое
+  let revived = new Set(); try { revived = await crmMonHearOffRevive(today); } catch (err) { logErr('mon:apply:revive', err); }
   const all = await getAll('monitorEvents');
+  if (rows && revived.size) { const have = new Set(rows.map(r => r && r.id)); rows = rows.concat(all.filter(e => revived.has(e.id) && !have.has(e.id))); }
   const cand = (rows || all).filter(e => !e._deleted && e.caseId && e.status !== 'applied' && e.status !== 'ignored' && !e.autoSkip);
-  if (!cand.length) return { hearings: 0, moved: 0, updated: 0, acts: 0 };
+  // сборка 369 (O-289, Су3): новых событий нет, а дата снята с сайта (список заседаний) — отмена всё равно разбирается
+  if (!cand.length) { let k = 0; try { k = await crmMonHearOffApply(today); } catch (err) { logErr('mon:apply:off', err); } return { hearings: 0, moved: 0, updated: k, acts: 0 }; }
   const cases = await getAll('cases'), hearingsRaw = typeof getAllRaw === 'function' ? await getAllRaw('hearings') : await getAll('hearings'), hearings = hearingsRaw.filter(h => h && !h._deleted);
   // 19.10.2026: id нового заседания по событию — из дела, даты, времени и рассмотрения (одинаков на всех устройствах, sync/heardup.js);
   // занятый id (в том числе записью в корзине) не переписывается — берётся с суффиксом
@@ -10954,7 +11019,8 @@ async function crmMonAutoApply(rows) {
   // живое заседание с тем же вычисленным id (пришло обменом с другого устройства, а сверка по суду его не узнала) — дополняется, а не дублируется
   const hearSame = (cid, date, time, pid) => { if (typeof hearingIdFor !== 'function') return null; const id = hearingIdFor(cid, date, time, pid); return hearings.find(x => x.id === id && x.status !== 'Отменено' && x.date === date) || null; };
   const byCase = id => hearings.filter(h => h.caseId === id || (!h.caseId && h.caseNum && cases.find(c => c.id === id)?.number === h.caseNum)); // v299: номер не перебивает чужой caseId
-  const courtDates = {}; all.forEach(e => { if (e.eventType === 'hearing' && e.caseId && e.date >= today) (courtDates[e.caseId] = courtDates[e.caseId] || new Set()).add(e.date); });
+  // сборка 369 (O-289, Су3–Су4): дата, снятая с сайта или отменённая судом, не держит заседание на месте — его переносит новая дата
+  const courtDates = {}; all.forEach(e => { if (e.eventType === 'hearing' && e.caseId && e.date >= today && !monHearOff(e, today)) (courtDates[e.caseId] = courtDates[e.caseId] || new Set()).add(e.date); });
   const n = { hearings: 0, moved: 0, updated: 0, acts: 0 };
   const touchedCases = new Map();
   const caseOf = id => { if (!touchedCases.has(id)) { const c = cases.find(x => x.id === id); if (c) touchedCases.set(id, c); } return touchedCases.get(id); };
@@ -10979,6 +11045,9 @@ async function crmMonAutoApply(rows) {
       // сборка 364 (аудит 361): суд прислал в одной пачке два заседания в один день — второе не сдвигает первое
       const otherNow = x => { const t = runTimes.get(x.id); return !!t && !!b.time && t.time !== b.time && Math.abs(Number(t.at || 0) - Number(e.receivedAt || 0)) < 60000; };
       let h = (sameCourt.length === 1 && near(sameCourt[0]) && !otherNow(sameCourt[0])) ? sameCourt[0] : (sameCourt.find(x => b.time && x.time === b.time) || null), how = '';
+      // сборка 369 (O-289, Су4): будущее заседание, которое не состоится, не создаётся и не дополняется; найденная запись отменяется
+      // после разбора всех событий (ниже), когда новая дата уже могла её перенести
+      if (monHearOff(e, today)) { e.status = 'applied'; e.appliedAction = 'hearing'; e.offSkip = true; if (h) e.appliedRecordId = h.id; else delete e.appliedRecordId; e.appliedAt = Date.now(); e.autoApplied = true; if (own.how) e.procHow = own.how; await put('monitorEvents', e); continue; }
       if (h) {
         const ch = [];
         // 11.10.2026 (Д2): у проведённого заседания без времени время дописывается (выгрузка календаря КАД); заданное время проведённого не меняется
@@ -11086,6 +11155,8 @@ async function crmMonAutoApply(rows) {
       e.cmpApplied = Date.now(); e.autoApplied = !!ch.length || e.autoApplied; if (cmpOwn.how) e.procHow = cmpOwn.how; await put('monitorEvents', e);
     }
   } catch (err) { logErr('mon:apply:' + (e && e.id), err); n.failed = (n.failed || 0) + 1; } }
+  // сборка 369 (O-289, Су3–Су4): заседания, которые по данным суда не состоятся, — «Отменено» (или возврат, если дата вернулась на сайт)
+  try { n.updated += await crmMonHearOffApply(today); } catch (err) { logErr('mon:apply:off', err); }
   const tot = n.hearings + n.moved + n.updated + n.acts + (n.complaints || 0);
   if (tot) toast(`По данным суда: заседаний создано ${n.hearings}, перенесено ${n.moved}, дополнено ${n.updated}, дат актов ${n.acts}${n.complaints ? ', жалоб ' + n.complaints : ''} — подробности в журналах дел`);
   if (typeof renderCalendar === 'function') renderCalendar(); if (typeof renderCases === 'function') renderCases(); navBadgeRefresh();
@@ -11093,12 +11164,68 @@ async function crmMonAutoApply(rows) {
 }
 // сборка 221 (Д-22): заседание создано событием суда (monCreated; у записей до 221 — создано в ту же секунду, что применено событие),
 // а не внесено пользователем и лишь дополнено
+// сборка 369 (O-289, Су3–Су4): заседание, к которому применено событие суда, а суд его больше не проводит (monHearOff), — «Отменено» с
+// причиной в итоге; прежние статус и итог — в offBy (возврат: дата вернулась на сайт или отмена применения события). Не трогаются:
+// прошедшие и закрытые заседания, заседания, перенесённые на другую дату, и те, к которым применено действующее событие той же даты
+async function crmMonHearOffApply(today) {
+  const evs = (await getAll('monitorEvents')).filter(x => x && !x._deleted && x.eventType === 'hearing' && x.caseId && x.status === 'applied' && !x.autoSkip && x.appliedRecordId);
+  if (!evs.length) return 0;
+  const hs = await getAll('hearings'), cases = await getAll('cases'); let k = 0;
+  // проверка ChatGPT 09.12.2026 (П7): решение — по всем событиям, применённым к заседанию с его датой, а не по одному
+  const byH = new Map(); for (const e of evs) { if (!byH.has(e.appliedRecordId)) byH.set(e.appliedRecordId, []); byH.get(e.appliedRecordId).push(e); }
+  for (const [hid, list] of byH) {
+    const h = hs.find(x => x && x.id === hid);
+    // П2: прошедшее заседание не отменяется и не возвращается — наступление даты само по себе ничего не меняет
+    if (!h || !h.date || h.date < today) continue;
+    const same = list.filter(e => e.date === h.date); if (!same.length) continue;
+    const c = cases.find(x => x.id === same[0].caseId); if (!c || c.archived) continue;
+    const when = `${fmtDate(h.date)}${h.time ? ' ' + h.time : ''}`;
+    if (h.offBy) {
+      // П12: после отмены пользователь сам поменял статус или итог — отметка снимается, его значения остаются
+      if (h.status !== 'Отменено' || (h.offBy.set !== undefined && h.result !== h.offBy.set)) { delete h.offBy; await put('hearings', h); continue; }
+      // П2, П13: возврат — только когда строка суда снова без отмены (дата на сайте, итога «Отменено» нет)
+      if (same.some(e => !monHearOffRaw(e))) {
+        h.status = h.offBy.status || 'Назначено'; h.result = h.offBy.result || ''; delete h.offBy; h.courtSync = Date.now();
+        await put('hearings', h); k++;
+        await crmCaseLogByNum(c.number, 'hearing_upd', `Заседание ${when} снова значится на сайте суда без отмены — отмена снята`);
+      }
+      continue;
+    }
+    if (h.status === 'Проведено' || h.status === 'Отменено' || h.status === 'Дата прошла') continue;
+    const offs = same.map(e => monHearOff(e, today)); if (offs.some(o => !o)) continue;
+    const off = offs[0];
+    h.offBy = { ev: same[0].id, status: h.status || '', result: h.result || '', set: off, at: Date.now() }; h.status = 'Отменено'; h.result = off; h.courtSync = Date.now();
+    await put('hearings', h); k++;
+    await crmCaseLogByNum(c.number, 'hearing_upd', `Заседание ${when} — отменено по данным суда: ${off}`);
+  }
+  if (k && typeof icsTouch === 'function') icsTouch();
+  return k;
+}
+// проверка ChatGPT 09.12.2026 (П5): событие, пропущенное автоприменением как отменённое (offSkip) без записи заседания, снова на сайте
+// без отмены — становится новым и применяется обычным порядком; пропуск пользователя (autoSkip) держится. Возвращает id таких событий
+async function crmMonHearOffRevive(today) {
+  const out = new Set();
+  for (const e of await getAll('monitorEvents')) {
+    if (!e || e._deleted || !e.offSkip || e.eventType !== 'hearing') continue;
+    if (e.status !== 'applied' || e.appliedRecordId || e.autoSkip || !e.date || e.date < today || monHearOffRaw(e)) continue;
+    e.status = 'new'; delete e.offSkip; delete e.appliedAction; delete e.appliedAt; delete e.autoApplied;
+    await put('monitorEvents', e); out.add(e.id);
+  }
+  return out;
+}
 function crmMonHearCreated(h, ev) { if (!h) return false; if (h.monCreated) return !!ev && h.monCreated === ev.id; return !!ev && Math.abs(Number(h.createdAt || 0) - Number(ev.appliedAt || 0)) < 5000; }
 // evId (сборка 364, аудит 361): событие, чьё применение отменяют, — к одной записи могли примениться два события
 async function crmMonUndoHearing(hid, evId) {
   const h = (await getAll('hearings')).find(x => x.id === hid); if (!h) return;
   const evWant = evId || h.monitorEventId, ev = evWant ? (await getAll('monitorEvents')).find(x => x.id === evWant) : null;
-  if (!(h.movedFrom && h.movedFrom.date) && !crmMonHearCreated(h, ev)) {
+  // сборка 369 (O-289): отмена заседания событием суда — возвращаются прежние статус и итог, запись остаётся
+  if (h.offBy && ev && h.offBy.ev === ev.id) {
+    // проверка ChatGPT 09.12.2026 (П12): статус или итог, поставленные пользователем после отмены, не затираются прежними
+    const mine = h.status === 'Отменено' && (h.offBy.set === undefined || h.result === h.offBy.set);
+    if (mine) { h.status = h.offBy.status || 'Назначено'; h.result = h.offBy.result || ''; }
+    delete h.offBy; await put('hearings', h);
+    if (h.caseNum) await crmCaseLogByNum(h.caseNum, 'hearing_upd', `Заседание ${fmtDate(h.date)} возвращено в календарь — отмена автоприменения данных суда`);
+  } else if (!(h.movedFrom && h.movedFrom.date) && !crmMonHearCreated(h, ev)) {
     // заседание пользователя, которое событие только дополнило: запись остаётся, снимается связь с событием
     if (!ev || h.monitorEventId === ev.id) { delete h.monitorEventId; delete h.courtSync; await put('hearings', h); }
     if (h.caseNum) await crmCaseLogByNum(h.caseNum, 'hearing_upd', `Заседание ${fmtDate(h.date)} оставлено, связь с событием суда снята — отмена автоприменения данных суда`);
@@ -11830,13 +11957,26 @@ function crmCollectorNetHint(e) {
   return m || 'сбой сети';
 }
 async function crmCollectorPack() {
-  const all = await getAll('cases');
+  const rows = crmCollectorRows(await getAll('cases'));
+  if (!rows.length) { toast('Нет незавершённых дел и материалов со ссылками на сайт суда', true); return null; }
+  return { format: 'crm-advokat-links', version: 1, exportedAt: new Date().toISOString(), cases: rows };
+}
+// сборка 369 (O-289, Су5): номер суда стоит у другого дела перечня (одинаковые номера в разных судах) — коллектор 3.37 различает ключи
+// событий таких дел (|n:…); правило — как у коллектора по перечню (normCaseNo от номера ссылки или дела), чтобы «Карточка по кнопке»
+// давала те же ключи, что плановый сбор
+async function crmCollectorNoShared(no, number) {
+  const nz = x => String(x || '').replace(/[\u2010-\u2015\u2212\u00ad]/g, '-').replace(/№/g, '').replace(/\s/g, '').toLowerCase(), k = nz(no);
+  if (!k) return false;
+  const owners = new Set([String(number || '')]);
+  for (const c of crmCollectorRows(await getAll('cases'))) for (const l of c.links) if (nz(l.courtNo || c.courtNo) === k) owners.add(String(c.number || ''));
+  return owners.size > 1;
+}
+function crmCollectorRows(all) {
   const pl = c => typeof procCollectorLinks === 'function' ? procCollectorLinks(c) : [];
   // сборка 245: у завершённого и архивного дела — только ссылки материалов (как monLinksPackQuiet, sync/monauto.js)
   const closed = c => typeof procCaseClosed === 'function' ? procCaseClosed(c) : !!(c.archived || c.status === 'Завершено' || c.stage === 'Завершено');
   const ml = c => typeof procCollectorMatLinks === 'function' ? procCollectorMatLinks(c) : [];
   const cases = all.filter(c => c && !c._deleted && (closed(c) ? ml(c).length : (c.link || c.linkApp || c.linkCass || pl(c).length)));
-  if (!cases.length) { toast('Нет незавершённых дел и материалов со ссылками на сайт суда', true); return null; }
   // v170 (аудит сборки 169, А2): ссылки ТЕКУЩИХ рассмотрений — с id рассмотрения (cpid); коллектор 3.25 возвращает его в событиях
   const cp = (c, s) => typeof procCurrentId === 'function' ? procCurrentId(c, s) : '';
   const rows = cases.map(c => ({
@@ -11848,7 +11988,7 @@ async function crmCollectorPack() {
       c.linkCass? { stage: 'Кассация',         courtNo: c.courtNoCass|| '', url: c.linkCass, cpid: cp(c, 'cass') }: null
     ].filter(Boolean).concat(pl(c))
   }));
-  return { format: 'crm-advokat-links', version: 1, exportedAt: new Date().toISOString(), cases: rows };
+  return rows;
 }
 async function crmCollectorSendLinks() {
   const pack = await crmCollectorPack();
@@ -32411,6 +32551,7 @@ ${typeof fsyncGuideHtml === 'function' ? fsyncGuideHtml('') : ''}
 <h3>Как пользоваться</h3>
 <ul><li>События приходят сами: при открытии программы, при возвращении в неё и раз в 30 минут (на «Сегодня» — когда проверено и когда следующая проверка). Коллектор обходит сайты по расписанию (утром и днём); «Обновить с сайтов судов» в «Судах и мониторинге» или «Обновить» на «Сегодня» — обойти прямо сейчас, это несколько минут; «Получить события» (под «Подробнее» на экране «Суды и мониторинг») — только забрать то, что коллектор уже собрал. Состояние на экране — одной фразой: «Последний раз суды проверены 21.11 в 13:26; новых событий нет» или «Сайт суда не ответил при проверке … — получены события, сохранённые на сервере; коллектор повторит обход по своему расписанию». Под «Подробнее» — итог по шагам (отправка списка дел → сбор сайтов → получение событий → применение): если сбор сайтов не удался, а сервер отдал сохранённые события, программа говорит «Свежий сбор не выполнен; сохранённые события с сервера получены», а не «Обновлено»; предупреждение остаётся на экране «Суды и мониторинг» до следующего удачного обновления. Пока личный сервер не подключён, главная кнопка экрана — «Подключить сервер» (откроется «Синхронизация»); «Обновить с сайтов судов» и «Получить события» без сервера не показываются, «Карточки всех дел» и «Поиск по сайтам судов» работают и без него. «Скопировать диагностику» (под «Подробнее») собирает номер сборки, время, итог каждого шага, код ответа и длительность — без адресов, кодов и названий дел — для сообщения о сбое. Прошедшее заседание, по которому на сайте нет результата, программа отмечает «Дата прошла», а не «Проведено» — оно остаётся в «После заседания», пока вы не укажете итог; «Проведено» ставится, когда результат есть на сайте или вписан вами. Перечень дел со ссылками уходит коллектору сам после сохранения дела и при открытии программы. Если отправка не удалась, на экране «Суды и мониторинг» — предупреждение «Список дел коллектору не отправлен» с причиной и кнопкой «Отправить список дел»; кроме того, отправка повторится сама при следующем открытии программы.</li>
 <li>Заседание по своему делу программа вносит сама (с отметкой источника); дату решения и мотивированного акта записывает в дело и пересчитывает сроки — каждый срок подтверждаете вы. Пустые реквизиты дела (суд, судья, участники) заполняются из карточки дела на сайте. Если в «Судах и мониторинге» снята отметка «Применять данные суда автоматически», в дело ничего не пишется — ни заседания, ни реквизиты; карточку дела можно прочитать кнопкой «Данные с сайта суда» в деле. «Отменить применение» в листе события удаляет только заседание, созданное по данным суда; ваше заседание, которое программа лишь дополнила (зал, судья), остаётся — снимается связь с событием.</li>
+<li>Суд перенёс или отменил заседание: у будущего заседания на сайте стоит «Отложено», «Отменено» или «Снято с рассмотрения», либо (с коллектора 3.37) прежняя дата пропала с сайта — запись в календаре не остаётся рядом с новой датой. Есть новая дата — заседание переносится на неё; новой даты нет — статус «Отменено», в «Результате» — причина («дата снята с сайта суда» или слова суда), в журнале дела — запись. Дата вернулась на сайт — отмена снимается сама; «Отменить применение» в листе события возвращает прежний статус. Сегодняшнее заседание с итогом «Отложено» — не отмена: оно уже прошло. Два дела с одинаковым номером в разных судах (коллектор 3.37) больше не смешиваются.</li>
 <li>«Заседание с сайта суда не внесено в список» в карточке дела (блок «Данные суда») появляется, когда суд сообщил о заседании, которого в списке нет. Заседание того же дня, у которого время отличается не больше чем на 3 часа (или время не указано), считается тем же — предупреждения нет. «Внести» добавляет заседание; «Не вносить» убирает предупреждение насовсем — событие остаётся в «Судах и мониторинге» с отметкой «Не применены», и внести его можно оттуда.</li>
 <li>Если сбор «частично»: программа называет причину по каждой ссылке — сайт не ответил (повторится сам), страница не распознана (проверьте ссылку), на странице другое дело (ссылка ведёт не туда — исправьте в деле). С коллектора 3.20 дело на странице узнаётся не только по номеру своей инстанции, но и по УИД и по номерам других инстанций: если в поле «№ в суде» по ошибке стоит номер апелляции, страница первой инстанции всё равно читается, а «Данные с сайта суда» исправляют номер (номер первой инстанции, совпадающий с номером апелляции или кассации, заменяется номером со страницы сам; иное расхождение — кнопкой «Заменить на данные сайта»).</li>
 <li>Жалобы (коллектор 3.20): со страницы кассационного суда читается вкладка «Жалобы», со страницы первой инстанции — «Обжалование решений, определений»: дата поступления жалобы, кто подал, статус заявителя, оставление без движения и срок устранения недостатков, результат. Поданная жалоба — событие «жалоба» в «Судах и мониторинге» и в ленте дела; на «Сегодня» появляется строка «Подана … жалоба по делу …» с кнопкой «Разобрано» (после неё событие — «применено»; «×» — скрыть на 7 дней). В пустые поля дела записываются «Жалоба подана» нужной инстанции и «Кто обжалует» (сторона считается для каждой жалобы по имени подавшего: доверитель — «Наша жалоба», противная сторона дела или участник с ролью, противоположной роли доверителя, — «Жалоба оппонента»; представитель, третье лицо, иное лицо или незнакомое имя — сторона не установлена: поле не заполняется, сроки по такой жалобе не ставятся, на «Сегодня» это сказано в строке жалобы; при жалобах обеих сторон поле дела — «Обе стороны»; заполненное вами поле к чужой жалобе не относится). Сроки ставятся по стороне самой жалобы: у жалобы оппонента — контрольный срок возражений, у нашей жалобы без движения — срок устранения недостатков. Сторону можно задать самому в карточке события («Наша жалоба», «Жалоба оппонента», «Не установлена») — программа разберёт жалобу заново; «Разобрать заново» делает то же после исправления данных дела. Строка «Почему так» объясняет, откуда взялась сторона, а при неустановленной — чего не хватает; ниже перечислены все сроки по этой жалобе с состоянием, нажатие открывает паспорт срока. Если сторона той же жалобы изменилась, сроки, поставленные по прежней стороне, снимаются (подтверждённые вами остаются с пометкой «Сторона жалобы изменена» — в паспорте срока «Проверено — оставить срок» или «Снять срок»; вернулась прежняя сторона — пометка снимается сама). Срок, снятый программой, который вы потом правили, подтверждали или отмечали, считается вашим: при возврате стороны он не открывается и его дата не меняется — иная дата с сайта суда показывается предложением «Принять дату суда» / «Оставить мою». «Кто обжалует» пересчитывается по жалобам инстанции — исправление одной жалобы не превращается в две. Частная жалоба (на определение) поля «Жалоба подана», «Кто обжалует» и результат инстанции не заполняет — это не жалоба на решение, срок на подачу апелляции она не закрывает. Если срок устранения недостатков уже подтверждён вами, а на сайте суда появилась другая дата, срок получает пометку «На сайте суда иная дата» — в паспорте срока выберите «Принять дату суда» (принимается последняя дата с сайта) или «Оставить мою»; если сайт потом вернётся к отклонённой вами дате, прежнее предложение снимается без нового предупреждения. Возврат одной из нескольких жалоб результатом всей инстанции не записывается. Если наша жалоба оставлена без движения и на сайте указан срок устранения недостатков, в деле появляется срок «Устранить недостатки … жалобы» — подтвердите его по определению суда. Изменилось состояние жалобы (без движения, результат) — событие снова становится новым и снова показывается на «Сегодня».</li>
@@ -33878,7 +34019,10 @@ async function caseFetchCard(caseId, opts) {
   // 15.10.2026 (коллектор 3.20): УИД и все номера дела — коллектор узнаёт дело на странице и по ним, когда номера своей инстанции на странице нет
   const numbers = [c.courtNo, c.courtNoApp, c.courtNoCass].map(x => String(x || '').trim()).filter(Boolean);
   for (const [f, stage, sfx, noField] of stages) {
-    const r = await crmCollectorCall({ action: 'collectone', url: c[f], courtNo: c[noField] || '', number: c.number, stage, uid: c.caseUid || '', numbers }, 45000);
+    // сборка 369 (O-289, Су5): номер суда у другого дела — коллектор 3.37 отмечает ключи событий, как при плановом сборе
+    // проверка ChatGPT 09.12.2026 (П8): номер для «общего номера» — как у планового сбора (номер инстанции, иначе номер дела в суде)
+    const dupNo = typeof crmCollectorNoShared === 'function' && await crmCollectorNoShared(c[noField] || c.courtNo || '', c.number);
+    const r = await crmCollectorCall({ action: 'collectone', url: c[f], courtNo: c[noField] || '', number: c.number, stage, ...(dupNo ? { dupNo: true } : {}), uid: c.caseUid || '', numbers }, 45000);
     const why = crmCollectorWhy(r);
     if (why) { if (why.cfg) { cfgErr = why.text; break; } errs.push(stage + ': ' + why.text); continue; }
     // сборка 364 (аудит 361): карточка другого дела, чей номер лишь оканчивается на наш, в дело не пишется
@@ -33912,7 +34056,8 @@ async function caseFetchCard(caseId, opts) {
   const matOld = [], matDone = [];
   if (!cfgErr) for (const l of mats) {
     const lab = (typeof procLabelOf === 'function' && procLabelOf(c, l.pid)) || 'Материал';
-    const r = await crmCollectorCall({ action: 'collectone', url: l.url, courtNo: l.courtNo || '', number: c.number, stage: l.stage, uid: c.caseUid || '', numbers, mat: '1', pid: l.pid }, 45000);
+    const dupM = typeof crmCollectorNoShared === 'function' && await crmCollectorNoShared(l.courtNo || c.courtNo || '', c.number);
+    const r = await crmCollectorCall({ action: 'collectone', url: l.url, courtNo: l.courtNo || '', number: c.number, stage: l.stage, ...(dupM ? { dupNo: true } : {}), uid: c.caseUid || '', numbers, mat: '1', pid: l.pid }, 45000);
     const why = crmCollectorWhy(r);
     if (why) { if (why.cfg) { cfgErr = why.text; break; } errs.push(lab + ': ' + why.text); continue; }
     if (!r.j.matOk) { matOld.push(lab); continue; }
@@ -34082,7 +34227,9 @@ async function monOfferSkip(id) { await crmFlowActSkip(id); nav(UI.screen); }
 async function monEventUndoAsk(hid, evId) {
   const h = await getOne('hearings', hid); if (!h) { toast('Заседание уже удалено'); return; }
   const moved = h.movedFrom && h.movedFrom.date;
-  openSheet('Отменить применение', `<p>${moved ? `Заседание по делу ${esc(h.caseNum || '')} вернётся на ${esc(fmtDate(h.movedFrom.date))}${h.movedFrom.time ? ' ' + esc(h.movedFrom.time) : ''} — туда, где оно стояло до переноса по данным суда.` : (typeof crmMonHearCreated === 'function' && !crmMonHearCreated(h, evId || h.monitorEventId ? await getOne('monitorEvents', evId || h.monitorEventId) : null)) ? `Заседание по делу ${esc(h.caseNum || '')} ${esc(fmtDate(h.date))}${h.time ? ' ' + esc(h.time) : ''} ${h.monCreated ? 'создано другим событием суда — это его только дополнило' : 'внесено вами — программа его только дополнила'}. Запись останется, снимется только связь с событием; дополненные поля (зал, судья, результат) поправьте в форме заседания.` : `Заседание по делу ${esc(h.caseNum || '')} ${esc(fmtDate(h.date))}${h.time ? ' ' + esc(h.time) : ''}, созданное по данным суда, будет удалено в корзину.`} Событие суда получит отметку «не применять».</p>
+  // сборка 369 (O-289): заседание отменено событием суда — отмена применения возвращает прежний статус (crmMonUndoHearing)
+  const offUndo = h.offBy && h.offBy.ev === (evId || h.monitorEventId);
+  openSheet('Отменить применение', `<p>${offUndo ? `Заседание по делу ${esc(h.caseNum || '')} ${esc(fmtDate(h.date))}${h.time ? ' ' + esc(h.time) : ''} вернётся в календарь со статусом «${esc(h.offBy.status || 'Назначено')}» — отметка «Отменено» по данным суда будет снята.` : moved ? `Заседание по делу ${esc(h.caseNum || '')} вернётся на ${esc(fmtDate(h.movedFrom.date))}${h.movedFrom.time ? ' ' + esc(h.movedFrom.time) : ''} — туда, где оно стояло до переноса по данным суда.` : (typeof crmMonHearCreated === 'function' && !crmMonHearCreated(h, evId || h.monitorEventId ? await getOne('monitorEvents', evId || h.monitorEventId) : null)) ? `Заседание по делу ${esc(h.caseNum || '')} ${esc(fmtDate(h.date))}${h.time ? ' ' + esc(h.time) : ''} ${h.monCreated ? 'создано другим событием суда — это его только дополнило' : 'внесено вами — программа его только дополнила'}. Запись останется, снимется только связь с событием; дополненные поля (зал, судья, результат) поправьте в форме заседания.` : `Заседание по делу ${esc(h.caseNum || '')} ${esc(fmtDate(h.date))}${h.time ? ' ' + esc(h.time) : ''}, созданное по данным суда, будет удалено в корзину.`} Событие суда получит отметку «не применять».</p>
     <div class="form-actions"><button type="button" class="button danger" id="mon-undo-go" onclick="monEventUndo('${jsq(hid)}', '${jsq(evId || '')}')">${icon('rotate-ccw')}Отменить применение</button><button type="button" class="button" onclick="sheetBack()">Не отменять</button></div>`, true);
 }
 async function monEventUndo(hid, evId) { await crmMonUndoHearing(hid, evId); await refreshCasesCache(); closeSheet(); nav(UI.screen); }
