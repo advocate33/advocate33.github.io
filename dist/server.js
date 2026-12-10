@@ -10,6 +10,8 @@
 //  v173: события хранят crmNumber — точная привязка к делу CRM (коллектор v3.6)
 //  v179: запись базы быстрее — независимые операции с хранилищем идут одновременно (при небольшом таймауте функции 178
 //  не успевал: «сервер не ответил»); порядок, от которого зависит сохранность, прежний.
+//  v210: «Юрфирма» (O-265, этап Д; прежде — сервер 208) поверх 209 — действие org: связка, манифесты и зашифрованные наборы по подписи
+//  устройства; запись общей базы при разделении и после него отклоняется (org_split, org_epoch).
 //  v209: Почта — отказ по токену и отказ по логину с паролем называются в ошибке, а не «нет данных по треку» (08.12.2026).
 //  v207: Почта — ответ по токену без операций: при логине и пароле — прежним способом; операции ищутся по всему ответу;
 //  пустой ответ — в ошибке имена полей (жалоба 28.11.2026 на старые отправления).
@@ -366,7 +368,7 @@ module.exports.handler = async function (event, context) {
     // v198: «готовность» учитывает файл настроек
     await cfgLoad();
     return reply({
-      ok: true, service: 'CRM Адвоката — личный сервер', module: 'lichny-server', ver: 209,
+      ok: true, service: 'CRM Адвоката — личный сервер', module: 'lichny-server', ver: 210,
       ready: readiness()
     });
   }
@@ -383,6 +385,8 @@ module.exports.handler = async function (event, context) {
   if (body && (body.action === 'askreq' || body.action === 'bookreq')) await cfgLoad();
   if (body && body.action === 'askreq') { try { return reply(await askRequest(body, event)); } catch (err) { return reply({ ok: false, error: scrub(err && err.message || err) }); } } // v190: вопрос с сайта, без секрета
   if (body && body.action === 'bookreq') { try { return reply(await bookRequest(body, event)); } catch (err) { return reply({ ok: false, error: scrub(err && err.message || err) }); } } // v174: заявка клиента, без секрета
+  // v208: «Юрфирма» — вместо кода сервера подпись устройства
+  if (body && body.action === 'org') return reply(await orgRun(body));
   // v178: без переменной SECRET сервер не работает вовсе — и говорит об этом словами
   if (!process.env.SECRET) return reply({ ok: false, error: 'сервер не настроен: не задана переменная SECRET функции' });
   if (!body || !secretOk(body.secret)) return reply({ ok: false, error: 'auth' });
@@ -391,11 +395,13 @@ module.exports.handler = async function (event, context) {
     // v198: настройки из программы — до действий, которым они нужны
     // v199: с кодом сервера — и перевод файла v1 на новый ключ
     if (/^(ping|track|remindput|remindtick)$/.test(String(body.action))) await cfgLoad(false, true);
+    // v208: общая база при разделении и в режиме «Юрфирма» закрыта для записи
+    const orgNo = await orgGate(body); if (orgNo) return reply(orgNo);
     if (body.action === 'cfgget') return reply(await cfgGet());
     if (body.action === 'cfgput') return reply(await cfgPut(body));
     if (body.action === 'tgfind') return reply(await tgFind());
     if (body.action === 'tgtest') return reply(await tgTest());
-    if (body.action === 'ping')  return reply({ ok: true, ready: readiness(), ver: 209, aiNoLog: true, pochtaToken: true, cal: true, ask: true, askCats: true, casePage: true, casePageReg: true, casePageGen: true, casePageGuard: true, ical: true, cfg: true, cfgReset: true });
+    if (body.action === 'ping')  return reply({ ok: true, ready: readiness(), ver: 210, org: true, aiNoLog: true, pochtaToken: true, cal: true, ask: true, askCats: true, casePage: true, casePageReg: true, casePageGen: true, casePageGuard: true, ical: true, cfg: true, cfgReset: true });
     if (body.action === 'track') return reply(await trackBarcodes(body.barcodes || []));
     if (body.action === 'ics')   return reply(await publishIcs(body.ics));
     if (body.action === 'calcheck') return reply(await calCheck());
@@ -2196,6 +2202,633 @@ async function icalGet(body) {
   if (!/BEGIN:VCALENDAR/i.test(g.text)) return { ok: false, error: 'not_ics', note: 'по ссылке не календарь — проверьте, что скопирована ссылка в формате iCal' };
   const w = icalWindow(g.text, from, to);
   return { ok: true, ics: w.ics, total: w.total, kept: w.kept, recurring: w.recurring, cut: w.cut, name: w.name, from, to, host: new URL(url).hostname, now: Date.now() };
+}
+
+// ════════════════════════════════════════════════════════════
+//  v208: «ЮРФИРМА» (O-265, этап Д; договор — O265_redakciya3.md, раздел 8)
+//  Сервер хранит связку, манифесты и зашифрованные части; ключей не знает. Запрос подписан ключом устройства (без кода сервера);
+//  код сервера нужен только для создания фирмы и её отмены до переключения.
+//  Файлы: org-<S>/state.json — { firm, stage: prep | stop | on, epoch }; дальше org-<S>/<фирма>/: ring/<номер>.json, fresh.json,
+//  gone/<устройство>.json — ключ исключённого (чтобы оно узнало об исключении), set/<набор>/<версия>.json, set/<набор>/p/<хеш> — части,
+//  cal/<сотрудник>.json — метка ленты календаря. Запись нового номера — только если такого ещё нет (If-None-Match): опередить можно, затереть нельзя.
+//  Правила связки и манифеста — сам модуль программы core/orgkeys.js (@ORG@ ниже), а не пересказ.
+// ════════════════════════════════════════════════════════════
+const ORG = (() => {
+  const nodeCrypto = require('crypto'), crypto = nodeCrypto.webcrypto;
+  const bufToB64 = b => Buffer.from(b).toString('base64'), b64ToBuf = s => new Uint8Array(Buffer.from(s, 'base64'));
+// ═══ core/orgkeys.js — O-265, этап А3: ключи режима «Юрфирма» (проект — O265_razdelnoe_shifrovanie.md; аудиты 07.12.2026 — AUDIT_yurfirma_otvet.md) ═══
+// В СБОРКУ НЕ ВХОДИТ до этапа В: данные пользователей этим кодом не шифруются. Проверка — tests/next_304_orgkeys.js.
+// Только WebCrypto. Загружается после core/crypto.js (bufToB64, b64ToBuf, encryptDump, decryptDump).
+// • Устройство (личность): две пары P-256 — ECDH (получать ключи наборов) и ECDSA (подписывать). id — устройство, who — сотрудник: у телефона и
+//   компьютера одного человека ключи разные, потерянное устройство отзывается отдельно.
+// • Связка (ring) — на сервере: состав, роли, открытые ключи, обёртки ключей наборов. Подписывает её только устройство руководителя (ring.chief);
+//   второе устройство руководителя заводится ролью lead (читает всё, состав не меняет).
+// • rec — открытый ключ запасной личности руководителя (файл на флешке). Обязателен с первой связки: для него обёрнут ключ каждого набора,
+//   он может назначить нового руководителя. Не меняется и закреплён на устройствах.
+// • Меняются только проверенные связки: разобранный JSON с сервера не принимается, пока не прошёл orgRingVerify (замечание 3).
+// • Вилка и откат: hist — хеши всех прежних связок; равный номер с другим телом и чужая ветвь отклоняются (замечание 5). У данных набора —
+//   подписанный манифест: автор, право записи, версия, хеши частей (замечания 5, 7).
+// • Замена ключа возможна всегда, в том числе во время прежней (замечание 6). Прежние ключи — только у руководителя и запасной личности
+//   (замечание 10), удаляются после проверки нового снимка и независимой копии (замечание 1).
+// • Черновик связки (после изменения, до подписи) и опубликованная связка различаются: ключи, манифесты и билеты — только по опубликованной.
+// Известные пределы: свежесть связки без отметки руководителя не доказать (orgFreshOk); то, что сотрудник уже скопировал, не отзывается; независимость
+// резервной копии проверяет человек; от изменённой программы на своём устройстве защищают ключи и подписи, а не пометки доверия.
+const ORG_FMT = 'crm-org-ring', ORG_V = 2, ORG_COMMON = 'common', ORG_REC = '#rec', ORG_ROLES = ['chief', 'lead', 'law', 'head'];
+const ORG_ECDH = { name: 'ECDH', namedCurve: 'P-256' }, ORG_ECDSA = { name: 'ECDSA', namedCurve: 'P-256' }, ORG_SIG = { name: 'ECDSA', hash: 'SHA-256' };
+const orgErr = c => { throw new Error(c); };
+const orgBytes = s => new TextEncoder().encode(s);
+const orgHas = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+const orgCopy = o => JSON.parse(JSON.stringify(o));
+const orgHex = b => [...new Uint8Array(b)].map(x => x.toString(16).padStart(2, '0')).join('');
+async function orgHash(text) { return orgHex(await crypto.subtle.digest('SHA-256', orgBytes(text))); }
+// id устройств, сотрудников, наборов и частей; служебные имена объектов JS не годятся
+function orgId(s) { if (typeof s !== 'string' || !/^[0-9A-Za-zА-Яа-яЁё][0-9A-Za-zА-Яа-яЁё._-]{0,63}$/.test(s) || ['constructor', 'prototype', 'toString', 'valueOf', 'hasOwnProperty'].includes(s)) orgErr('bad_id'); return s; }
+// однозначная запись для подписи: ключи по алфавиту; всё, что JSON передаёт с потерями, — ошибка
+function orgCanon(v) {
+  if (v === null || typeof v === 'boolean' || typeof v === 'string') return JSON.stringify(v);
+  if (typeof v === 'number') { if (!Number.isSafeInteger(v) || Object.is(v, -0)) orgErr('bad_value'); return String(v); }
+  if (Array.isArray(v)) return '[' + Array.from(v, orgCanon).join(',') + ']';
+  if (typeof v === 'object') return '{' + Object.keys(v).sort().map(k => JSON.stringify(k) + ':' + orgCanon(v[k])).join(',') + '}';
+  return orgErr('bad_value');
+}
+// ── открытые ключи: строгая схема, закрытых и лишних полей нет (замечание 11) ──
+function orgJwk(j) {
+  if (!j || typeof j !== 'object' || Object.keys(j).sort().join() !== 'crv,kty,x,y' || j.kty !== 'EC' || j.crv !== 'P-256' || ![j.x, j.y].every(s => typeof s === 'string' && /^[A-Za-z0-9_-]{43}$/.test(s))) orgErr('bad_pub');
+  return { kty: 'EC', crv: 'P-256', x: j.x, y: j.y };
+}
+function orgPubStrict(p) { if (!p || typeof p !== 'object' || Object.keys(p).sort().join() !== 'enc,sig') orgErr('bad_pub'); return { enc: orgJwk(p.enc), sig: orgJwk(p.sig) }; }
+const orgSame = (a, b) => orgCanon(a) === orgCanon(b);
+const orgImp = (j, alg, use) => crypto.subtle.importKey('jwk', j, alg, false, use);
+async function orgPubCheck(p) { const s = orgPubStrict(p); try { await orgImp(s.enc, ORG_ECDH, []); await orgImp(s.sig, ORG_ECDSA, ['verify']); } catch (e) { orgErr('bad_pub'); } return s; }
+async function orgSignText(text, me) { return bufToB64(await crypto.subtle.sign(ORG_SIG, await orgImp(me.priv.sig, ORG_ECDSA, ['sign']), orgBytes(text))); }
+async function orgSignOk(text, sign, pub) {
+  try { return typeof sign === 'string' && await crypto.subtle.verify(ORG_SIG, await orgImp(orgJwk(pub.sig), ORG_ECDSA, ['verify']), b64ToBuf(sign), orgBytes(text)); } catch (e) { return false; }
+}
+// ── личность устройства ──
+async function orgIdentityNew(id, who) {
+  if (id !== ORG_REC) { orgId(id); orgId(who); }
+  const e = await crypto.subtle.generateKey(ORG_ECDH, true, ['deriveBits']), s = await crypto.subtle.generateKey(ORG_ECDSA, true, ['sign', 'verify']), jwk = k => crypto.subtle.exportKey('jwk', k);
+  const pub = async k => { const j = await jwk(k); return { kty: j.kty, crv: j.crv, x: j.x, y: j.y }; };
+  return { id, who: id === ORG_REC ? '' : who, pub: { enc: await pub(e.publicKey), sig: await pub(s.publicKey) }, priv: { enc: await jwk(e.privateKey), sig: await jwk(s.privateKey) } };
+}
+const orgRecoveryNew = () => orgIdentityNew(ORG_REC, '');
+// закрытые ключи подходят к открытым: чужая или испорченная личность не заменит рабочую
+async function orgIdentityCheck(me) {
+  if (!me || !me.priv || !me.priv.enc || !me.priv.sig || typeof me.id !== 'string') orgErr('badformat');
+  await orgPubCheck(me.pub);
+  for (const k of ['enc', 'sig']) if (me.priv[k].x !== me.pub[k].x || me.priv[k].y !== me.pub[k].y) orgErr('bad_pair');
+  let good = false;
+  try { const raw = crypto.getRandomValues(new Uint8Array(32)), w = await orgWrap(raw, me.pub.enc, 'check', 'check', 1, me.id); good = orgHex(await orgUnwrap(w, me.priv.enc, 'check', 'check', 1, me.id)) === orgHex(raw) && await orgSignOk('check', await orgSignText('check', me), me.pub); } catch (e) { good = false; }
+  if (!good) orgErr('bad_pair');
+  return me;
+}
+// отпечаток — сверить голосом: 8 групп по 4 знака
+async function orgFingerprint(pub) { return (await orgHash(orgCanon(orgPubStrict(pub)))).slice(0, 32).toUpperCase().match(/.{4}/g).join(' '); }
+const orgGroups = h => h.slice(0, 32).toUpperCase().match(/.{4}/g).join(' '), orgPlain = t => String(t || '').replace(/\s/g, '').toUpperCase();
+// код состояния фирмы: различает и ветви с одним номером; меняется с каждой связкой
+async function orgHeadPrint(ring) { return orgGroups(await orgHash(orgCanon(['crm-org-head', 1, await orgHash(orgRingBody(ring))]))); }
+// копия личности — под длинным паролем: файл можно перебирать без сервера
+// extra — опора запасного ключа { anchor: { firm, pub } }: первый руководитель фирмы, по нему восстановление без кода юрфирмы (Ю5)
+function orgIdentityExport(me, pass, extra) { const p = String(pass || ''); if (p.length < 16 || new Set(p).size < 8) orgErr('weak_pass'); return encryptDump(Object.assign({}, extra || {}, { orgIdentity: 2, me }), p); }
+async function orgIdentityImport(text, pass) { const o = await decryptDump(text, pass); if (!o || o.orgIdentity !== 2 || !o.me) orgErr('badformat'); if (o.me.id !== ORG_REC) { orgId(o.me.id); orgId(o.me.who); } return orgIdentityCheck(o.me); }
+// пробное восстановление: файл запасной личности открывается, она та самая и снимает ключ каждого набора
+async function orgRecoveryTest(text, pass, ring) {
+  orgPublished(ring); if (!orgHas(ring.sets, ORG_COMMON)) orgErr('badformat');
+  const rec = await orgIdentityImport(text, pass); if (rec.id !== ORG_REC || !orgSame(rec.pub, ring.rec)) orgErr('wrong_rec');
+  for (const s of Object.keys(ring.sets)) { await orgKeyOf(ring, s, rec); for (const p of ring.sets[s].prev) await orgKeyOf(ring, s, rec, p.gen); }
+  return rec;
+}
+// ── обёртка ключа набора: разовая пара ECDH → HKDF → AES-GCM; фирма, набор, поколение и получатель — в доп. данных ──
+const orgCtx = (firm, set, gen, id) => orgBytes(orgCanon(['crm-org-wrap', ORG_V, firm, set, gen, id]));
+async function orgKek(privKey, pubKey, salt, ctx) {
+  const bits = await crypto.subtle.deriveBits({ name: 'ECDH', public: pubKey }, privKey, 256), km = await crypto.subtle.importKey('raw', bits, 'HKDF', false, ['deriveKey']);
+  return crypto.subtle.deriveKey({ name: 'HKDF', hash: 'SHA-256', salt, info: ctx }, km, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+}
+async function orgWrap(raw, pubEnc, firm, set, gen, id) {
+  const eph = await crypto.subtle.generateKey(ORG_ECDH, true, ['deriveBits']), salt = crypto.getRandomValues(new Uint8Array(16)), iv = crypto.getRandomValues(new Uint8Array(12)), ctx = orgCtx(firm, set, gen, id);
+  const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: ctx }, await orgKek(eph.privateKey, await orgImp(orgJwk(pubEnc), ORG_ECDH, []), salt, ctx), raw), j = await crypto.subtle.exportKey('jwk', eph.publicKey);
+  return { epk: { kty: j.kty, crv: j.crv, x: j.x, y: j.y }, salt: bufToB64(salt), iv: bufToB64(iv), ct: bufToB64(ct) };
+}
+async function orgUnwrap(w, privEnc, firm, set, gen, id) {
+  const ctx = orgCtx(firm, set, gen, id), salt = b64ToBuf(w.salt), iv = b64ToBuf(w.iv); if (salt.length !== 16 || iv.length !== 12) orgErr('badkey');
+  const kek = await orgKek(await orgImp(privEnc, ORG_ECDH, ['deriveBits']), await orgImp(orgJwk(w.epk), ORG_ECDH, []), salt, ctx);
+  const raw = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv, additionalData: ctx }, kek, b64ToBuf(w.ct)));
+  if (raw.length !== 32) orgErr('badkey');
+  return raw;
+}
+// ── данные набора: часть (part) — база или вложение ──
+const orgDataAad = (k, part) => orgBytes(orgCanon(['crm-org-set', ORG_V, k.firm, k.set, k.gen, part]));
+async function orgSetEncrypt(obj, key, part = 'db') {
+  orgId(part);
+  const k = await crypto.subtle.importKey('raw', key.raw, 'AES-GCM', false, ['encrypt']), iv = crypto.getRandomValues(new Uint8Array(12));
+  return { _fmt: 'crm-org-set', v: ORG_V, firm: key.firm, set: key.set, gen: key.gen, part, iv: bufToB64(iv), data: bufToB64(await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: orgDataAad(key, part) }, k, orgBytes(JSON.stringify(obj)))) };
+}
+async function orgSetDecrypt(box, key, part = 'db') {
+  if (!box || box._fmt !== 'crm-org-set' || box.v !== ORG_V) orgErr('badformat');
+  // что нужно, решает читающий: чужой набор, поколение или часть на месте нужных не принимаются
+  if (box.firm !== key.firm || box.set !== key.set || box.gen !== key.gen || box.part !== part) orgErr('wrong_key');
+  const k = await crypto.subtle.importKey('raw', key.raw, 'AES-GCM', false, ['decrypt']);
+  return JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64ToBuf(box.iv), additionalData: orgDataAad(key, part) }, k, b64ToBuf(box.data))));
+}
+// ── доверие к связке: помним объекты, которые проверены или получены из проверенных; значение — хеш подписанной связки-основы ──
+const ORG_TRUST = new WeakMap(), ORG_PUBLISHED = new WeakSet();
+function orgFreeze(o) { if (o && typeof o === 'object') { Object.freeze(o); Object.values(o).forEach(orgFreeze); } return o; }
+function orgTrust(ring, base) { orgFreeze(ring); ORG_TRUST.set(ring, base); return ring; }
+function orgBase(ring) { if (!ring || !ORG_TRUST.has(ring)) orgErr('untrusted'); return ORG_TRUST.get(ring); }
+function orgMustChief(ring, me) { const b = orgBase(ring), m = me && orgHas(ring.members, me.id) ? ring.members[me.id] : null; if (!m || ring.chief !== me.id || m.role !== 'chief' || !orgSame(m.pub, me.pub)) orgErr('not_chief'); return b; }
+function orgTrustPub(ring, hash) { orgTrust(ring, hash); ORG_PUBLISHED.add(ring); return ring; }
+function orgPublished(ring) { const b = orgBase(ring); if (!ORG_PUBLISHED.has(ring)) orgErr('draft'); return b; }
+// ── кому что положено ──
+function orgSet(ring, set) { if (!orgHas(ring.sets, set)) orgErr('no_set'); return ring.sets[set]; }
+function orgReads(ring, set, id) { const m = ring.members[id], s = orgSet(ring, set); return m.role === 'head' ? false : set === ORG_COMMON || m.role === 'chief' || m.role === 'lead' || s.owner === m.who || s.share.includes(m.who); }
+function orgSetReaders(ring, set) { return Object.keys(ring.members).filter(id => orgReads(ring, set, id)).sort(); }
+// общий набор (справочники, шаблоны) пишут руководитель и ведущие; набор дел — все, кто его читает
+function orgMayWrite(ring, set, id) { if (!orgHas(ring.members, id)) return false; const r = ring.members[id].role; return set === ORG_COMMON ? r === 'chief' || r === 'lead' : orgReads(ring, set, id); }
+const orgPubOf = (ring, id) => id === ORG_REC ? ring.rec : ring.members[id].pub;
+async function orgWrapFor(ring, set, gen, raw, ids) { const w = {}; for (const id of ids) w[id] = await orgWrap(raw, orgPubOf(ring, id).enc, ring.firm, set, gen, id); return w; }
+const orgWrapAll = (ring, set, gen, raw) => orgWrapFor(ring, set, gen, raw, [...orgSetReaders(ring, set), ORG_REC]);
+// прежние поколения — только для переноса: руководитель и запасная личность
+const orgWrapPrev = (ring, set, gen, raw) => orgWrapFor(ring, set, gen, raw, [ring.chief, ORG_REC]);
+// ключ набора: без gen — нынешнее поколение; нет доступа — no_access
+async function orgKeyOf(ring, set, me, gen) {
+  const s = orgSet(ring, set), g = gen === undefined ? s.gen : gen, src = g === s.gen ? s : s.prev.find(p => p.gen === g);
+  if (!src || !orgHas(src.wraps, me.id)) orgErr('no_access');
+  return { firm: ring.firm, set, gen: g, raw: await orgUnwrap(src.wraps[me.id], me.priv.enc, ring.firm, set, g, me.id) };
+}
+// для работы с данными — только по опубликованной связке
+async function orgRingKey(ring, set, me, gen) { orgPublished(ring); return orgKeyOf(ring, set, me, gen); }
+// ── создание и состав ──
+async function orgRingNew(chief, recPub) {
+  await orgIdentityCheck(chief); orgId(chief.id); orgId(chief.who);
+  if (!recPub) orgErr('no_rec');
+  const rec = await orgPubCheck(recPub); if (orgSame(rec, chief.pub)) orgErr('bad_rec');
+  const ring = { _fmt: ORG_FMT, v: ORG_V, firm: orgHex(crypto.getRandomValues(new Uint8Array(16))), rev: 0, hist: [], hand: [], gone: [], rec, chief: chief.id, members: {}, sets: {}, own: {} };
+  ring.members[chief.id] = { who: chief.who, role: 'chief', pub: orgPubStrict(chief.pub) };
+  return orgRingAddSet(orgTrust(ring, ''), ORG_COMMON, '', chief);
+}
+async function orgRingAddSet(ring0, set, owner, me) {
+  const base = orgMustChief(ring0, me), ring = orgCopy(ring0); orgId(set);
+  if (orgHas(ring.sets, set)) orgErr('set_exists');
+  if (set !== ORG_COMMON) orgOwner(ring, owner);
+  ring.sets[set] = { owner: set === ORG_COMMON ? '' : owner, share: [], gen: 1, wraps: {}, prev: [], reset: { n: 0, ver: 0, hash: '' } };
+  ring.sets[set].wraps = await orgWrapAll(ring, set, 1, crypto.getRandomValues(new Uint8Array(32)));
+  return orgTrust(ring, base);
+}
+function orgOwner(ring, who) { const m = Object.values(ring.members).filter(x => x.who === who); if (!m.length || m[0].role === 'head') orgErr('no_member'); }
+// просьба устройства о подключении: подпись доказывает, что закрытый ключ у просящего
+const orgJoinText = r => orgCanon(['crm-org-join', 1, r.firm, r.id, r.who, r.pub]);
+async function orgJoinRequest(me, firm) { const r = { firm, id: orgId(me.id), who: orgId(me.who), pub: orgPubStrict(me.pub) }; r.sign = await orgSignText(orgJoinText(r), me); return r; }
+// код просьбы — сверить голосом: в нём и сотрудник, и фирма, и ключи
+async function orgJoinPrint(r) { return orgGroups(await orgHash(orgJoinText(r))); }
+async function orgJoinCheck(ring, req, who, print) {
+  orgId(req && req.id); orgId(req.who); const pub = await orgPubCheck(req.pub);
+  if (req.firm !== ring.firm || !await orgSignOk(orgJoinText({ firm: req.firm, id: req.id, who: req.who, pub }), req.sign, pub)) orgErr('bad_join');
+  // сотрудника выбирает руководитель, а не просьба
+  if (req.who !== who) orgErr('wrong_who');
+  if (orgPlain(print) !== orgPlain(await orgJoinPrint({ firm: req.firm, id: req.id, who, pub }))) orgErr('bad_print');
+  if (orgHas(ring.members, req.id)) orgErr('member_exists'); if (ring.gone.includes('d:' + req.id) || ring.gone.includes('w:' + who)) orgErr('id_gone');
+  if ([ring.rec, ...Object.values(ring.members).map(m => m.pub)].some(p => p.enc.x === pub.enc.x || p.sig.x === pub.sig.x)) orgErr('pub_used');
+  return pub;
+}
+// новое устройство. print — отпечаток, который руководитель услышал от сотрудника и ввёл сам; роль называет руководитель
+async function orgRingAddDevice(ring0, req, who, role, print, me) {
+  const base = orgMustChief(ring0, me), ring = orgCopy(ring0); orgRoleOk(role);
+  const pub = await orgJoinCheck(ring, req, who, print), mine = Object.values(ring.members).filter(m => m.who === who);
+  // второе устройство человека — с той же ролью; у руководителя — lead
+  if (mine.length && role !== (mine[0].role === 'chief' || mine.some(m => m.role === 'chief') ? 'lead' : mine[0].role)) orgErr('bad_role');
+  ring.members[req.id] = { who, role, pub };
+  return orgTrust(await orgFit(ring0, ring, me, me), base);
+}
+function orgRoleOk(role) { if (!ORG_ROLES.includes(role) || role === 'chief') orgErr('bad_role'); }
+async function orgRingSetRole(ring0, who, role, me) {
+  const base = orgMustChief(ring0, me), ring = orgCopy(ring0); orgRoleOk(role);
+  const ids = Object.keys(ring.members).filter(id => ring.members[id].who === who); if (!ids.length) orgErr('no_member'); if (ids.includes(ring.chief)) orgErr('chief_self');
+  if (role === 'head' && Object.values(ring.sets).some(s => s.owner === who)) orgErr('need_heir');
+  ids.forEach(id => { ring.members[id].role = role; });
+  return orgTrust(await orgFit(ring0, ring, me, me), base);
+}
+// дело ведут двое: набор этого дела читают владелец и названные сотрудники
+async function orgRingShare(ring0, set, list, me) {
+  const base = orgMustChief(ring0, me), ring = orgCopy(ring0); if (set === ORG_COMMON) orgErr('bad_set');
+  list.forEach(w => orgOwner(ring, w)); orgSet(ring, set).share = [...new Set(list)].filter(w => w !== ring.sets[set].owner).sort();
+  return orgTrust(await orgFit(ring0, ring, me, me), base);
+}
+async function orgRingSetOwner(ring0, set, who, me) {
+  const base = orgMustChief(ring0, me), ring = orgCopy(ring0); if (set === ORG_COMMON) orgErr('bad_set');
+  orgOwner(ring, who); const s = orgSet(ring, set); s.owner = who; s.share = s.share.filter(w => w !== who);
+  return orgTrust(await orgFit(ring0, ring, me, me), base);
+}
+// потерянное устройство
+async function orgRingDropDevice(ring0, id, me) {
+  const base = orgMustChief(ring0, me), ring = orgCopy(ring0); if (id === ring.chief) orgErr('chief_self'); if (!orgHas(ring.members, id)) orgErr('no_member');
+  delete ring.members[id]; ring.gone.push('d:' + id);
+  return orgTrust(await orgFit(ring0, ring, me, me), base);
+}
+// уход: наборы — преемнику, все устройства сотрудника исключаются
+async function orgRingRemove(ring0, who, heir, me) {
+  const base = orgMustChief(ring0, me), ring = orgCopy(ring0), ids = Object.keys(ring.members).filter(id => ring.members[id].who === who);
+  if (!ids.length) orgErr('no_member'); if (ids.includes(ring.chief)) orgErr('chief_self');
+  for (const s of Object.values(ring.sets)) {
+    if (s.owner === who) { if (!heir || heir === who) orgErr('need_heir'); orgOwner(ring, heir); s.owner = heir; }
+    s.share = s.share.filter(w => w !== who && w !== s.owner);
+  }
+  ids.forEach(id => { delete ring.members[id]; ring.gone.push('d:' + id); }); ring.gone.push('w:' + who);
+  return orgTrust(await orgFit(ring0, ring, me, me), base);
+}
+// привести обёртки к новому составу: доступа прибыло — обернуть, убыло — заменить ключ. kr — чьим ключом открывать (руководитель или запасная личность)
+async function orgFit(ring0, ring, me, kr) {
+  for (const set of Object.keys(ring.sets)) {
+    const s = ring.sets[set], now = orgSetReaders(ring, set), had = Object.keys(s.wraps).filter(id => id !== ORG_REC);
+    if (had.some(id => !now.includes(id) || !orgHas(ring0.members, id))) { await orgTurn(ring, set, kr); continue; }
+    const add = now.filter(id => !had.includes(id));
+    // юристу, впервые допущенному к набору, — новый ключ: прежним открываются и старые снимки с уже переданными делами. Второму устройству того же
+    // человека, ведущему и в общем наборе — нынешний
+    if (set !== ORG_COMMON && add.some(id => ring.members[id].role === 'law' && !had.some(h => ring0.members[h].who === ring.members[id].who))) { await orgTurn(ring, set, kr); continue; }
+    if (add.length) Object.assign(s.wraps, await orgWrapFor(ring, set, s.gen, (await orgKeyOf(ring, set, kr)).raw, add));
+  }
+  return ring;
+}
+// новое поколение. Прежние ключи остаются у руководителя и запасной личности, сколько бы замен ни накопилось
+async function orgTurn(ring, set, kr) {
+  const s = ring.sets[set], olds = [{ gen: s.gen, raw: (await orgKeyOf(ring, set, kr)).raw }];
+  for (const p of s.prev) olds.push({ gen: p.gen, raw: (await orgKeyOf(ring, set, kr, p.gen)).raw });
+  const prev = []; for (const o of olds) prev.push({ gen: o.gen, wraps: await orgWrapPrev(ring, set, o.gen, o.raw) });
+  s.prev = prev; s.gen += 1; s.wraps = await orgWrapAll(ring, set, s.gen, crypto.getRandomValues(new Uint8Array(32)));
+}
+async function orgRingRotate(ring0, set, me) { const base = orgMustChief(ring0, me), ring = orgCopy(ring0); orgSet(ring, set); await orgTurn(ring, set, me); return orgTrust(ring, base); }
+// ── манифест набора: что опубликовано, какой версией и кем ──
+const orgManBody = m => { const b = orgCopy(m); delete b.sign; return orgCanon(b); };
+const orgManHash = m => orgHash(orgManBody(m));
+function orgManShape(m) {
+  if (!m || Object.keys(m).sort().join() !== '_fmt,by,firm,gen,parts,prev,set,sign,v,ver' || m._fmt !== 'crm-org-man' || m.v !== ORG_V || typeof m.sign !== 'string' || typeof m.by !== 'string') orgErr('badformat');
+  if (![m.ver, m.gen].every(x => Number.isSafeInteger(x) && x > 0 && x < 2 ** 40) || !(m.ver === 1 ? m.prev === '' : /^[0-9a-f]{64}$/.test(m.prev))) orgErr('badformat');
+  if (!m.parts || typeof m.parts !== 'object' || Array.isArray(m.parts)) orgErr('badformat');
+  const ids = Object.keys(m.parts); if (!ids.includes('db') || ids.length > 50000) orgErr('badformat');
+  ids.forEach(p => { orgId(p); if (typeof m.parts[p] !== 'string' || !/^[0-9a-f]{64}$/.test(m.parts[p])) orgErr('badformat'); });
+}
+async function orgManifestNew(ring, set, parts, was, me) {
+  orgPublished(ring); const s = orgSet(ring, set); if (!orgMayWrite(ring, set, me.id) || !orgSame(ring.members[me.id].pub, me.pub)) orgErr('no_write');
+  const m = { _fmt: 'crm-org-man', v: ORG_V, firm: ring.firm, set, gen: s.gen, ver: was ? was.ver + 1 : 1, prev: was ? await orgManHash(was) : '', parts: orgCopy(parts), by: me.id };
+  m.sign = await orgSignText(orgManBody(m), me); orgManShape(m);
+  return m;
+}
+// pin — { ver, hash, n } последнего принятого манифеста; ответ закреплять только после проверки и записи всех частей. chain — пропущенные манифесты по порядку.
+// Набор испорчен правомочным автором — руководитель назначает исправный манифест (orgRingReset), и отсчёт идёт от него
+async function orgManifestVerify(m, ring, set, pin, chain = []) {
+  orgPublished(ring); const s = orgSet(ring, set); orgManShape(m);
+  if (m.firm !== ring.firm || m.set !== set || m.gen !== s.gen) orgErr('wrong_key');
+  if (!orgMayWrite(ring, set, m.by)) orgErr('no_write');
+  if (!await orgSignOk(orgManBody(m), m.sign, ring.members[m.by].pub)) orgErr('bad_sign');
+  const hash = await orgManHash(m), at = s.reset.n > (pin ? pin.n : 0) ? s.reset : pin;
+  if (at) {
+    if (m.ver < at.ver) orgErr('old_set');
+    if (m.ver === at.ver) { if (hash !== at.hash) orgErr('fork_set'); }
+    else {
+      if (chain.length !== m.ver - at.ver - 1) orgErr('need_chain');
+      let h = at.hash, ver = at.ver;
+      for (const c of [...chain, m]) { orgManShape(c); ver += 1; if (c.firm !== ring.firm || c.set !== set || c.ver !== ver || c.prev !== h) orgErr('fork_set'); h = await orgManHash(c); }
+    }
+  }
+  return { ver: m.ver, hash, n: s.reset.n };
+}
+async function orgRingReset(ring0, set, man, me) {
+  const base = orgMustChief(ring0, me), ring = orgCopy(ring0), s = orgSet(ring, set); await orgManifestVerify(man, ring0, set, null).catch(e => { if (e.message !== 'old_set' && e.message !== 'fork_set' && e.message !== 'need_chain') throw e; });
+  if (man.by !== me.id) orgErr('not_chief');
+  s.reset = { n: s.reset.n + 1, ver: man.ver, hash: await orgManHash(man) };
+  return orgTrust(ring, base);
+}
+// эпоха владения делом (часть 3 этапа В; data/orgown.js): key — хеш id дела, номер растёт ровно на 1
+async function orgRingOwn(ring0, key, e, me) {
+  const base = orgMustChief(ring0, me), ring = orgCopy(ring0), was = orgHas(ring.own, key) ? ring.own[key] : null;
+  if (e.ep !== (was ? was.ep : 0) + 1 || (was && was.set !== e.from) || e.set === e.from) orgErr('bad_epoch');
+  ring.own[key] = { ep: e.ep, set: e.set, from: e.from, op: e.op, src: e.src, dst: e.dst, cards: e.cards.slice() }; orgOwnShape(ring);
+  return orgTrust(ring, base);
+}
+function orgOwnShape(ring) {
+  if (!ring.own || typeof ring.own !== 'object' || Array.isArray(ring.own) || Object.keys(ring.own).length > 200000) orgErr('badformat');
+  for (const k of Object.keys(ring.own)) {
+    const e = ring.own[k]; if (!/^c[0-9a-f]{40}$/.test(k) || !e || Object.keys(e).sort().join() !== 'cards,dst,ep,from,op,set,src' || !Number.isSafeInteger(e.ep) || e.ep < 1) orgErr('badformat');
+    if (![e.set, e.from].every(x => typeof x === 'string' && x !== ORG_COMMON && orgHas(ring.sets, x)) || ![e.src, e.dst].every(x => typeof x === 'string' && /^[0-9a-f]{64}$/.test(x)) || !Array.isArray(e.cards) || !e.cards.every(x => typeof x === 'string' && /^k[0-9a-f]{40}$/.test(x))) orgErr('badformat'); orgId(e.op);
+  }
+}
+// удалить прежние ключи. Перенос — чистое перешифрование руководителем: was — последний манифест прежнего поколения (закреплён: wasPin), man — следующий.
+// loadOld — прежние части, load — новые с сервера, loadCopy — новые из независимой копии; в копии же — «#ring» (эта связка) и «#man» (этот манифест).
+// Содержимое каждой части до и после сравнивается целиком: пропавшее дело или изменённый файл — отказ, прежний ключ остаётся
+const orgStable = v => JSON.stringify(v, (k, x) => x && typeof x === 'object' && !Array.isArray(x) ? Object.fromEntries(Object.keys(x).sort().map(n => [n, x[n]])) : x);
+async function orgRingDropPrev(ring0, set, me, { man, was, wasPin, loadOld, load, loadCopy } = {}) {
+  const base = orgMustChief(ring0, me), ring = orgCopy(ring0), s = orgSet(ring, set); orgPublished(ring0); if (!s.prev.length) return ring0;
+  if (!man || !was || !wasPin || ![loadOld, load, loadCopy].every(f => typeof f === 'function')) orgErr('no_proof');
+  await orgManifestVerify(man, ring0, set, null).catch(e => { if (e.message !== 'old_set') throw e; }); orgManShape(was);
+  const hash = await orgManHash(was);
+  if (man.by !== me.id || was.firm !== ring.firm || was.set !== set || !s.prev.some(p => p.gen === was.gen) || hash !== wasPin.hash || man.prev !== hash || man.ver !== was.ver + 1) orgErr('bad_proof');
+  const ids = Object.keys(man.parts); if (Object.keys(was.parts).some(p => !orgHas(man.parts, p))) orgErr('part_lost'); if (ids.length !== Object.keys(was.parts).length) orgErr('bad_proof');
+  try { if (await orgHash(orgRingBody(JSON.parse(await loadCopy('#ring')))) !== base || await orgManHash(JSON.parse(await loadCopy('#man'))) !== await orgManHash(man)) orgErr('x'); } catch (e) { orgErr('copy_bad'); }
+  const key = await orgKeyOf(ring, set, me), keyOld = await orgKeyOf(ring, set, me, was.gen);
+  const get = async (f, p, sum, k) => { const t = await f(p); if (typeof t !== 'string' || await orgHash(t) !== sum) orgErr('part_bad'); try { return orgStable(await orgSetDecrypt(JSON.parse(t), k, p)); } catch (e) { return orgErr('part_bad'); } };
+  for (const p of ids) { const now = await get(load, p, man.parts[p], key); await get(loadCopy, p, man.parts[p], key); if (await get(loadOld, p, was.parts[p], keyOld) !== now) orgErr('content_diff'); }
+  s.prev = [];
+  return orgTrust(ring, base);
+}
+// ── смена руководителя: билет подписывает прежний (by = chief) или запасная личность (by = rec); принимает новый на своём устройстве ──
+const orgHandText = (firm, n, h) => orgCanon(['crm-org-hand', 2, firm, n, h.by, h.at, h.rev, h.id, h.who, h.fresh, h.pub]);
+// fresh — { req, who, print }: потеряно единственное устройство — запасной ключ назначает новое, которого в связке ещё нет
+async function orgHandTicket(ring, toId, signer, fresh) {
+  const at = orgPublished(ring), by = signer.id === ORG_REC ? 'rec' : 'chief';
+  if (by === 'rec') { if (!orgSame(signer.pub, ring.rec)) orgErr('wrong_rec'); } else orgMustChief(ring, signer);
+  let who, pub;
+  if (fresh) { if (by !== 'rec' || fresh.req.id !== toId) orgErr('bad_hand'); pub = await orgJoinCheck(ring, fresh.req, fresh.who, fresh.print); who = fresh.who; }
+  else { if (!orgHas(ring.members, toId) || toId === ring.chief || ring.members[toId].role === 'head') orgErr('no_member'); who = ring.members[toId].who; pub = orgCopy(ring.members[toId].pub); }
+  const h = { by, at, rev: ring.rev, id: toId, who, fresh: !!fresh, pub }; h.sign = await orgSignText(orgHandText(ring.firm, ring.hand.length, h), signer);
+  return h;
+}
+async function orgHandAccept(ring0, h, me, rec) {
+  const base = orgPublished(ring0); if (!h || h.id !== me.id || h.at !== base || h.rev !== ring0.rev || !orgSame(h.pub, me.pub) || orgHas(ring0.members, me.id) === h.fresh) orgErr('bad_hand');
+  if (!h.fresh && (!orgSame(ring0.members[me.id].pub, me.pub) || ring0.members[me.id].who !== h.who)) orgErr('bad_hand'); if (h.fresh && h.by !== 'rec') orgErr('bad_hand');
+  const old = ring0.chief, byPub = h.by === 'rec' ? ring0.rec : h.by === 'chief' ? ring0.members[old].pub : orgErr('bad_hand');
+  if (!await orgSignOk(orgHandText(ring0.firm, ring0.hand.length, h), h.sign, byPub)) orgErr('bad_hand');
+  const ring = orgCopy(ring0);
+  if (h.by === 'rec') { if (!rec || rec.id !== ORG_REC || !orgSame(rec.pub, ring0.rec)) orgErr('wrong_rec'); }
+  // обычная передача: преемник — ведущий, незавершённых замен нет (прежние ключи только у прежнего руководителя)
+  else { if (ring.members[me.id].role !== 'lead') orgErr('need_lead'); if (Object.values(ring.sets).some(s => s.prev.length)) orgErr('rotate_pending'); }
+  if (h.fresh) ring.members[me.id] = { who: h.who, role: 'lead', pub: orgPubStrict(h.pub) };
+  ring.hand.push(orgCopy(h)); ring.chief = me.id;
+  const oldWho = ring.members[old].who;
+  Object.values(ring.members).forEach(m => { if (m.who === ring.members[me.id].who) m.role = 'lead'; }); ring.members[me.id].role = 'chief';
+  if (h.by === 'rec') {
+    // прежнее устройство руководителя считается потерянным: исключается, ключи всех наборов заменяются; его наборы — новому, если других устройств нет
+    delete ring.members[old]; ring.gone.push('d:' + old);
+    if (!Object.values(ring.members).some(m => m.who === oldWho)) for (const s of Object.values(ring.sets)) { if (s.owner === oldWho) s.owner = h.who; s.share = s.share.filter(w => w !== oldWho && w !== s.owner); }
+    for (const set of Object.keys(ring.sets)) await orgTurn(ring, set, rec);
+    return orgTrust(ring, base);
+  }
+  ring.members[old].role = 'lead';
+  return orgTrust(await orgFit(ring0, ring, me, me), base);
+}
+// ── подпись и проверка связки ──
+function orgRingBody(ring) { const b = orgCopy(ring); delete b.sign; return orgCanon(b); }
+async function orgRingSign(ring0, me) {
+  const base = orgMustChief(ring0, me), ring = orgCopy(ring0); delete ring.sign;
+  if (ring.rev > 0) ring.hist.push(base); ring.rev += 1;
+  const body = orgRingBody(ring); ring.sign = await orgSignText(body, me);
+  return orgTrustPub(ring, await orgHash(body));
+}
+// отметка свежести: руководитель подтверждает, что связка последняя. Нет отметки не старше days дней — правки остаются на устройстве, не отправляются
+const orgFreshText = f => orgCanon(['crm-org-fresh', 1, f.firm, f.rev, f.hash, f.at]);
+async function orgFreshSign(ring, me, now) { const hash = orgPublished(ring); orgMustChief(ring, me); const f = { firm: ring.firm, rev: ring.rev, hash, at: now }; f.sign = await orgSignText(orgFreshText(f), me); return f; }
+async function orgFreshOk(f, ring, now, days) {
+  const hash = orgPublished(ring); if (!f || f.firm !== ring.firm || f.rev !== ring.rev || f.hash !== hash || !Number.isSafeInteger(f.at) || f.at > now + 864e5 || now - f.at > days * 864e5) return false;
+  return orgSignOk(orgFreshText(f), f.sign, ring.members[ring.chief].pub);
+}
+const orgHandHash = list => orgHash(orgCanon(list));
+// первое подключение: print — нынешний код состояния, который руководитель прочитал со своего экрана; с сервера он не берётся
+async function orgPinNew(raw, print) {
+  orgRingShape(raw); const ring = orgCopy(raw), pub = orgPubStrict(ring.members[ring.chief].pub);
+  if (orgPlain(print) !== orgPlain(await orgHeadPrint(ring))) orgErr('bad_print');
+  if (!await orgSignOk(orgRingBody(ring), ring.sign, pub)) orgErr('bad_sign');
+  return { firm: ring.firm, pub, rec: orgPubStrict(ring.rec), rev: ring.rev, hash: await orgHash(orgRingBody(ring)), hand: ring.hand.length, handHash: await orgHandHash(ring.hand) };
+}
+function orgRingShape(ring) {
+  if (!ring || ring._fmt !== ORG_FMT || ring.v !== ORG_V || !ring.members || !ring.sets || !Array.isArray(ring.hist) || !Array.isArray(ring.hand) || !Array.isArray(ring.gone) || ring.hist.length > 200000 || ring.hand.length > 1000 || Object.keys(ring.members).length > 2000 || !orgHas(ring.sets, ORG_COMMON) || typeof ring.sign !== 'string' || !Number.isSafeInteger(ring.rev) || ring.rev < 1 || ring.hist.length !== ring.rev - 1) orgErr('badformat');
+  orgPubStrict(ring.rec);
+  for (const id of Object.keys(ring.members)) { orgId(id); const m = ring.members[id]; orgId(m.who); orgPubStrict(m.pub); if (!ORG_ROLES.includes(m.role) || (m.role === 'chief') !== (id === ring.chief)) orgErr('badformat'); }
+  if (!orgHas(ring.members, ring.chief)) orgErr('badformat');
+  for (const id of Object.keys(ring.sets)) { orgId(id); const s = ring.sets[id]; if (!Array.isArray(s.share) || !Array.isArray(s.prev) || !Number.isSafeInteger(s.gen) || s.gen < 1 || !s.wraps || typeof s.owner !== 'string' || !s.reset || ![s.reset.n, s.reset.ver].every(x => Number.isSafeInteger(x) && x >= 0) || typeof s.reset.hash !== 'string') orgErr('badformat'); }
+  orgOwnShape(ring);
+}
+// pin — { firm, pub, rec, rev, hash, hand, handHash } — хранится на устройстве. Ответ: { ring — связка, которую можно читать и менять, pin — новый }
+async function orgRingVerify(raw, pin) {
+  orgRingShape(raw); if (!pin || !pin.pub || !pin.rec || !pin.firm) orgErr('no_pin');
+  const ring = orgCopy(raw); if (ring.firm !== pin.firm || !orgSame(ring.rec, pin.rec)) orgErr('wrong_firm');
+  // сменился руководитель: каждый билет после закреплённого подписан предыдущим руководителем или запасной личностью
+  let pub = pin.pub; if (ring.hand.length < pin.hand) orgErr('old_ring');
+  if (await orgHandHash(ring.hand.slice(0, pin.hand)) !== pin.handHash) orgErr('bad_hand');
+  // билет выдан после закреплённой связки и на этой самой ветви; последний — нынешнему руководителю
+  let from = pin.rev; for (const h of ring.hand.slice(pin.hand)) { if (!h || !Number.isSafeInteger(h.rev) || h.rev < from || h.rev >= ring.rev || ring.hist[h.rev - 1] !== h.at) orgErr('bad_hand'); from = h.rev + 1; }
+  if (ring.hand.length && ring.hand[ring.hand.length - 1].id !== ring.chief) orgErr('bad_hand');
+  for (let n = pin.hand; n < ring.hand.length; n++) { const h = ring.hand[n]; if (!h || !await orgSignOk(orgHandText(ring.firm, n, h), h.sign, h.by === 'rec' ? pin.rec : h.by === 'chief' ? pub : orgErr('bad_hand'))) orgErr('bad_hand'); pub = orgPubStrict(h.pub); }
+  if (!orgSame(ring.members[ring.chief].pub, pub)) orgErr('wrong_chief');
+  const body = orgRingBody(ring); if (!await orgSignOk(body, ring.sign, pub)) orgErr('bad_sign');
+  const hash = await orgHash(body);
+  if (ring.rev < pin.rev) orgErr('old_ring');
+  if (pin.rev > 0 && (ring.rev === pin.rev ? hash : ring.hist[pin.rev - 1]) !== pin.hash) orgErr('fork_ring');
+  return { ring: orgTrustPub(ring, hash), pin: { firm: ring.firm, pub, rec: pin.rec, rev: ring.rev, hash, hand: ring.hand.length, handHash: await orgHandHash(ring.hand) } };
+}
+// ═══ core/orgreq.js — O-265, этап Д: подписанные запросы к серверу «Юрфирмы» и переключение на наборы (O265_redakciya3.md, разделы 7 и 8) ═══
+// В СБОРКУ НЕ ВХОДИТ до внешней проверки. Загружается после core/orgkeys.js. Этот же файл входит в сервер 208 (server/make_v208.py): текст под подписью один.
+// Отдельного секрета устройства нет: запрос подписан ключом устройства, сервер сверяет подпись с открытым ключом из связки. Исключили из связки — доступа нет.
+const ORG_REQ_MS = 15 * 60000;
+// p — строка JSON с данными запроса: подписывается ровно то, что уйдёт
+const orgReqText = async r => orgCanon(['crm-org-req', 1, r.firm, r.op, r.id, r.at, await orgHash(r.p)]);
+async function orgReqNew(firm, op, data, me, now) { const r = { firm, op, id: me.id, at: now, p: JSON.stringify(data || {}) }; r.sign = await orgSignText(await orgReqText(r), me); return r; }
+function orgReqShape(r) { if (!r || ![r.firm, r.op, r.id, r.p, r.sign].every(x => typeof x === 'string') || !Number.isSafeInteger(r.at)) orgErr('badformat'); }
+async function orgReqOk(r, pub) { return orgSignOk(await orgReqText(r), r.sign, pub); }
+// переключение с общей базы на наборы: подписывает руководитель; ring — хеш связки, mans — хеши манифестов всех наборов, db — номер последней общей базы
+const orgEpochText = e => orgCanon(['crm-org-epoch', 1, e.firm, e.epoch, e.ring, e.mans, e.db, e.at]);
+async function orgEpochSign(ring, mans, dbVer, me, now) {
+  const hash = orgPublished(ring); orgMustChief(ring, me);
+  const e = { firm: ring.firm, epoch: 1, ring: hash, mans: orgCopy(mans), db: dbVer, at: now }; e.sign = await orgSignText(orgEpochText(e), me);
+  return e;
+}
+async function orgEpochOk(e, ring) {
+  const hash = orgPublished(ring); if (!e || typeof e !== 'object' || Object.keys(e).sort().join() !== 'at,db,epoch,firm,mans,ring,sign' || e.firm !== ring.firm || e.epoch !== 1 || e.ring !== hash || !e.mans || typeof e.mans !== 'object') return false;
+  try { return await orgSignOk(orgEpochText(e), e.sign, ring.members[ring.chief].pub); } catch (x) { return false; }
+}
+
+  return { orgRingShape, orgRingBody, orgRingVerify, orgHash, orgHandHash, orgTrustPub, orgHas, orgReads, orgMayWrite, orgManShape, orgManHash, orgManifestVerify, orgFreshOk, orgReqShape, orgReqOk, orgEpochOk, orgPubStrict, ORG_REC, ORG_REQ_MS };
+})();
+const ORG_SHA_RE = /^[0-9a-f]{64}$/, ORG_INLINE = 2400000, ORG_JSON = 'application/json; charset=utf-8';
+const orgRoot = () => 'org-' + storeId() + '/';
+const orgFail = code => { const e = new Error(code); e.org = true; throw e; };
+async function orgRead(key) { const r = await s3Get(key); if (r.status === 404) return null; if (!r.ok) orgFail('s3 ' + r.status); return r.text(); }
+async function orgReadJson(key) { const t = await orgRead(key); return t === null ? null : JSON.parse(t); }
+async function orgWrite(key, text, type) { const r = await s3Put(key, text, type || ORG_JSON); if (!r.ok) orgFail('s3 ' + r.status); }
+// создать, только если такого нет: false — уже есть. Хранилище без условной записи не годится
+async function orgCreate(key, text, type) {
+  const r = await s3PutIf(key, text, type || ORG_JSON, { 'If-None-Match': '*' });
+  if (r.ok) return true; if (condFailed(r)) return false;
+  return orgFail(condUnsupported(r) ? 'no_cond' : 's3 ' + r.status);
+}
+// последний номер: подсказка head и проверка следующих — подсказка могла не записаться
+async function orgHead(pfx) {
+  let n = Number(await orgRead(pfx + 'head') || 0); if (!Number.isSafeInteger(n) || n < 0) n = 0;
+  const from = n; let cur = n ? await orgRead(pfx + n + '.json') : null;
+  if (n && cur === null) { n = 0; }
+  for (;;) { const t = await orgRead(pfx + (n + 1) + '.json'); if (t === null) break; n++; cur = t; }
+  if (n !== from) await s3Put(pfx + 'head', String(n), 'text/plain').catch(() => {});
+  return { n, obj: cur === null ? null : JSON.parse(cur) };
+}
+async function orgAppend(pfx, n, obj) { if (!await orgCreate(pfx + n + '.json', JSON.stringify(obj))) orgFail('conflict'); await s3Put(pfx + 'head', String(n), 'text/plain').catch(() => {}); }
+async function orgState() {
+  const r = await s3Get(orgRoot() + 'state.json'); if (r.status === 404) return { st: null, etag: '' }; if (!r.ok) orgFail('s3 ' + r.status);
+  return { st: JSON.parse(await r.text()), etag: r.headers && r.headers.get ? r.headers.get('etag') || '' : '' };
+}
+async function orgStateSave(st, etag) {
+  const r = await s3PutIf(orgRoot() + 'state.json', JSON.stringify(st), ORG_JSON, etag ? { 'If-Match': etag } : { 'If-None-Match': '*' });
+  if (!r.ok) orgFail(condFailed(r) ? 'conflict' : condUnsupported(r) ? 'no_cond' : 's3 ' + r.status);
+}
+// общая база: при разделении и в режиме «Юрфирма» записи в неё нет. Состояние не прочиталось — тоже нет: лучше отложить отправку, чем разойтись с наборами.
+// Лента и напоминания старой программы закрываются только при переключении: до него ими пользуются
+const ORG_DB_WRITE = ['dbput', 'snapput', 'snapcommit', 'blobput', 'blobdel'], ORG_OLD_WRITE = ['ics', 'remindput', 'casepub', 'bookpub'];
+async function orgGate(body) {
+  const a = String(body.action), dbw = ORG_DB_WRITE.includes(a); if (!dbw && !ORG_OLD_WRITE.includes(a)) return null;
+  if (!process.env.BUCKET || !process.env.S3_KEY_ID || !process.env.S3_SECRET) return null;
+  let st; try { st = (await orgState()).st; } catch (e) { return { ok: false, error: 'состояние «Юрфирмы» не прочитано — запись отложена, повторите' }; }
+  if (!st || st.stage === 'prep' || (st.stage === 'stop' && !dbw)) return null;
+  // лента, напоминания, страницы для доверителей в режиме «Юрфирма» — у руководителя: его программа называет фирму
+  if (st.stage === 'on' && !dbw && body.orgFirm === st.firm) return null;
+  return st.stage === 'stop' ? { ok: false, error: 'org_split', note: 'идёт разделение базы на наборы «Юрфирмы» — запись общей базы остановлена' }
+    : { ok: false, error: 'org_epoch', note: 'база разделена на наборы «Юрфирмы» — общая база больше не принимается, обновите программу' };
+}
+const orgTrusted = async raw => ORG.orgTrustPub(raw, await ORG.orgHash(ORG.orgRingBody(raw)));
+async function orgRun(body) {
+  try { needStorage(); return await orgDo(body); }
+  catch (e) { const m = String(e && e.message || e); return { ok: false, error: m, now: Date.now() }; }
+}
+async function orgDo(body) {
+  const r = body.req; ORG.orgReqShape(r);
+  if (Math.abs(Date.now() - r.at) > ORG.ORG_REQ_MS) orgFail('clock');
+  let p; try { p = JSON.parse(r.p); } catch (e) { orgFail('badformat'); } if (!p || typeof p !== 'object') orgFail('badformat');
+  if (!/^[0-9a-f]{32}$/.test(r.firm)) orgFail('badformat');
+  const { st, etag } = await orgState(), root = orgRoot() + r.firm + '/', rp = root + 'ring/';
+  // ── создание: связка с руководителем, код сервера и подпись этого руководителя ──
+  if (r.op === 'init') {
+    if (!secretOk(body.secret)) orgFail('auth'); ORG.orgRingShape(p.ring); if (p.ring.firm !== r.firm || p.ring.rev !== 1 || p.ring.chief !== r.id) orgFail('badformat');
+    const pub = p.ring.members[r.id].pub; if (!await ORG.orgReqOk(r, pub)) orgFail('bad_sign');
+    await ORG.orgRingVerify(p.ring, { firm: r.firm, pub, rec: p.ring.rec, rev: 0, hash: '', hand: 0, handHash: await ORG.orgHandHash([]) });
+    if (st && st.firm !== r.firm) orgFail('firm_exists');
+    const cur = await orgRead(rp + '1.json'); // ответ потерян — повтор той же связки безвреден
+    if (cur === null) await orgAppend(rp, 1, p.ring); else if (ORG.orgRingBody(JSON.parse(cur)) !== ORG.orgRingBody(p.ring)) orgFail('conflict');
+    if (!st) await orgStateSave({ firm: r.firm, stage: 'prep', at: Date.now() }, '');
+    return { ok: true, stage: st ? st.stage : 'prep' };
+  }
+  if (!st || st.firm !== r.firm) orgFail('no_firm');
+  const head = await orgHead(rp); if (!head.obj) orgFail('no_firm');
+  const ring = await orgTrusted(head.obj), hash = await ORG.orgHash(ORG.orgRingBody(ring));
+  // ── новая связка: правила — orgRingVerify от нынешней; подписывает руководитель новой связки (он же — при аварийной смене билетом запасного ключа) ──
+  if (r.op === 'setRing') {
+    const next = p.ring; ORG.orgRingShape(next); if (next.chief !== r.id) orgFail('not_chief');
+    if (p.was !== hash) orgFail('conflict'); if (next.rev !== ring.rev + 1) orgFail('conflict');
+    const v = await ORG.orgRingVerify(next, { firm: ring.firm, pub: ring.members[ring.chief].pub, rec: ring.rec, rev: ring.rev, hash, hand: ring.hand.length, handHash: await ORG.orgHandHash(ring.hand) });
+    if (!await ORG.orgReqOk(r, v.ring.members[r.id].pub)) orgFail('bad_sign');
+    const left = Object.keys(ring.members).filter(id => !ORG.orgHas(next.members, id));
+    for (const id of left) await orgWrite(root + 'gone/' + id + '.json', JSON.stringify(ring.members[id].pub));
+    await orgAppend(rp, next.rev, next);
+    // ушёл сотрудник целиком — его лента календаря закрыта
+    const still = new Set(Object.values(next.members).map(m => m.who)); for (const who of new Set(left.map(id => ring.members[id].who))) if (!still.has(who)) await orgCalOff(root, who).catch(e => console.log('org cal: ' + scrub(e && e.message)));
+    return { ok: true };
+  }
+  // ── кто спрашивает ──
+  const member = ORG.orgHas(ring.members, r.id) ? ring.members[r.id] : null, rec = r.id === ORG.ORG_REC;
+  let pub = member ? member.pub : rec ? ring.rec : null, gone = false;
+  if (!pub && /^[0-9A-Za-zА-Яа-яЁё][0-9A-Za-zА-Яа-яЁё._-]{0,63}$/.test(r.id) && ring.gone.includes('d:' + r.id)) { pub = await orgReadJson(root + 'gone/' + r.id + '.json'); gone = !!pub; }
+  if (!pub) orgFail('no_member'); if (!await ORG.orgReqOk(r, pub)) orgFail('bad_sign');
+  if (r.op === 'ring') return { ok: true, ring, stage: st.stage, epoch: st.epoch || null };
+  if (gone) orgFail('no_member');
+  const chief = r.id === ring.chief, mustChief = () => chief || orgFail('not_chief');
+  if (r.op === 'fresh') return { ok: true, fresh: await orgReadJson(root + 'fresh.json') };
+  // связка переключения — любому участнику: по ней устройство сверяет, кто его подписал
+  if (r.op === 'oldRing') { if (!chief && !rec && !(st.stage === 'on' && p.rev === st.rev)) orgFail('not_chief'); if (!Number.isSafeInteger(p.rev) || p.rev < 1 || p.rev > ring.rev) orgFail('badformat'); return { ok: true, ring: await orgReadJson(rp + p.rev + '.json') }; }
+  if (r.op === 'setFresh') {
+    mustChief(); if (!await ORG.orgFreshOk(p.fresh, ring, Date.now(), 1)) orgFail('bad_sign');
+    const was = await orgReadJson(root + 'fresh.json'); if (was && was.rev === p.fresh.rev && was.at >= p.fresh.at) return { ok: true };
+    await orgWrite(root + 'fresh.json', JSON.stringify(p.fresh)); return { ok: true };
+  }
+  // ── разделение базы ──
+  if (r.op === 'stage') {
+    mustChief(); if (!['prep', 'stop'].includes(p.stage)) orgFail('badformat'); if (st.stage === 'on') orgFail('org_epoch');
+    if (p.stage === 'stop') {
+      // запись, начатая до остановки, заканчивается раньше: замок общей базы — тот же, что у неё
+      const lock = await lockAcquire(); if (!lock.ok) orgFail('busy');
+      try { if (st.stage !== 'stop') await orgStateSave({ firm: st.firm, stage: 'stop', at: Date.now() }, etag); const v = await dbVer(); if (!v.ok) orgFail(v.error); return { ok: true, stage: 'stop', db: v.ver }; } finally { await lockRelease(lock); }
+    }
+    if (st.stage !== 'prep') await orgStateSave({ firm: st.firm, stage: 'prep', at: Date.now() }, etag);
+    return { ok: true, stage: 'prep' };
+  }
+  if (r.op === 'epoch') {
+    mustChief(); if (st.stage === 'on') { if (st.epoch && st.epoch.sign === p.epoch.sign) return { ok: true }; orgFail('org_epoch'); }
+    if (st.stage !== 'stop') orgFail('not_stopped');
+    if (!await ORG.orgEpochOk(p.epoch, ring)) orgFail('bad_sign');
+    const v = await dbVer(); if (!v.ok) orgFail(v.error); if (v.ver !== p.epoch.db) orgFail('db_changed');
+    for (const s of Object.keys(ring.sets)) { const m = (await orgHead(root + 'set/' + s + '/')).obj; if ((m ? await ORG.orgManHash(m) : '') !== (p.epoch.mans[s] || '')) orgFail('set_changed'); }
+    await orgStateSave({ firm: st.firm, stage: 'on', at: Date.now(), rev: ring.rev, epoch: p.epoch }, etag); return { ok: true };
+  }
+  // до переключения фирму можно отменить: общая база снова открыта; наборы остаются лежать зашифрованными
+  if (r.op === 'cancel') {
+    mustChief(); if (!secretOk(body.secret)) orgFail('auth'); if (st.stage === 'on') orgFail('org_epoch');
+    const d = await s3Delete(orgRoot() + 'state.json'); if (!d.ok && d.status !== 404) orgFail('s3 ' + d.status); return { ok: true };
+  }
+  // ── календарь и почта без кода сервера ──
+  if (r.op === 'track') { if (!member) orgFail('no_member'); await cfgLoad(); return trackBarcodes(Array.isArray(p.barcodes) ? p.barcodes.slice(0, 100) : []); }
+  if (r.op === 'ics') return orgCal(root, member || orgFail('no_member'), p.ics);
+  if (r.op === 'icsOff') { const who = chief && p.who ? String(p.who) : (member || orgFail('no_member')).who; await orgCalOff(root, who); return { ok: true }; }
+  // ── наборы ──
+  const set = p.set; if (typeof set !== 'string' || !ORG.orgHas(ring.sets, set)) orgFail('no_set');
+  const sp = root + 'set/' + set + '/', reads = rec || (member && ORG.orgReads(ring, set, r.id)), writes = member && ORG.orgMayWrite(ring, set, r.id);
+  if (!reads) orgFail('no_access');
+  if (r.op === 'man') return orgFit({ ok: true, man: (await orgHead(sp)).obj });
+  if (r.op === 'chain') {
+    if (![p.from, p.to].every(x => Number.isSafeInteger(x) && x >= 0)) orgFail('badformat');
+    const list = []; let size = 0;
+    for (let v = p.from + 1; v < p.to && list.length < 200; v++) { const t = await orgRead(sp + v + '.json'); if (t === null) break; size += Buffer.byteLength(t); if (list.length && size > ORG_INLINE) break; list.push(JSON.parse(t)); }
+    return { ok: true, list };
+  }
+  if (['get', 'put', 'putUrl', 'putDone'].includes(r.op) && !ORG_SHA_RE.test(String(p.sum))) orgFail('badformat');
+  const pk = sp + 'p/' + p.sum;
+  if (r.op === 'get') {
+    const h = await s3Head(pk); if (h.status === 404) return { ok: true, text: null }; if (!h.ok) orgFail('s3 ' + h.status);
+    if (Number(h.headers.get('content-length')) > ORG_INLINE) { const c = await ensureCors(); if (!c.ok) return c; return { ok: true, url: presign('GET', pk, 3600) }; }
+    return { ok: true, text: await orgRead(pk) };
+  }
+  if (!writes) orgFail('no_write');
+  if (r.op === 'put') {
+    if (typeof p.text !== 'string' || await ORG.orgHash(p.text) !== p.sum) orgFail('part_bad');
+    await orgCreate(pk, p.text, 'text/plain; charset=utf-8'); return { ok: true };
+  }
+  // большой файл — по ссылке во временное имя; готовая часть под своим хешем не перезаписывается
+  if (r.op === 'putUrl') {
+    const h = await s3Head(pk); if (h.ok) return { ok: true, have: true };
+    const c = await ensureCors(); if (!c.ok) return c;
+    const token = crypto.randomBytes(16).toString('hex'); return { ok: true, token, url: presign('PUT', sp + 'tmp/' + token, 3600) };
+  }
+  if (r.op === 'putDone') {
+    if (!SNAP_TOKEN_RE.test(String(p.token))) orgFail('badformat');
+    const tmp = sp + 'tmp/' + p.token, h = await s3Head(tmp), done = await s3Head(pk);
+    if (done.ok) { await s3Delete(tmp).catch(() => {}); return { ok: true }; }
+    if (h.status === 404) orgFail('not_uploaded'); if (!h.ok) orgFail('s3 ' + h.status);
+    const size = Number(h.headers.get('content-length')); if (size > SNAP_MAX) orgFail('part_big');
+    if (size <= SHA_MAX && await ORG.orgHash(await orgRead(tmp) || '') !== p.sum) { await s3Delete(tmp).catch(() => {}); orgFail('part_bad'); }
+    const c = await s3Copy(tmp, pk); if (!c.ok) orgFail('s3 ' + c.status); await s3Delete(tmp).catch(() => {}); return { ok: true };
+  }
+  if (r.op === 'setMan') {
+    const m = p.man; ORG.orgManShape(m); if (m.by !== r.id) orgFail('no_write');
+    const cur = await orgHead(sp), was = cur.obj ? await ORG.orgManHash(cur.obj) : ''; if (p.was !== was || m.ver !== cur.n + 1) orgFail('conflict');
+    await ORG.orgManifestVerify(m, ring, set, cur.obj ? { ver: cur.n, hash: was, n: ring.sets[set].reset.n } : null);
+    const had = cur.obj ? cur.obj.parts : {}, need = Object.keys(m.parts).filter(x => had[x] !== m.parts[x]).map(x => m.parts[x]);
+    for (let i = 0; i < need.length; i += 16) for (const h of await Promise.all(need.slice(i, i + 16).map(s => s3Head(sp + 'p/' + s)))) if (!h.ok) orgFail(h.status === 404 ? 'part_lost' : 's3 ' + h.status);
+    // связку могли сменить, пока шла проверка: отозванному не дать дописать последним
+    if ((await orgHead(rp)).n !== ring.rev) orgFail('old_ring');
+    await orgAppend(sp, m.ver, m); return { ok: true };
+  }
+  if (r.op === 'del') {
+    mustChief(); const cur = (await orgHead(sp)).obj, live = new Set(cur ? Object.values(cur.parts) : []), sums = Array.isArray(p.sums) ? p.sums.filter(s => ORG_SHA_RE.test(String(s))).slice(0, 500) : [];
+    let n = 0; for (const s of sums) if (!live.has(s)) { const d = await s3Delete(sp + 'p/' + s); if (d.ok || d.status === 404) n++; } return { ok: true, n };
+  }
+  return orgFail('unknown_op');
+}
+function orgFit(x) { return jsonBytes(x) > 3500000 ? { ok: false, error: 'man_big' } : x; }
+// ── лента календаря: у каждого сотрудника своя метка; имя файла — как у прежней ленты (cal-<метка>.ics), его отдаёт тот же адрес ──
+const orgCalKey = (root, who) => root + 'cal/' + who + '.json';
+async function orgCal(root, m, ics) {
+  if (typeof ics !== 'string' || !ics.startsWith('BEGIN:VCALENDAR')) return { ok: false, error: 'bad_ics' };
+  if (ics.length > 400000) return { ok: false, error: 'ics_too_big' };
+  let c = await orgReadJson(orgCalKey(root, m.who));
+  if (!c) { c = { token: crypto.randomBytes(20).toString('hex') }; if (!await orgCreate(orgCalKey(root, m.who), JSON.stringify(c))) c = await orgReadJson(orgCalKey(root, m.who)); }
+  await orgWrite('cal-' + c.token + '.ics', ics, 'text/calendar; charset=utf-8'); return { ok: true, token: c.token };
+}
+// закрыть ленту: сначала файл, потом метка — при сбое повтор найдёт, что удалять
+async function orgCalOff(root, who) {
+  const c = await orgReadJson(orgCalKey(root, who)); if (!c) return;
+  for (const k of ['cal-' + c.token + '.ics', orgCalKey(root, who)]) { const d = await s3Delete(k); if (!d.ok && d.status !== 404) orgFail('s3 ' + d.status); }
 }
 
 // Экспорт внутренностей для автотестов (на работу функции не влияет)
