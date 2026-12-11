@@ -10,8 +10,8 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Санегор">
 <link rel="manifest" id="manifest-placeholder">
-<meta name="build" content="11.12.2026 02:18 · 396c4b2">
-<meta name="build-no" content="375">
+<meta name="build" content="11.12.2026 04:19 · a6b4ba4">
+<meta name="build-no" content="376">
 <meta name="theme-color" content="#172c48">
 <title>Санегор</title>
 <style>
@@ -26066,13 +26066,17 @@ const STATE_FEE = {
 };
 // решения Банка России о ключевой ставке после последней записи встроенной таблицы (27.10.2025 — 16,5 %); источник — cbr.ru/hd_base/KeyRate
 const KEY_RATES_CBR = [['2025-12-22', 16], ['2026-02-16', 15.5], ['2026-03-23', 15], ['2026-04-27', 14.5], ['2026-06-22', 14.25], ['2026-07-27', 14]];
-const KEY_RATES_CHECKED = '2026-10-04';
+// ставки до первой записи встроенной таблицы (19.09.2022), с 01.08.2016 — с этого дня ст. 395 считается по ключевой ставке; cbr.ru, 11.12.2026 (O-287)
+const KEY_RATES_OLD = [['2016-08-01', 10.5], ['2016-09-19', 10], ['2017-03-27', 9.75], ['2017-05-02', 9.25], ['2017-06-19', 9], ['2017-09-18', 8.5], ['2017-10-30', 8.25], ['2017-12-18', 7.75], ['2018-02-12', 7.5], ['2018-03-26', 7.25], ['2018-09-17', 7.5], ['2018-12-17', 7.75], ['2019-06-17', 7.5], ['2019-07-29', 7.25], ['2019-09-09', 7], ['2019-10-28', 6.5], ['2019-12-16', 6.25], ['2020-02-10', 6], ['2020-04-27', 5.5], ['2020-06-22', 4.5], ['2020-07-27', 4.25], ['2021-03-22', 4.5], ['2021-04-26', 5], ['2021-06-15', 5.5], ['2021-07-26', 6.5], ['2021-09-13', 6.75], ['2021-10-25', 7.5], ['2021-12-20', 8.5], ['2022-02-14', 9.5], ['2022-02-28', 20], ['2022-04-11', 17], ['2022-05-04', 14], ['2022-05-27', 11], ['2022-06-14', 9.5], ['2022-07-25', 8]];
+const KEY_RATES_CHECKED = '2026-12-11';
 function calcKeyRates() {
   const own = (typeof KEY_RATES !== 'undefined' && Array.isArray(KEY_RATES) ? KEY_RATES : []).slice().sort((a, b) => a.from.localeCompare(b.from));
   // сборка 222 (Д-32): после последней записи справочника добавляются и решения встроенной таблицы (справочник, сохранённый до лета 2025,
   // получал только решения с 22.12.2025 — без решений 2025 года); записи справочника не затираются
   const last = own.length ? own[own.length - 1].from : '', seed = typeof KEY_RATES_SEED !== 'undefined' && Array.isArray(KEY_RATES_SEED) ? KEY_RATES_SEED : [], seen = new Set();
-  return own.concat(seed.concat(KEY_RATES_CBR).filter(([from]) => from > last && !seen.has(from) && (seen.add(from) || true)).sort((a, b) => a[0].localeCompare(b[0])).map(([from, rate]) => ({ from, rate, cbr: true })));
+  // прежние ставки — только когда справочник начинается не позже 19.09.2022: иначе между ними остался бы разрыв с чужой ставкой
+  const old = typeof KEY_RATES_OLD !== 'undefined' && own.length && own[0].from <= '2022-09-19' ? KEY_RATES_OLD.filter(([from]) => from < own[0].from).map(([from, rate]) => ({ from, rate, cbr: true })) : [];
+  return old.concat(own, seed.concat(KEY_RATES_CBR).filter(([from]) => from > last && !seen.has(from) && (seen.add(from) || true)).sort((a, b) => a[0].localeCompare(b[0])).map(([from, rate]) => ({ from, rate, cbr: true })));
 }
 const clcDaysInYear = y => (y % 4 === 0 && y % 100 !== 0) || y % 400 === 0 ? 366 : 365;
 const clcDays = (a, b) => Math.round((parseLocalDate(b) - parseLocalDate(a)) / 864e5) + 1;
@@ -26082,20 +26086,30 @@ const fmtNum = n => new Intl.NumberFormat('ru-RU').format(Math.round(Number(n) |
 // суммы с копейками — всегда два знака: «1 486,30 ₽» (в прежней программе было «1 486,3»)
 const calcRubText = n => Number(n || 0).toLocaleString('ru-RU', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 // проценты по ст. 395 ГК: по периодам действия ставки, в долях от числа дней в году (п. 39 ПП ВС № 7 от 24.03.2016) — как calc395 v223
-function calc395(sum, from, to, rates) {
+// сборка 376 (O-287): opt.pays — частичные оплаты [{ date, sum }]: день оплаты входит в период (п. 48 ПП ВС № 7 от 24.03.2016), долг меньше со
+// следующего дня; оплата — в основной долг (п. 49 там же: проценты по ст. 395 погашаются после него). opt.excl — периоды без начисления (мораторий)
+function calc395(sum, from, to, rates, opt) {
   // сборка 363 (аудит 361): ставка с несуществующей датой («00.09.2026») не участвует — расчёт на ней зацикливался
   rates = (rates || calcKeyRates()).filter(r => r && addDaysLocalISO(r.from, 0) === r.from).sort((a, b) => a.from.localeCompare(b.from));
   const rows = []; let total = 0;
   if (!(sum > 0) || !from || !to || to < from) return { rows, total };
+  const pays = ((opt && opt.pays) || []).filter(p => p && p.date && p.sum > 0), excl = ((opt && opt.excl) || []).filter(x => x && x.from && x.to && x.from <= x.to);
+  const debtOn = iso => clcRub(sum - pays.filter(p => p.date < iso).reduce((a, p) => a + p.sum, 0));
   let cur = from;
   while (cur <= to) {
-    const y = cur.slice(0, 4), rate = rates.filter(r => r.from <= cur).pop(), nextRate = rates.find(r => r.from > cur);
-    const end = [to, `${y}-12-31`, nextRate ? addDaysLocalISO(nextRate.from, -1) : to].sort()[0];
-    if (!rate) rows.push({ from: cur, to: end, days: clcDays(cur, end), rate: null, sum: 0 });
-    else { const dd = clcDays(cur, end), s = clcRub(sum * rate.rate / 100 * dd / clcDaysInYear(+y)); total += s; rows.push({ from: cur, to: end, days: dd, rate: rate.rate, sum: s }); }
+    const debt = debtOn(cur); if (debt <= 0) break;
+    const y = cur.slice(0, 4), rate = rates.filter(r => r.from <= cur).pop(), nextRate = rates.find(r => r.from > cur), ex = excl.some(x => x.from <= cur && cur <= x.to);
+    // внутри моратория смена ставки и года строку не делит: проценты всё равно не идут
+    const end = [to, ex ? to : `${y}-12-31`, nextRate && !ex ?addDaysLocalISO(nextRate.from, -1) : to, ...pays.filter(p => p.date >= cur).map(p => p.date),
+      ...excl.filter(x => x.from > cur).map(x => addDaysLocalISO(x.from, -1)), ...excl.filter(x => x.from <= cur && cur <= x.to).map(x => x.to)].sort()[0];
+    const dd = clcDays(cur, end);
+    if (ex) rows.push({ from: cur, to: end, days: dd, rate: rate ? rate.rate : null, sum: 0, debt, ex: true });
+    else if (!rate) rows.push({ from: cur, to: end, days: dd, rate: null, sum: 0, debt });
+    else { const s = clcRub(debt * rate.rate / 100 * dd / clcDaysInYear(+y)); total += s; rows.push({ from: cur, to: end, days: dd, rate: rate.rate, sum: s, debt }); }
     cur = addDaysLocalISO(end, 1);
   }
-  return { rows, total: clcRub(total), noRate: rows.some(r => r.rate === null) };
+  const left = debtOn(addDaysLocalISO(to, 1));
+  return { rows, total: clcRub(total), noRate: rows.some(r => r.rate === null && !r.ex), days: rows.filter(r => !r.ex).reduce((a, r) => a + r.days, 0), left: Math.max(0, left), over: Math.max(0, clcRub(-left)) };
 }
 function calcPenalty(sum, from, to, pctPerDay, cap) {
   if (!(sum > 0) || !from || !to || to < from) return { days: 0, total: 0, capped: false };
@@ -26241,21 +26255,50 @@ async function sfSaveToCase() {
   toast(`Госпошлина ${fmtNum(r.fee)} ₽ записана в дело ${c.number || ''}`);
 }
 // ── проценты по ст. 395 ГК ──
+// сборка 376 (O-287): мораторий 2022 года — даты правит пользователь: последний день (6 месяцев со дня опубликования) сверить по КонсультантПлюс
+const C395_MOR = { from: '2022-04-01', to: '2022-10-01', note: 'Постановление Правительства РФ от 28.03.2022 № 497: не начисляются проценты на требования, возникшие до моратория (п. 7 Постановления Пленума ВС РФ № 44 от 24.12.2020); на долг, возникший позже, — начисляются. Не касается застройщиков проблемных домов и лиц из перечня Правительства; проверьте и отказ должника от моратория (сведения на ЕФРСБ). Суд может не применить мораторий, если доказано, что должник не пострадал и ссылается на него заведомо недобросовестно. Последним днём суды называют 01.10.2022, встречается и 30.09.2022 — сверьте по КонсультантПлюс.' };
+let c395PayN = 0;
+function c395PayAdd() {
+  const box = document.getElementById('c395-pays'); if (!box) return; const n = ++c395PayN;
+  box.insertAdjacentHTML('beforeend', `<div class="form-grid c395-pay" data-n="${n}">${fInput('c395-pd-' + n, 'Дата оплаты', '', 'type="date"')}${fInput('c395-ps-' + n, 'Оплачено, ₽', '', 'type="text" inputmode="decimal" autocomplete="off"')}</div>`);
+  document.getElementById('c395-pays-hint').hidden = false;
+}
+// поля изменены — прежний результат снимается: в копию и документ не попадёт расчёт по старым данным
+function c395Stale() { CALC_LAST.r395 = null; const o = document.getElementById('c395-out'); if (o && o.innerHTML) o.innerHTML = '<p class="small muted">Данные изменены — нажмите «Рассчитать»</p>'; }
+// строки оплат: пустая строка не участвует, заполненная наполовину — ошибка
+function c395Pays() {
+  const pays = []; let bad = false;
+  document.querySelectorAll('#c395-pays .c395-pay').forEach(d => { const date = fv('c395-pd-' + d.dataset.n), raw = fv('c395-ps-' + d.dataset.n), sum = clcNum('c395-ps-' + d.dataset.n); if (!date && !raw) return; if (!date || !(sum > 0)) bad = true; else pays.push({ date, sum }); });
+  return bad ? null : pays.sort((a, b) => a.date.localeCompare(b.date));
+}
 function openCalc395Sheet() {
   const kr = calcKeyRates(), last = kr[kr.length - 1];
   openSheet('Проценты по ст. 395 ГК РФ', `<p class="small muted">Ключевая ставка по периодам, дни / число дней в году (п. 39 Постановления Пленума ВС РФ № 7 от 24.03.2016). Последняя ставка в справочнике — ${last ? String(last.rate).replace('.', ',') + ' % с ' + fmtDate(last.from) : 'не задана'}.</p>
-    <div class="form-grid">${wide(fInput('c395-sum', 'Сумма долга, ₽', '', 'type="text" inputmode="decimal" autocomplete="off"'))}${fInput('c395-from', 'С (первый день просрочки)', '', 'type="date"')}${fInput('c395-to', 'По (включительно)', todayISO(), 'type="date"')}</div>
+    <div id="c395-in" oninput="c395Stale()" onchange="c395Stale()"><div class="form-grid">${wide(fInput('c395-sum', 'Сумма долга, ₽', '', 'type="text" inputmode="decimal" autocomplete="off"'))}${fInput('c395-from', 'С (первый день просрочки)', '', 'type="date"')}${fInput('c395-to', 'По (включительно)', todayISO(), 'type="date"')}</div>
+    <div id="c395-pays"></div><p class="small muted" id="c395-pays-hint" hidden>День оплаты входит в период (п. 48 Постановления Пленума ВС РФ № 7); долг меньше со следующего дня. Оплата уменьшает основной долг (п. 49 там же) — если часть ушла на издержки или проценты по займу, впишите только то, что пошло в основной долг. Деньги поступили на депозитный счёт приставов — проценты с этого дня не идут (п. 44 там же, сверьте): впишите предыдущий день.</p>
+    <button type="button" class="button small-btn" id="c395-pay-add" onclick="c395PayAdd()">${icon('plus', 'icon-sm')}Частичная оплата</button>
+    <label class="check"><input type="checkbox" id="c395-mor" onchange="document.getElementById('c395-mor-box').hidden = !this.checked"><span>Не начислять за период моратория</span></label>
+    <div id="c395-mor-box" hidden><div class="form-grid">${fInput('c395-mf', 'Мораторий с', C395_MOR.from, 'type="date"')}${fInput('c395-mt', 'По (включительно)', C395_MOR.to, 'type="date"')}</div><p class="small muted">${C395_MOR.note}</p></div></div>
     <div class="form-actions"><button type="button" class="button primary" id="c395-go" onclick="runCalc395()">${icon('calculator')}Рассчитать</button></div><div id="c395-out" role="status"></div>`, sheetIsOpen() ? true : undefined);
 }
 function runCalc395() {
-  const sum = clcNum('c395-sum'), from = fv('c395-from'), to = fv('c395-to'), out = document.getElementById('c395-out');
-  if (!(sum > 0) || !from || !to) { out.innerHTML = '<p class="small muted">Укажите сумму долга и обе даты</p>'; return; }
-  if (to < from) { out.innerHTML = '<p class="small muted">Дата «по» раньше даты «с» — поменяйте даты местами</p>'; return; }
-  const r = calc395(sum, from, to); CALC_LAST.r395 = r; CALC_LAST.r395In = { sum, from, to };
-  const text = r.rows.map(x => `${fmtDate(x.from)} — ${fmtDate(x.to)}: ${x.days} дн. × ${x.rate === null ? 'ставка не задана' : String(x.rate).replace('.', ',') + ' %'} / ${clcDaysInYear(+x.from.slice(0, 4))} = ${calcRubText(x.sum)} ₽`).join('\n') + `\nИтого: ${calcRubText(r.total)} ₽`;
-  out.innerHTML = `<div class="calc-table">${r.rows.map(x => `<div><span>${esc(fmtDate(x.from))} — ${esc(fmtDate(x.to))}</span><span>${x.days} дн. × ${x.rate === null ? 'нет ставки' : esc(String(x.rate).replace('.', ',')) + ' %'}</span><b>${esc(calcRubText(x.sum))} ₽</b></div>`).join('')}</div>
-    <div class="info-box calc-result"><b class="calc-big" id="c395-total">${esc(calcRubText(r.total))} ₽</b><span class="small muted">проценты за ${r.rows.reduce((a, x) => a + x.days, 0)} дн.</span></div>
-    ${r.noRate ? '<div class="info-box warning">Для части периода ставка не задана — дополните справочник ключевой ставки</div>' : ''}
+  const sum = clcNum('c395-sum'), from = fv('c395-from'), to = fv('c395-to'), out = document.getElementById('c395-out'), no = t => { out.innerHTML = `<p class="small muted">${t}</p>`; };
+  // отказ в расчёте снимает и прежний результат: «Скачать .docx» не должен взять цифры другого расчёта
+  CALC_LAST.r395 = null;
+  if (!(sum > 0) || !from || !to) return no('Укажите сумму долга и обе даты');
+  if (to < from) return no('Дата «по» раньше даты «с» — поменяйте даты местами');
+  const pays = c395Pays(); if (!pays) return no('Частичная оплата: укажите и дату, и сумму — или очистите строку');
+  const morOn = document.getElementById('c395-mor').checked, mf = fv('c395-mf'), mt = fv('c395-mt');
+  if (morOn && (!mf || !mt || mt < mf)) return no('Период моратория: укажите обе даты, «по» не раньше «с»');
+  const excl = morOn ? [{ from: mf, to: mt }] : [], r = calc395(sum, from, to, null, { pays, excl });
+  CALC_LAST.r395 = r; CALC_LAST.r395In = { sum, from, to }; Object.assign(CALC_LAST.r395In, { pays, excl });
+  const pct = x => String(x.rate).replace('.', ','), debt = x => pays.length ? 'долг ' + calcRubText(x.debt) + ' ₽ · ' : '', later = pays.filter(p => p.date > to).length, late = pays.filter(p => p.date < from).length;
+  const text = r.rows.map(x => `${fmtDate(x.from)} — ${fmtDate(x.to)}: ${debt(x)}${x.days} дн. ${x.ex ? '— мораторий, проценты не начисляются' : `× ${x.rate === null ? 'ставка не задана' : pct(x) + ' %'} / ${clcDaysInYear(+x.from.slice(0, 4))} = ${calcRubText(x.sum)} ₽`}`).join('\n') + `\nИтого: ${calcRubText(r.total)} ₽` + (pays.length ? `\nОстаток долга на ${fmtDate(to)}: ${calcRubText(r.left)} ₽` : '');
+  const warn = t => `<div class="info-box warning">${t}</div>`;
+  out.innerHTML = `<div class="calc-table">${r.rows.map(x => `<div><span>${esc(fmtDate(x.from))} — ${esc(fmtDate(x.to))}</span><span>${esc(debt(x))}${x.ex ? x.days + ' дн. · мораторий' : `${x.days} дн. × ${x.rate === null ? 'нет ставки' : esc(pct(x)) + ' %'}`}</span><b>${esc(calcRubText(x.sum))} ₽</b></div>`).join('')}</div>
+    <div class="info-box calc-result"><b class="calc-big" id="c395-total">${esc(calcRubText(r.total))} ₽</b><span class="small muted">проценты за ${r.days} дн.${pays.length ? ` · остаток долга на ${esc(fmtDate(to))} — <b id="c395-left">${esc(calcRubText(r.left))} ₽</b>` : ''}</span></div>
+    ${r.noRate ? warn('Для части периода ставка не задана — дополните справочник ключевой ставки') : ''}${r.over > 0 ? warn('Оплат больше, чем долг, на ' + esc(calcRubText(r.over)) + ' ₽ — проверьте суммы') : ''}${later ? warn('Оплаты после даты «по» в расчёт не вошли') : ''}${late ? warn('Оплаты раньше даты «с» вычтены из долга с первого дня — проверьте, что сумма долга указана до них') : ''}
+    ${!morOn && from <= C395_MOR.to && to >= C395_MOR.from ? warn('Период захватывает мораторий 2022 года: если обязательство возникло до 01.04.2022 (даже когда просрочка началась позже) и мораторий касается должника — отметьте «Не начислять за период моратория»') : ''}${morOn && from >= mf && from <= mt ? warn('Просрочка началась во время моратория: он освобождает только по требованиям, возникшим до него, — проверьте, когда возникло обязательство') : ''}
     <div class="form-actions"><button type="button" class="button" onclick="calcCopy(${esc(JSON.stringify(text))}, 'Расчёт скопирован')">${icon('files')}Скопировать расчёт</button>${typeof calcDocButtons === 'function' ? calcDocButtons('r395') : ''}</div>`;
 }
 // ── неустойка ──
@@ -26347,7 +26390,7 @@ function dpCalc() {
 // ── справочники ──
 function openKeyRatesSheet() {
   const kr = calcKeyRates(), extra = kr.filter(r => r.cbr).length;
-  openSheet('Ключевая ставка Банка России', `<p class="small muted">Строка: дата начала действия и ставка, например «27.07.2026 14». Источник — cbr.ru. ${extra ? `Последние ${extra} ${plural(extra, 'запись', 'записи', 'записей')} добавлены по таблице Банка России (сверено ${fmtDate(KEY_RATES_CHECKED)}) — сохраните, чтобы они стали частью вашего справочника.` : ''}</p>
+  openSheet('Ключевая ставка Банка России', `<p class="small muted">Строка: дата начала действия и ставка, например «27.07.2026 14». Источник — cbr.ru. ${extra ? `${extra} ${plural(extra, 'запись добавлена', 'записи добавлены', 'записей добавлено')} по таблице Банка России (сверено ${fmtDate(KEY_RATES_CHECKED)}) — сохраните, чтобы вошли в состав вашего справочника.` : ''}</p>
     <div class="form-grid">${fText('kr-text', 'Ставки', kr.map(r => `${fmtDate(r.from)} ${String(r.rate).replace('.', ',')}`).join('\n'), 12)}</div>
     ${fSaveBar('saveKeyRatesUI()')}`, sheetIsOpen() ? true : undefined);
 }
@@ -32570,6 +32613,7 @@ ${typeof helpFig === 'function' ? helpFig('payqr') : ''}
 <h3 id="help-money-calc">Калькуляторы</h3>
 <p>«Калькуляторы»: госпошлина (с записью в дело), проценты по ст. 395 ГК РФ по ключевой ставке, неустойка и пеня по закону о защите прав потребителей, индексация по ст. 208 ГПК РФ, расчёт срока (в том числе в рабочих днях: «Единица» → «Рабочих дней») с переносом с нерабочего дня, дни в периоде. Ставки и индексы — в справочниках на том же экране; результат — подсказка, перед подачей сверяйте с первоисточником.</p>
 <p><b>Калькуляторы: даты и пустые поля.</b> Если дата «по» раньше даты «с» (или месяц «по» раньше месяца «с» в индексации), любой калькулятор пишет «поменяйте даты местами» и не считает. В «Расчёте срока» срок — целое число: «1,5» месяца не округляется, а программа просит перевести дробный срок в дни по норме, которая его устанавливает. В «Госпошлине» без цены иска суммы нет — «Укажите цену иска». «Расчёт срока» → «Записать в дело» (выберите дело) открывает форму нового срока этого дела с рассчитанной датой, датой отсчёта и порядком исчисления; название впишите сами, «Дату проверил(а) и подтверждаю» — после сверки.</p>
+<p><b>Проценты по ст. 395: оплаты частями и мораторий.</b> «Частичная оплата» добавляет строку с датой и суммой: день оплаты входит в период, со следующего дня проценты считаются на остаток. «Не начислять за период моратория» исключает дни моратория 2022 года (даты можно поправить) — отмечайте, если долг возник до 01.04.2022 и мораторий касается должника. И то и другое попадает в «Скопировать расчёт» и в документ. Ключевая ставка в программе — с 01.08.2016.</p>
 <p><b>Расчёт — документом.</b> После «Рассчитать» в процентах по ст. 395 ГК РФ, неустойке и индексации есть «Скачать .docx» — документ «Расчёт …» с таблицей периодов и строкой для подписи — и «В документы дела»: выберите дело, расчёт сохранится в его документы (категория «Расчёт») и в «Пакете в суд» его можно отметить приложением.</p>
 <h3 id="help-money-more">Ещё</h3>
 <p><b>Давность по обращению.</b> В форме обращения — «Давность: вид требования» и «Узнал о нарушении»; ниже сразу виден последний день срока. Обращения, которые ещё не стали делом и у которых до конца давности 60 дней или меньше, собираются на «Сегодня» в блоке «Давность по обращениям».</p>
@@ -35321,10 +35365,16 @@ function calcDocModel(kind, last) {
   if (!r) return null;
   if (kind === 'r395') {
     if (!r.rows || !r.rows.length) return null;
-    return { title: CALC_DOC_KINDS.r395, lines: ['Сумма долга: ' + calcRu(d.sum) + ' руб.', 'Период просрочки: с ' + fmtDate(d.from) + ' по ' + fmtDate(d.to) + ' включительно.', 'Ставка — ключевая ставка Банка России в соответствующие периоды (п. 1 ст. 395 ГК РФ).'],
-      head: ['Период', 'Дней', 'Ставка, %', 'Дней в году', 'Проценты, руб.'], widths: [3000, 1100, 1400, 1500, 2355],
-      rows: r.rows.map(x => [fmtDate(x.from) + ' — ' + fmtDate(x.to), String(x.days), x.rate === null ? 'не задана' : calcPct(x.rate), String(clcDaysInYear(+x.from.slice(0, 4))), calcRu(x.sum)]),
-      total: ['Итого процентов: ' + calcRu(r.total) + ' руб. за ' + r.rows.reduce((a, x) => a + x.days, 0) + ' дн.'].concat(r.noRate ? ['Для части периода ставка в справочнике программы не задана — расчёт неполный.'] : []) };
+    // сборка 376 (O-287): частичные оплаты — столбец «Долг» и перечень оплат; мораторий — строкой без начисления
+    const pays = (d.pays || []).filter(p => p.date <= d.to), ex = d.excl || [], wd = pays.length > 0, paid = wd && r.left === 0 && r.rows.length;
+    // ссылка на ПП № 497 — только когда исключённые дни внутри моратория 2022 года; иначе основание вписывает пользователь
+    const basis = x => x.from >= C395_MOR.from && x.to <= C395_MOR.to ? 'Постановление Правительства РФ от 28.03.2022 № 497, п. 7 Постановления Пленума ВС РФ от 24.12.2020 № 44' : '[УКАЗАТЬ: основание]';
+    return { title: CALC_DOC_KINDS.r395, lines: ['Сумма долга: ' + calcRu(d.sum) + ' руб.', 'Период просрочки: с ' + fmtDate(d.from) + ' по ' + fmtDate(paid ? r.rows[r.rows.length - 1].to : d.to) + ' включительно' + (paid ? ' (долг погашен)' : '') + '.', 'Ставка — ключевая ставка Банка России в соответствующие периоды (п. 1 ст. 395 ГК РФ).']
+        .concat(wd ? ['Частичные оплаты: ' + pays.map(p => fmtDate(p.date) + ' — ' + calcRu(p.sum) + ' руб.').join('; ') + '. День оплаты включён в период (п. 48 Постановления Пленума ВС РФ от 24.03.2016 № 7).'] : [])
+        .concat(ex.map(x => 'За период моратория с ' + fmtDate(x.from) + ' по ' + fmtDate(x.to) + ' проценты не начислены (' + basis(x) + ').')),
+      head: wd ? ['Период', 'Долг, руб.', 'Дней', 'Ставка, %', 'Дней в году', 'Проценты, руб.'] : ['Период', 'Дней', 'Ставка, %', 'Дней в году', 'Проценты, руб.'], widths: wd ? [2500, 1700, 900, 1200, 1200, 1855] : [3000, 1100, 1400, 1500, 2355],
+      rows: r.rows.map(x => [fmtDate(x.from) + ' — ' + fmtDate(x.to)].concat(wd ? [calcRu(x.debt)] : [], [String(x.days), x.ex ? 'мораторий' : x.rate === null ? 'не задана' : calcPct(x.rate), String(clcDaysInYear(+x.from.slice(0, 4))), calcRu(x.sum)])),
+      total: ['Итого процентов: ' + calcRu(r.total) + ' руб. за ' + r.rows.reduce((a, x) => a + (x.ex ? 0 : x.days), 0) + ' дн.'].concat(wd ? ['Остаток долга на ' + fmtDate(d.to) + ': ' + calcRu(r.left) + ' руб.'] : [], r.over > 0 ? ['[ПРОВЕРИТЬ: оплат больше суммы долга на ' + calcRu(r.over) + ' руб.]'] : [], r.noRate ? ['Для части периода ставка в справочнике программы не задана — расчёт неполный.'] : []) };
   }
   if (kind === 'pen') {
     if (!(r.days > 0)) return null;
