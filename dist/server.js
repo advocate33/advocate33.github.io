@@ -10,6 +10,8 @@
 //  v173: события хранят crmNumber — точная привязка к делу CRM (коллектор v3.6)
 //  v179: запись базы быстрее — независимые операции с хранилищем идут одновременно (при небольшом таймауте функции 178
 //  не успевал: «сервер не ответил»); порядок, от которого зависит сохранность, прежний.
+//  v211: «Юрфирма», вызов-ответ (O-297): устройство сотрудника кладёт случайный запрос, руководитель подписывает ответ на него — по ответу устройство
+//  знает, что связка не придержана сервером, не полагаясь ни на чьи часы.
 //  v210: «Юрфирма» (O-265, этап Д; прежде — сервер 208) поверх 209 — действие org: связка, манифесты и зашифрованные наборы по подписи
 //  устройства; запись общей базы при разделении и после него отклоняется (org_split, org_epoch).
 //  v209: Почта — отказ по токену и отказ по логину с паролем называются в ошибке, а не «нет данных по треку» (08.12.2026).
@@ -368,7 +370,7 @@ module.exports.handler = async function (event, context) {
     // v198: «готовность» учитывает файл настроек
     await cfgLoad();
     return reply({
-      ok: true, service: 'CRM Адвоката — личный сервер', module: 'lichny-server', ver: 210,
+      ok: true, service: 'CRM Адвоката — личный сервер', module: 'lichny-server', ver: 211,
       ready: readiness()
     });
   }
@@ -401,7 +403,7 @@ module.exports.handler = async function (event, context) {
     if (body.action === 'cfgput') return reply(await cfgPut(body));
     if (body.action === 'tgfind') return reply(await tgFind());
     if (body.action === 'tgtest') return reply(await tgTest());
-    if (body.action === 'ping')  return reply({ ok: true, ready: readiness(), ver: 210, org: true, aiNoLog: true, pochtaToken: true, cal: true, ask: true, askCats: true, casePage: true, casePageReg: true, casePageGen: true, casePageGuard: true, ical: true, cfg: true, cfgReset: true });
+    if (body.action === 'ping')  return reply({ ok: true, ready: readiness(), ver: 211, org: true, aiNoLog: true, pochtaToken: true, cal: true, ask: true, askCats: true, casePage: true, casePageReg: true, casePageGen: true, casePageGuard: true, ical: true, cfg: true, cfgReset: true });
     if (body.action === 'track') return reply(await trackBarcodes(body.barcodes || []));
     if (body.action === 'ics')   return reply(await publishIcs(body.ics));
     if (body.action === 'calcheck') return reply(await calCheck());
@@ -2209,7 +2211,7 @@ async function icalGet(body) {
 //  Сервер хранит связку, манифесты и зашифрованные части; ключей не знает. Запрос подписан ключом устройства (без кода сервера);
 //  код сервера нужен только для создания фирмы и её отмены до переключения.
 //  Файлы: org-<S>/state.json — { firm, stage: prep | stop | on, epoch }; дальше org-<S>/<фирма>/: ring/<номер>.json, fresh.json,
-//  gone/<устройство>.json — ключ исключённого (чтобы оно узнало об исключении), set/<набор>/<версия>.json, set/<набор>/p/<хеш> — части,
+//  ask/<устройство>.json — его запрос { n }, mark.json — ответ руководителя на запросы (v211), gone/<устройство>.json — ключ исключённого (чтобы оно узнало об исключении), set/<набор>/<версия>.json, set/<набор>/p/<хеш> — части,
 //  cal/<сотрудник>.json — метка ленты календаря. Запись нового номера — только если такого ещё нет (If-None-Match): опередить можно, затереть нельзя.
 //  Правила связки и манифеста — сам модуль программы core/orgkeys.js (@ORG@ ниже), а не пересказ.
 // ════════════════════════════════════════════════════════════
@@ -2579,6 +2581,17 @@ async function orgFreshOk(f, ring, now, days) {
   const hash = orgPublished(ring); if (!f || f.firm !== ring.firm || f.rev !== ring.rev || f.hash !== hash || !Number.isSafeInteger(f.at) || f.at > now + 864e5 || now - f.at > days * 864e5) return false;
   return orgSignOk(orgFreshText(f), f.sign, ring.members[ring.chief].pub);
 }
+// O-297 (Ч3, Ч4), вызов-ответ: asks — { устройство: его случайный запрос }. Руководитель подписывает их вместе со связкой: такой ответ не мог появиться
+// раньше запроса, поэтому часы руководителя и придержанная сервером старая отметка ничего не решают
+const ORG_ASK_RE = /^[0-9a-f]{32}$/;
+const orgMarkText = m => orgCanon(['crm-org-mark', 1, m.firm, m.rev, m.hash, m.asks]);
+// с сервера берутся только правильные запросы нынешних участников
+function orgAsksOf(ring, raw) { const o = {}; if (raw && typeof raw === 'object' && !Array.isArray(raw)) for (const id of Object.keys(raw)) if (id !== ring.chief && orgHas(ring.members, id) && typeof raw[id] === 'string' && ORG_ASK_RE.test(raw[id])) o[id] = raw[id]; return o; }
+async function orgMarkSign(ring, me, asks) { const hash = orgPublished(ring); orgMustChief(ring, me); const m = { firm: ring.firm, rev: ring.rev, hash, asks: orgAsksOf(ring, asks) }; m.sign = await orgSignText(orgMarkText(m), me); return m; }
+async function orgMarkOk(m, ring) {
+  const hash = orgPublished(ring); if (!m || typeof m !== 'object' || m.firm !== ring.firm || m.rev !== ring.rev || m.hash !== hash || typeof m.sign !== 'string') return false;
+  try { return orgCanon(m.asks) === orgCanon(orgAsksOf(ring, m.asks)) && await orgSignOk(orgMarkText(m), m.sign, ring.members[ring.chief].pub); } catch (e) { return false; }
+}
 const orgHandHash = list => orgHash(orgCanon(list));
 // первое подключение: print — нынешний код состояния, который руководитель прочитал со своего экрана; с сервера он не берётся
 async function orgPinNew(raw, print) {
@@ -2634,7 +2647,7 @@ async function orgEpochOk(e, ring) {
   try { return await orgSignOk(orgEpochText(e), e.sign, ring.members[ring.chief].pub); } catch (x) { return false; }
 }
 
-  return { orgRingShape, orgRingBody, orgRingVerify, orgHash, orgHandHash, orgTrustPub, orgHas, orgReads, orgMayWrite, orgManShape, orgManHash, orgManifestVerify, orgFreshOk, orgReqShape, orgReqOk, orgEpochOk, orgPubStrict, ORG_REC, ORG_REQ_MS };
+  return { orgRingShape, orgRingBody, orgRingVerify, orgHash, orgHandHash, orgTrustPub, orgHas, orgReads, orgMayWrite, orgManShape, orgManHash, orgManifestVerify, orgFreshOk, orgMarkOk, ORG_ASK_RE, orgReqShape, orgReqOk, orgEpochOk, orgPubStrict, ORG_REC, ORG_REQ_MS };
 })();
 const ORG_SHA_RE = /^[0-9a-f]{64}$/, ORG_INLINE = 2400000, ORG_JSON = 'application/json; charset=utf-8';
 const orgRoot = () => 'org-' + storeId() + '/';
@@ -2725,11 +2738,21 @@ async function orgDo(body) {
   if (r.op === 'ring') return { ok: true, ring, stage: st.stage, epoch: st.epoch || null };
   if (gone) orgFail('no_member');
   const chief = r.id === ring.chief, mustChief = () => chief || orgFail('not_chief');
-  if (r.op === 'fresh') return { ok: true, fresh: await orgReadJson(root + 'fresh.json') };
+  // v211: запрос кладёт само устройство под своим именем (подпись запроса сверена выше); у руководителя вместо этого — запросы нынешних участников
+  if (r.op === 'fresh') {
+    const ids = chief ? Object.keys(ring.members).filter(id => id !== r.id) : [], asks = {}, mine = root + 'ask/' + r.id + '.json';
+    if (member && !chief && typeof p.nonce === 'string' && ORG.ORG_ASK_RE.test(p.nonce)) { const was = await orgReadJson(mine); if (!was || was.n !== p.nonce) await orgWrite(mine, JSON.stringify({ n: p.nonce })); }
+    for (let i = 0; i < ids.length; i += 16) await Promise.all(ids.slice(i, i + 16).map(async id => { const x = await orgReadJson(root + 'ask/' + id + '.json'); if (x && typeof x.n === 'string') asks[id] = x.n; }));
+    const [fresh, mark] = await Promise.all(['fresh.json', 'mark.json'].map(k => orgReadJson(root + k)));
+    return Object.assign({ ok: true, fresh, mark }, chief ? { asks } : {});
+  }
   // связка переключения — любому участнику: по ней устройство сверяет, кто его подписал
   if (r.op === 'oldRing') { if (!chief && !rec && !(st.stage === 'on' && p.rev === st.rev)) orgFail('not_chief'); if (!Number.isSafeInteger(p.rev) || p.rev < 1 || p.rev > ring.rev) orgFail('badformat'); return { ok: true, ring: await orgReadJson(rp + p.rev + '.json') }; }
   if (r.op === 'setFresh') {
-    mustChief(); if (!await ORG.orgFreshOk(p.fresh, ring, Date.now(), 1)) orgFail('bad_sign');
+    mustChief();
+    // v211: ответ на запросы — раньше отметки: в нём нет времени, и неверные часы руководителя ему не мешают
+    if (p.mark !== undefined) { if (!await ORG.orgMarkOk(p.mark, ring)) orgFail('bad_sign'); await orgWrite(root + 'mark.json', JSON.stringify(p.mark)); }
+    if (!await ORG.orgFreshOk(p.fresh, ring, Date.now(), 1)) orgFail('bad_sign');
     const was = await orgReadJson(root + 'fresh.json'); if (was && was.rev === p.fresh.rev && was.at >= p.fresh.at) return { ok: true };
     await orgWrite(root + 'fresh.json', JSON.stringify(p.fresh)); return { ok: true };
   }
