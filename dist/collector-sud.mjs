@@ -24,6 +24,7 @@
 //
 //  Требуется Node.js 18+ (https://nodejs.org, версия LTS). Зависимостей нет.
 //
+//  v3.38: реквизиты сторон — ИНН, КПП, ОГРН/ОГРНИП из таблицы сторон и API Assist в карточке дела (реквизиты сторон, выпуск 1).
 //  v3.34: действие courtfee — реквизиты госпошлины со страницы суда (sudrf.ru, «Государственная пошлина»); кэш 30 дней; после планового сбора реквизиты перечитываются раз в 28 дней (O-276).
 //  v3.33: действие courtinfo — контакты суда (адрес, телефоны, e-mail, часы работы) со страницы суда по ссылке дела; кэш 30 дней (O-178).
 //  v3.32: разовое чтение (collectone) — ссылка материала и рассмотрения: pid/cpid, mat, как в плановом сборе; в ответе ver и matOk (O-166).
@@ -102,7 +103,7 @@ import dns from 'node:dns';
 import tls from 'node:tls';
 import crypto from 'node:crypto';
 
-const COLLECTOR_VER = '3.37';
+const COLLECTOR_VER = '3.38';
 // v3.27 (аудит сборки 188, R6): сетевые послабления (самоподписанные и просроченные сертификаты, устаревший TLS у многих *.sudrf.ru) —
 // ТОЛЬКО у запросов к сайтам судов ГАС «Правосудие» и только через отдельный транспорт (courtDispatcher). Процесс целиком их больше не
 // получает: личный сервер (с кодом), хранилище (с IAM-токеном), Telegram, API Assist, СУДиДЕЛО и загрузка обновлений проверяют сертификаты.
@@ -264,19 +265,31 @@ function parseCaseCard(html) {
   // стороны: «Истец: ФИО» одной ячейкой (Москва) или «Вид лица | Лицо» (ГАС) — роль и имя в ОДНОЙ строке таблицы.
   // v3.20 (жалоба 15.10.2026, урок 155): до 3.19 роль и имя брались соседними ячейками всего текста страницы, и роль без имени
   // «прихватывала» первую ячейку следующей вкладки («Вышестоящий суд», «Судебный акт #1 (Решения)» со страницы кассации)
-  const seen = new Set(), add = (role, name) => { name = norm(name); if (!name || seen.has(name)) return; seen.add(name); card.parties.push({ role, name }); };
+  // v3.38: с реквизитами; запись того же имени без ИНН дополняется, одноимённое лицо с другим ИНН — отдельной записью
+  const add = (role, name, req) => {
+    name = norm(name); if (!name) return; req = req || {};
+    const same = card.parties.filter(p => p.name === name);
+    if (same.some(p => !req.inn || !p.inn || p.inn === req.inn)) { const p = same.find(p => req.inn && p.inn === req.inn) || same.find(p => !p.inn) || same[0]; if (!req.inn || !p.inn || p.inn === req.inn) for (const f of ['inn', 'kpp', 'ogrn']) if (req[f] && !p[f]) p[f] = req[f]; return; }
+    card.parties.push({ role, name, ...req });
+  };
   for (const c of cells) { const m = c.match(/^(истец|ответчик|третье лицо|заявитель|заинтересованное лицо|должник|взыскатель|административн\S+ истец|административн\S+ ответчик|потерпевший|подсудимый|обвиняемый)\s*:\s*(.{3,120})$/i); if (m) add(cap(m[1]), m[2]); }
   // v3.31: Москва — строка карточки «<div class="left">Подсудимый</div><div class="right">Фамилия И.О.<br>(Ст. …)</div>»
   for (const m of String(html || '').matchAll(/<div class="left">\s*([^<]{3,40}?)\s*<\/div>\s*<div class="right">([\s\S]{0,400}?)<\/div>/gi)) { const role = norm(decodeEntities(m[1])); if (!ROLE_RE.test(role) || role.length >= 40) continue; const nm = norm(decodeEntities(String(m[2]).split(/<br\s*\/?>|<p\b/i)[0].replace(/<[^>]+>/g, ' '))); if (nm && !ROLE_RE.test(nm) && /[А-Яа-яA-Za-z]{2,}/.test(nm) && nm.length < 160 && !PARTY_NOT_NAME.test(nm)) add(cap(role), nm); }
   // v3.31: Москва — «Стороны»: роль жирным абзацем, имя следом до <br>
   for (const m of String(html || '').matchAll(/<p[^>]*>\s*([^<]{3,40}?)\s*<\/p>\s*([^<]{2,160})/gi)) { const role = norm(decodeEntities(m[1])), nm = norm(decodeEntities(m[2])); if (ROLE_RE.test(role) && !ROLE_RE.test(nm) && /[А-Яа-яA-Za-z]{2,}/.test(nm) && !PARTY_NOT_NAME.test(nm)) add(cap(role), nm); }
   const rows = rowsOf(html), cmpRows = complaintRows(rows).idx;
+  // v3.38: строка-заголовок с «ИНН» или «ОГРН» задаёт столбцы реквизитов для строк той же ширины до строки-раздела (одна ячейка)
+  let hdr = null;
   rows.forEach((rc, ri) => {
     if (cmpRows.has(ri)) return;
+    const hi = re => rc.findIndex(x => re.test(x));
+    if (hi(/^ИНН$/i) >= 0 || hi(/^ОГРН$/i) >= 0) { hdr = { len: rc.length, name: hi(/^(фамилия|наименование|лицо$)/i), inn: hi(/^ИНН$/i), kpp: hi(/^КПП$/i), ogrn: hi(/^ОГРН$/i), ogrnip: hi(/^ОГРНИП$/i) }; return; }
+    if (rc.length === 1) hdr = null;
+    const h = hdr && rc.length === hdr.len ? hdr : null, at = j => (h && j >= 0 ? rc[j] : '');
     for (let i = 0; i < rc.length - 1; i++) {
       const c = rc[i]; if (!ROLE_RE.test(c) || c.length >= 40) continue;
-      const nm = decodeEntities(rc.slice(i + 1).find(x => x) || '');
-      if (nm && !ROLE_RE.test(nm) && nm.length < 120 && /[А-Яа-яA-Za-z]{2,}/.test(nm) && !PARTY_NOT_NAME.test(nm)) add(cap(c.replace(/\s*:$/, '')), nm);
+      const nm = decodeEntities((h && h.name > i ? rc[h.name] : '') || rc.slice(i + 1).find(x => x) || '');
+      if (nm && !ROLE_RE.test(nm) && nm.length < 120 && /[А-Яа-яA-Za-z]{2,}/.test(nm) && !PARTY_NOT_NAME.test(nm)) add(cap(c.replace(/\s*:$/, '')), nm, h ? partyReqOf(at(h.inn), at(h.kpp), at(h.ogrn), at(h.ogrnip)) : null);
       break;
     }
   });
@@ -284,6 +297,15 @@ function parseCaseCard(html) {
   return card;
 }
 const cap = s => { s = norm(s).toLowerCase(); return s.charAt(0).toUpperCase() + s.slice(1); };
+// v3.38: реквизиты стороны — только верного вида; ОГРНИП — в поле ogrn (контрольные цифры проверяет программа)
+function partyReqOf(inn, kpp, ogrn, ogrnip) {
+  const r = {}, dg = v => String(v || '').replace(/\s+/g, '');
+  const i = dg(inn), k = dg(kpp).toUpperCase(), o = dg(ogrn), op = dg(ogrnip);
+  if (/^(\d{10}|\d{12})$/.test(i)) r.inn = i;
+  if (/^\d{4}[\dA-Z]{2}\d{3}$/.test(k)) r.kpp = k;
+  if (/^\d{13}$/.test(o)) r.ogrn = o; else if (/^\d{15}$/.test(op)) r.ogrn = op;
+  return r;
+}
 function buildCardEvent(card, ctx) {
   if (!card || !(card.number || card.uid || card.judge || card.parties.length)) return null;
   const key = ctx.uid || card.uid || ctx.courtNo || ctx.url || '';
@@ -1734,7 +1756,7 @@ function aaToPage(j) {
   const card = { parties: [], uid: a['уникальный идентификатор дела'] || '', judge: a['судья'] || '', court: norm(j.court_title || ''), registered: '', category: a['категория дела'] || '' };
   const no = String(j.case_title || '').match(RE_NO); if (no) card.number = no[0].replace(/–/g, '-');
   const reg = (a['дата поступления'] || '').match(RE_DATE); if (reg) card.registered = isoOf(reg[1]) || '';
-  for (const sd of (j.sides || [])) { const p = kv(sd); const name = p['фамилия / наименование'] || ''; if (name) card.parties.push({ role: p['вид лица, участвующего в деле'] || '', name, inn: p['инн'] || '' }); }
+  for (const sd of (j.sides || [])) { const p = kv(sd); const name = p['фамилия / наименование'] || ''; if (name) card.parties.push({ role: p['вид лица, участвующего в деле'] || '', name, ...partyReqOf(p['инн'], p['кпп'], p['огрн'], p['огрнип']) }); } // v3.38: КПП, ОГРН/ОГРНИП; пустые не пишутся
   return { page, flow, card };
 }
 async function collectOne(body) {
