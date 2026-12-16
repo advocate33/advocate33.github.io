@@ -10,8 +10,8 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Санегор">
 <link rel="manifest" id="manifest-placeholder">
-<meta name="build" content="16.12.2026 00:27 · e180875">
-<meta name="build-no" content="395">
+<meta name="build" content="16.12.2026 08:05 · ef1a166">
+<meta name="build-no" content="396">
 <meta name="theme-color" content="#172c48">
 <title>Санегор</title>
 <style>
@@ -820,7 +820,7 @@ button.agenda-row:hover{background:var(--surface2)}
 .ib-suggest{border:1px solid var(--accent);background:var(--accent-soft);border-radius:var(--r-md);padding:12px 14px;margin:0 0 10px}
 .ib-type{display:flex;align-items:center;gap:var(--sp-3);color:var(--accent);margin-bottom:6px}
 .ib-list{display:flex;flex-direction:column}.ib-row{padding:12px 16px;border-bottom:1px solid var(--line);display:flex;flex-direction:column;gap:var(--sp-3)}.ib-row:last-child{border-bottom:0}
-.ib-text{white-space:pre-wrap;overflow-wrap:anywhere}.chip-s{display:inline-flex;align-items:center;gap:var(--sp-2);padding:2px 8px;border-radius:var(--r-sm);background:var(--surface2);font-size:var(--fs-xs)}
+.ib-text{white-space:pre-wrap;overflow-wrap:anywhere;max-height:14em;overflow-y:auto}.chip-s{display:inline-flex;align-items:center;gap:var(--sp-2);padding:2px 8px;border-radius:var(--r-sm);background:var(--surface2);font-size:var(--fs-xs)}
 .ib-opt{display:flex;align-items:center;gap:var(--sp-5)}.ib-opt-on{border-color:var(--accent)}
 
 /* инструкция и соглашение (план перехода, п. 9, 04.10.2026) */
@@ -2866,10 +2866,12 @@ function inboxMergeIncoming(theirsRaw, theirsDelRaw) {
   let local = false; for (const id of Object.keys(del)) if (!(Number(td[id] || 0) >= Number(del[id] || 0))) local = true;
   for (const id of Object.keys(td)) del[id] = Math.max(Number(del[id] || 0), Number(td[id] || 0));
   const lim = Date.now() - 180 * 864e5; for (const id of Object.keys(del)) if (del[id] < lim) delete del[id];
-  const tIds = new Set(theirs.map(x => x.id)), seen = new Set(), out = [];
-  for (const x of [...mine, ...theirs]) { if (seen.has(x.id) || del[x.id]) continue; seen.add(x.id); out.push(x); if (!tIds.has(x.id)) local = true; }
+  // сборка 396 (A10): одна запись изменена на двух устройствах — остаётся изменённая позже (upd); без отметок — своя, как раньше
+  const byId = new Map(theirs.map(x => [x.id, x])), ver = x => Number(x.upd || 0), seen = new Set(), out = [];
+  for (const x of [...mine, ...theirs]) { if (seen.has(x.id) || del[x.id]) continue; seen.add(x.id); const y = byId.get(x.id); out.push(y && ver(y) > ver(x) ? y : x); if (!y || ver(x) > ver(y)) local = true; }
   out.sort((a, b) => Number(b.at || 0) - Number(a.at || 0));
-  const val = JSON.stringify(out.slice(0, 200)), delVal = JSON.stringify(del), changed = val !== (localStorage.getItem('crm_inbox') || '[]') || delVal !== (localStorage.getItem('crm_inbox_del') || '{}');
+  // сборка 396 (A09): старые записи сверх 200 не вытесняются
+  const val = JSON.stringify(out), delVal = JSON.stringify(del), changed = val !== (localStorage.getItem('crm_inbox') || '[]') || delVal !== (localStorage.getItem('crm_inbox_del') || '{}');
   if (changed) { localStorage.setItem('crm_inbox', val); localStorage.setItem('crm_inbox_del', delVal); settingsSeenSet('crm_inbox', val); settingsSeenSet('crm_inbox_del', delVal); }
   return { changed, local };
 }
@@ -4254,7 +4256,7 @@ function mergeFailText(r, plain) {
 // N02, G07: проверка копии (validateBackup → cleanImportedValue) обрезала длинные строки и списки, отбрасывала слишком глубокие значения и
 // большие файлы молча — ответ был ok:true без перечня потерь. Теперь потери считаются: предпросмотр копии из файла предупреждает до записи
 // (закрыть лист — отказаться), а обмен (сервер, папка, другое устройство) такой пакет не принимает — отказ, а не тихая обрезка.
-const IMPORT_LOSS = { rows: 0, strings: 0, arrays: 0, deep: 0, files: 0, strict: false };
+const IMPORT_LOSS = { rows: 0, dups: 0, strings: 0, arrays: 0, deep: 0, files: 0, strict: false };
 if (typeof cleanImportedValue === 'function') {
   cleanImportedValue = function (value, depth) {
     depth = depth || 0;
@@ -4278,6 +4280,7 @@ if (typeof cleanImportedValue === 'function') {
 function importLossList(l) {
   const out = [];
   if (l.rows) out.push('повреждённых записей (без номера или не запись) — не войдут: ' + l.rows);
+  if (l.dups) out.push('разных записей с одним и тем же номером — останется более новая, не войдут: ' + l.dups);
   if (l.files) out.push('файлов больше 8 МБ — не войдут: ' + l.files);
   if (l.strings) out.push('текстов длиннее 2 млн знаков — будут обрезаны: ' + l.strings);
   if (l.arrays) out.push('списков длиннее 10 000 элементов — будут обрезаны: ' + l.arrays);
@@ -4302,16 +4305,29 @@ function importStampsFix(row, lim) {
   walk(row, 0);
   return n;
 }
+// сборка 396 (A37): два раза один и тот же id в разделе — прежде последняя строка молча заменяла первую. Одинаковые строки — не потеря; разные —
+// остаётся более новая (_upd), остальные считаются. Номер-число и номер-строка в базе — разные записи
+function importDupsFix(rows) {
+  const at = new Map(), out = []; let lost = 0;
+  for (const r of rows) {
+    const k = typeof r.id + ':' + r.id, i = at.get(k);
+    if (i === undefined) { at.set(k, out.length); out.push(r); continue; }
+    if (JSON.stringify(out[i]) === JSON.stringify(r)) continue;
+    lost++; if (Number(r._upd || 0) > Number(out[i]._upd || 0)) out[i] = r;
+  }
+  return { rows: out, lost };
+}
 if (typeof validateBackup === 'function') {
   const validateBackupPlain = validateBackup;
   validateBackup = function (parsed) {
-    IMPORT_LOSS.rows = IMPORT_LOSS.strings = IMPORT_LOSS.arrays = IMPORT_LOSS.deep = IMPORT_LOSS.files = 0;
+    IMPORT_LOSS.rows = IMPORT_LOSS.dups = IMPORT_LOSS.strings = IMPORT_LOSS.arrays = IMPORT_LOSS.deep = IMPORT_LOSS.files = 0;
     // сборка 353 (O-273, A-03): строка раздела, которую разбор пропускает (null, массив, без id), — потеря, а не «ничего не было»
     if (parsed && parsed.data && typeof parsed.data === 'object') for (const st of STORES) if (Array.isArray(parsed.data[st])) for (const x of parsed.data[st]) if (!x || typeof x !== 'object' || Array.isArray(x) || x.id == null) IMPORT_LOSS.rows++;
     const r = validateBackupPlain(parsed);
     if (!r || !r.ok || !r.parsed) return r;
     const lim = Date.now() + 86400000; let fixed = 0;
     for (const st of Object.keys(r.parsed.data || {})) for (const row of (r.parsed.data[st] || [])) fixed += importStampsFix(row, lim);
+    for (const st of Object.keys(r.parsed.data || {})) { const d = importDupsFix(r.parsed.data[st] || []); r.parsed.data[st] = d.rows; IMPORT_LOSS.dups += d.lost; }
     r.losses = importLossList(IMPORT_LOSS); r.stampsFixed = fixed;
     if (fixed) logErr('import:stamps', 'исправлено меток порядка: ' + fixed);
     if (IMPORT_LOSS.strict && r.losses.length) return { ok: false, losses: r.losses, error: 'Пакет обмена не принят: ' + r.losses.join('; ') + '. Данные на устройстве не изменены — принять пакет с потерями молча нельзя' };
@@ -14818,9 +14834,9 @@ function calImpNotesLoad() { const a = lsJSON(CALIMP.keyNotes, []); return Array
 function calImpApplyPlan(plan) {
   let changed = false;
   if (plan.add.length || Object.keys(plan.upd).length) {
-    const items = inboxItems().map(x => (plan.upd[x.id] && x.cal ? Object.assign({}, x, { text: plan.upd[x.id].text || x.text, cal: Object.assign({}, x.cal, plan.upd[x.id].cal) }) : x));
+    const items = inboxItems().map(x => (plan.upd[x.id] && x.cal ? Object.assign({}, x, { upd: Math.max(Date.now(), Number(x.upd || 0) + 1), text: plan.upd[x.id].text || x.text, cal: Object.assign({}, x.cal, plan.upd[x.id].cal) }) : x));
     const fresh = plan.add.map(a => Object.assign({ id: uid('ИБ') }, a));
-    localStorage.setItem(INBOX_KEY, JSON.stringify(fresh.concat(items).slice(0, 200))); changed = true;
+    localStorage.setItem(INBOX_KEY, JSON.stringify(fresh.concat(items))); changed = true;
   }
   const seen0 = localStorage.getItem(CALIMP.keySeen) || '{}', seen1 = JSON.stringify(plan.seen);
   if (seen1 !== seen0 && !(seen0 === '{}' && seen1 === '{}')) { localStorage.setItem(CALIMP.keySeen, seen1); changed = true; }
@@ -14981,7 +14997,7 @@ function calImpResText(n, applied) {
   if (n.absent) parts.push('нет в одном из календарей, в другом есть (проверьте, где верно): ' + n.absent);
   if (n.exists) parts.push('уже есть в программе: ' + n.exists); if (n.dup) parts.push('уже в «Неразобранных»: ' + n.dup); if (n.known) parts.push('переносились раньше: ' + n.known);
   if (n.filtered) parts.push('не похожи на дела: ' + n.filtered); if (n.rec) parts.push('повторяющихся (не переносятся): ' + n.rec); if (n.cxSkip) parts.push('отменённых в календаре (не переносятся): ' + n.cxSkip); if (n.own) parts.push('события самой программы: ' + n.own);
-  if (n.more) parts.push('не поместилось (в «Неразобранных» не больше 200, за раз — не больше ' + CALIMP.max + '): ' + n.more);
+  if (n.more) parts.push('не поместилось (календарь добавляет, пока в «Неразобранных» меньше 200, за раз — не больше ' + CALIMP.max + '): ' + n.more);
   if (n.tzUnknown) parts.push('с неизвестным часовым поясом (время — как записано, проверьте): ' + n.tzUnknown);
   return parts.join('; ');
 }
@@ -20598,10 +20614,12 @@ function trashItems(raw) {
   return out;
 }
 // Что будет удалено: сама запись и (для дела) связанные с ним заседания и задачи. d — { hearings, tasks } без надгробий.
+// сборка 396 (A01): относится ли запись к удаляемому делу — одно правило для счёта и для самой записи в транзакции
+function deleteLinkedTo(rec, x) { return !!x && !x._deleted && (x.caseId ? x.caseId === rec.id : (!!rec.number && x.caseNum === rec.number)); }
 function deletePlan(store, rec, d) {
   const meta = trashMeta(store), plan = { store, id: rec.id, label: meta.label, name: meta.name(rec), linked: {}, linkedCount: 0 };
   if (store !== 'cases') return plan;
-  const mine = x => x && !x._deleted && (x.caseId ? x.caseId === rec.id : (!!rec.number && x.caseNum === rec.number));
+  const mine = x => deleteLinkedTo(rec, x);
   for (const st of DELETE_LINKED) { plan.linked[st] = ((d && d[st]) || []).filter(mine); plan.linkedCount += plan.linked[st].length; }
   return plan;
 }
@@ -20641,7 +20659,7 @@ async function deleteConfirmed(store, id) {
     // разбор GPT 05.10.2026, п. 4: дело и связанные записи уходят в корзину одной транзакцией (всё или ничего)
     if (store === 'cases' && withLinked && typeof putMany === 'function') { const d = {}; for (const st of DELETE_LINKED) d[st] = await getAll(st); const p = deletePlan(store, rec, d); const list = [];
       // разбор GPT 05.10.2026 (2), п. 6: отметки ставятся на свежую запись из транзакции, а не на копию, прочитанную заранее
-      for (const st of DELETE_LINKED) for (const r of p.linked[st]) list.push([st, { id: r.id }, cur => deleteMark(cur, at, id)]); list.push([store, { id: rec.id }, cur => deleteMark(cur, at)]); await putMany(list);
+      for (const st of DELETE_LINKED) for (const r of p.linked[st]) list.push([st, { id: r.id }, cur => (deleteLinkedTo(rec, cur) ? deleteMark(cur, at, id) : null)]); list.push([store, { id: rec.id }, cur => deleteMark(cur, at)]); await putMany(list);
       if (typeof devrAlarms === 'function' && devrAlarms()) devrAlarmsSync(true).catch(e => logErr('devremind:alarms', e)); }
     else { if (store === 'cases' && withLinked) { const d = {}; for (const st of DELETE_LINKED) d[st] = await getAll(st); const p = deletePlan(store, rec, d); for (const st of DELETE_LINKED) for (const r of p.linked[st]) await put(st, deleteMark(r, at, id)); } await del(store, id); }
     // журнал дела — для заседания и задачи, как при их сохранении; встречи v310 в журнал дела не пишет
@@ -20666,10 +20684,14 @@ async function openTrashSheet(sub) {
 }
 async function trashRestore(store, id) {
   const raw = await trashRaw(), set = restoreSet(store, id, raw); if (!set.length) { toast('Запись не найдена', true); return; }
-  try { if (typeof putMany === 'function') await putMany(set.map(([st, rec]) => [st, { id: rec.id }, cur => { const o = { ...cur }, at = Math.max(Date.now(), Number(cur._deletedAt || 0) + 1); delete o._deleted; delete o._deletedAt; delete o._deletedWith; o._restoredAt = at; return o; }])); else for (const [st, rec] of set) await put(st, rec); } catch (e) { logErr('trash:restore', e); toast('Не удалось вернуть: ' + ((e && e.message) || 'сбой записи'), true); return; }
+  // сборка 396 (A01): запись, которую тем временем вернули, стёрли или перенесли в другое дело, не трогается
+  const own = (st, rid, cur) => !!cur && !!cur._deleted && ((st === store && rid === id) || cur._deletedWith === id);
+  let back = 0;
+  try { if (typeof putMany === 'function') await putMany(set.map(([st, rec]) => [st, { id: rec.id }, cur => { if (!own(st, rec.id, cur)) return null; back++; const o = { ...cur }, at = Math.max(Date.now(), Number(cur._deletedAt || 0) + 1); delete o._deleted; delete o._deletedAt; delete o._deletedWith; o._restoredAt = at; return o; }])); else for (const [st, rec] of set) { await put(st, rec); back++; } } catch (e) { logErr('trash:restore', e); toast('Не удалось вернуть: ' + ((e && e.message) || 'сбой записи'), true); return; }
   await refreshCasesCache();
+  if (!back) { toast('Возвращать нечего: запись уже вернули или стёрли', true); await nav(UI.screen); openTrashSheet('replace'); return; }
   const rec = set[0][1], twin = store === 'cases' && rec.number ? (await getAll('cases')).find(c => c.id !== rec.id && c.number === rec.number) : null;
-  toast(twin ? 'Возвращено. Номер ' + rec.number + ' есть ещё у одного дела — проверьте' : 'Возвращено' + (set.length > 1 ? ': запись и связанных с ней — ' + (set.length - 1) : ''), !!twin);
+  toast(twin ? 'Возвращено. Номер ' + rec.number + ' есть ещё у одного дела — проверьте' : 'Возвращено' + (back > 1 ? ': запись и связанных с ней — ' + (back - 1) : ''), !!twin);
   await nav(UI.screen); openTrashSheet('replace');
 }
 // Окончательное удаление: одной записи (вместе с тем, что ушло в корзину с ней) или всей корзины (store пуст)
@@ -21092,11 +21114,32 @@ function taskRepeatNextModel(t, today) {
   for (const k of ['resp', 'respId']) if (t[k]) o[k] = t[k];
   return o;
 }
+// сборка 396 (A25): следующая задача серии не тронута, если совпадает с той, что программа создала бы сейчас; служебные поля не в счёт
+const TASK_REPEAT_OWN = /^(_.*|id|createdAt|updatedAt|done|doneAt|repeatRoot|repeatStart|repeatN)$/;
+function taskRepeatTouched(o, t) {
+  const m = taskRepeatNextModel(t, o.due); if (!m || m.due !== o.due || o.done) return true;
+  // номер дела есть, а id дела у прежней записи нет: при записи следующей задачи программа дописала его сама — это не правка
+  return [...new Set([...Object.keys(o), ...Object.keys(m)])].some(k => !TASK_REPEAT_OWN.test(k) && !(k === 'caseId' && !m.caseId && m.caseNum) && JSON.stringify(o[k] || '') !== JSON.stringify(m[k] || ''));
+}
+// отметку «выполнено» сняли — созданная ею следующая задача уходит в корзину, если её ещё не меняли; возвращает её или null
+async function taskRepeatUndo(id) {
+  try {
+    const t = await getOne('tasks', id); if (!t || t.done || !taskRepeatLabel(t)) return null;
+    const root = t.repeatRoot || t.id, n = Number(t.repeatN || 0);
+    // только ближайшая следующая; серия уже ушла дальше (следующую выполнили) — ничего не убирается
+    const after = (await getAll('tasks')).filter(x => x && x.id !== id && !x._deleted && x.repeatRoot === root && Number(x.repeatN || 0) > n).sort((a, b) => Number(a.repeatN || 0) - Number(b.repeatN || 0));
+    const o = after[0]; if (!o || after.some(x => x.done) || taskRepeatTouched(o, t)) return null;
+    const r = await recUpdate('tasks', o.id, x => { if (taskRepeatTouched(x, t)) return false; Object.assign(x, { _deleted: true, _deletedAt: Math.max(Date.now(), Number(x._restoredAt || 0) + 1) }); });
+    return r ? o : null;
+  } catch (e) { logErr('task:repeat-undo', e); toast('Отметка снята, но следующая задача серии осталась — удалите её сами', true); return null; }
+}
 async function taskRepeatNext(id) {
   try {
     const t = await getOne('tasks', id), o = t && t.done ? taskRepeatNextModel(t, todayISO()) : null; if (!o) return null;
     // уже создана или удалена пользователем — второй раз не создаётся
     const all = await getAll('tasks'), busy = all.some(x => x && x.id !== id && !x._deleted && !x.done && x.repeatRoot === o.repeatRoot); if (busy || await getOne('tasks', o.id)) return null;
+    // та же задача лежит в корзине после снятой отметки — создаётся с отметкой возврата, иначе обмен снова её удалил бы
+    const dead = typeof getAllRaw === 'function' ? (await getAllRaw('tasks')).find(x => x && x.id === o.id && x._deleted) : null; if (dead) o._restoredAt = Math.max(Date.now(), Number(dead._deletedAt || 0) + 1);
     await put('tasks', o); toast('Выполнено. Следующая такая задача — ' + fmtDate(o.due)); return o;
   } catch (e) { logErr('task:repeat', e); toast('Задача выполнена, но следующая не создана — подробности в журнале ошибок', true); return null; }
 }
@@ -23161,10 +23204,11 @@ async function caseQuickSaveRun(caseId) {
     } else if (type === 'time') {
       // учёт времени — запись хранилища time, как в прежней программе (caseNum, minutes, date, desc, billed); minutes не меньше 1
       if (!(p.minutes > 0)) { toast('Сколько времени ушло? Напишите, например, «1,5 ч консультация» или «30 мин звонок»', true); return; }
-      await put('time', { id: uid('В'), caseNum: c.number || '', caseId: c.id, minutes: Math.max(1, Math.round(p.minutes)), date: p.due || todayISO(), desc: (p.title || '').slice(0, 300), billed: false, createdAt: Date.now() });
+      await put('time', { id: uid('В'), caseNum: c.number || '', caseId: c.id, minutes: Math.max(1, Math.round(p.minutes)), date: p.due || todayISO(), desc: p.title || '', billed: false, createdAt: Date.now() });
       toast('Записано ' + noteHM(p.minutes) + (p.title ? ' — ' + p.title : ''));
     } else {
-      await put('caseEvents', { id: uid('СБ'), caseId: c.id, caseNum: c.number || '', ts: Date.now(), field: 'note', from: '', to: text.slice(0, 2000), source: 'note' });
+      if (text.length > 20000) { toast('Не записано: текст длиннее 20 000 знаков — разделите его на части', true); return; }
+      await put('caseEvents', { id: uid('СБ'), caseId: c.id, caseNum: c.number || '', ts: Date.now(), field: 'note', from: '', to: text, source: 'note' });
       toast('Заметка записана в ленту дела');
     }
   } catch (e) { logErr('note:save', e); toast('Не удалось записать — подробности в журнале ошибок', true); return; }
@@ -23181,7 +23225,8 @@ async function noteBackToCard(caseId) { sheetBack(true); await caseFeedReload(ca
 async function noteSave(id) {
   const e = await getOne('caseEvents', id); if (!e) { fErr('Заметка не найдена — возможно, удалена на другом устройстве'); return; }
   const t = fv('nt-text'); if (!t) { fErr('Заметка пустая — если она не нужна, нажмите «Удалить»'); return; }
-  try { e.to = t.slice(0, 2000); e.editedAt = Date.now(); await put('caseEvents', e); } catch (err) { logErr('note:edit', err); fErr('Не удалось сохранить — подробности в журнале ошибок'); return; }
+  if (t.length > 20000) { fErr('Текст длиннее 20 000 знаков — сократите его или разделите на две заметки'); return; }
+  try { e.to = t; e.editedAt = Date.now(); await put('caseEvents', e); } catch (err) { logErr('note:edit', err); fErr('Не удалось сохранить — подробности в журнале ошибок'); return; }
   toast('Заметка сохранена'); await noteBackToCard(e.caseId);
 }
 async function noteDelete(id) {
@@ -25449,6 +25494,15 @@ async function leadToCase(id, clientChoice) {
 async function leadToCaseRun(id, clientChoice) {
   const l = await getOne('leads', id); if (!l) { toast('Обращение не найдено', true); return; }
   if (l.convertedCaseId && await getOne('cases', l.convertedCaseId)) { toast('Дело по этому обращению уже создано'); closeSheet(); openCaseSheet(l.convertedCaseId); return; }
+  // сборка 396 (A02): дело записалось, а обращение — нет (сбой записи, программу закрыли): повтор открывает то же дело, а не создаёт второе
+  const had = (await getAll('cases')).find(c => c && c.leadId === id);
+  if (had) {
+    try {
+      for (const m of (await getAll('mail')).filter(m => m.leadId === id && !m.caseId)) { m.caseNum = had.number; m.caseId = had.id; await put('mail', m); }
+      await put('leads', { ...l, status: 'Взято в работу', convertedCaseId: had.id, updatedAt: Date.now() });
+    } catch (e) { logErr('lead:case:again', e); toast('Дело ' + (had.number || '') + ' уже создано, но отметить обращение не удалось: ' + ((e && e.message) || 'сбой записи'), true); closeSheet(); openCaseSheet(had.id); return; }
+    toast('Дело по этому обращению уже создано: ' + (had.number || '')); closeSheet(); openCaseSheet(had.id); return;
+  }
   // номер — как у формы дела: дела в корзине и записи-сироты держат свои номера
   const allCases = typeof numberingCases === 'function' ? await numberingCases() : await getAll('cases');
   const number = typeof nextCaseNo === 'function' ? nextCaseNo(allCases, typeof orphanCaseNums === 'function' ? await orphanCaseNums(allCases) : []) : '';
@@ -26933,8 +26987,18 @@ const INBOX_TYPES = { hearing: ['Заседание', 'scale'], deadline: ['Ср
 let INBOX_PENDING = null, INBOX_UNDO = null;
 function inboxItems() { const a = lsJSON(INBOX_KEY, []); return Array.isArray(a) ? a.filter(x => x && x.id && x.text) : []; }
 // сборка 222 (Д-02): убранные записи запоминаются (crm_inbox_del) — при обмене они не возвращаются с другого устройства
-function inboxSave(list) { try { const keep = new Set((list || []).map(x => x && x.id)), gone = inboxItems().filter(x => !keep.has(x.id)); if (gone.length) { const d = lsJSON('crm_inbox_del', {}) || {}, t = Date.now(); for (const x of gone) d[x.id] = t; localStorage.setItem('crm_inbox_del', JSON.stringify(d)); } } catch (e) { logErr('inbox:del', e); } localStorage.setItem(INBOX_KEY, JSON.stringify((list || []).slice(0, 200))); if (typeof bumpSettings === 'function') bumpSettings(); }
-function inboxAdd(text) { const it = { id: uid('ИБ'), text: String(text).trim().slice(0, 2000), at: Date.now() }; inboxSave([it, ...inboxItems()]); return it; }
+// сборка 396 (A08, A09): запись не обрезается и старые не вытесняются; не помещается — программа говорит об этом, а текст остаётся в поле
+const INBOX_TEXT_MAX = 20000, INBOX_SIZE_MAX = 1500000;
+const inboxSize = list => list.reduce((a, x) => a + JSON.stringify(x).length, 0);
+function inboxSave(list) { try { const keep = new Set((list || []).map(x => x && x.id)), gone = inboxItems().filter(x => !keep.has(x.id)); if (gone.length) { const d = lsJSON('crm_inbox_del', {}) || {}, t = Date.now(); for (const x of gone) d[x.id] = t; localStorage.setItem('crm_inbox_del', JSON.stringify(d)); } } catch (e) { logErr('inbox:del', e); } localStorage.setItem(INBOX_KEY, JSON.stringify(list || [])); if (typeof bumpSettings === 'function') bumpSettings(); }
+// ответ — записанная запись или null: тогда причина уже показана, и вызвавший ввод не очищает
+function inboxAdd(text) {
+  const it = { id: uid('ИБ'), text: String(text).trim(), at: Date.now() }, list = inboxItems();
+  if (it.text.length > INBOX_TEXT_MAX) { toast('Не записано: текст длиннее 20 000 знаков — разделите его на части', true); return null; }
+  if (inboxSize(list) + it.text.length > INBOX_SIZE_MAX) { toast('Не записано: «Неразобранные» переполнены — сначала разберите прежние записи', true); return null; }
+  try { inboxSave([it, ...list]); } catch (e) { logErr('inbox:add', e); toast('Не записано: на устройстве не хватило места — текст остался в поле', true); return null; }
+  return it;
+}
 function inboxRemove(id) { inboxSave(inboxItems().filter(x => x.id !== id)); }
 // поле ввода и подсказка — внутри активного места (открытый лист или экран): закрытый лист хранит свою разметку, и поиск по всей
 // странице находил бы старое поле с тем же id (урок 51)
@@ -27027,7 +27091,7 @@ async function inboxTypedNow() {
   box.innerHTML = t ? inboxSuggestHtml(inboxParse(t, new Date(), await getAll('cases')), -1) : '';
 }
 async function inboxRefresh() { if (UI.screen === 'inbox' && !sheetIsOpen()) { await nav('inbox'); return; } const host = inboxRoot(); if (host && host !== document) host.innerHTML = await inboxBody(!!host.closest('#sheetContent')); }
-function inboxLater() { const t = inboxText(); if (!t) { toast('Напишите, что записать', true); return; } inboxAdd(t); INBOX_UNDO = null; toast('Записано в «Неразобранные»'); inboxRefresh(); }
+function inboxLater() { const t = inboxText(); if (!t) { toast('Напишите, что записать', true); return; } if (!inboxAdd(t)) return; INBOX_UNDO = null; toast('Записано в «Неразобранные»'); inboxRefresh(); }
 async function inboxDelete(id) {
   // удалённая запись из календаря больше не переносится и о её переносах не сообщается (sync/calimp.js)
   const x = inboxItems().find(i => i.id === id); if (x && x.cal && typeof calImpSkipped === 'function') calImpSkipped(x.cal.key);
@@ -27060,11 +27124,11 @@ async function inboxDirect(x, r, c) {
       INBOX_UNDO = { store: 'deadline', id: dl.id, caseId: c.id, item: x, text: 'Срок записан в дело ' + c.number + ': до ' + fmtDate(dl.date) };
     } else if (r.type === 'time') {
       if (!(r.minutes > 0)) { toast('Сколько времени ушло? Напишите, например, «1,5 ч консультация по ' + (c.number || 'делу') + '»', true); return false; }
-      const t = { id: uid('В'), caseNum: c.number || '', caseId: c.id, minutes: Math.max(1, Math.round(r.minutes)), date: r.due || todayISO(), desc: (r.title || '').slice(0, 300), billed: false, createdAt: Date.now() };
+      const t = { id: uid('В'), caseNum: c.number || '', caseId: c.id, minutes: Math.max(1, Math.round(r.minutes)), date: r.due || todayISO(), desc: r.title || '', billed: false, createdAt: Date.now() };
       await put('time', t);
       INBOX_UNDO = { store: 'time', id: t.id, item: x, text: 'Записано ' + noteHM(t.minutes) + ' по делу ' + c.number };
     } else {
-      const ev = { id: uid('СБ'), caseId: c.id, caseNum: c.number || '', ts: Date.now(), field: 'note', from: '', to: x.text.slice(0, 2000), source: 'note' };
+      const ev = { id: uid('СБ'), caseId: c.id, caseNum: c.number || '', ts: Date.now(), field: 'note', from: '', to: x.text, source: 'note' };
       await put('caseEvents', ev);
       INBOX_UNDO = { store: 'caseEvents', id: ev.id, item: x, text: 'Заметка записана в ленту дела ' + c.number };
     }
@@ -27076,13 +27140,16 @@ async function inboxDirect(x, r, c) {
 }
 async function inboxUndo() {
   const u = INBOX_UNDO; if (!u) return; INBOX_UNDO = null;
+  // запись возвращается в «Неразобранные» (набранная в строке — тоже, чтобы не потерялась)
+  // сборка 362 (O-282): с новым id — прежний уже отмечен удалённым, и при обмене запись исчезла бы
+  // сборка 396 (A09): сначала возвращается текст, потом убирается запись — не поместился, значит, ничего не отменяется
+  let back = null;
+  if (u.item && u.item.id) { back = { ...u.item, id: uid('ИБ') }; try { inboxSave([back, ...inboxItems().filter(x => x.id !== u.item.id)]); } catch (e) { logErr('inbox:undo', e); INBOX_UNDO = u; toast('Не удалось отменить: на устройстве не хватило места', true); return; } }
+  else if (u.item && u.item.text) { back = inboxAdd(u.item.text); if (!back) { INBOX_UNDO = u; return; } }
   try {
     if (u.store === 'deadline') { const c = await getOne('cases', u.caseId); const i = c && Array.isArray(c.deadlines) ? c.deadlines.findIndex(d => d && d.id === u.id) : -1; if (i >= 0) { c._delDl = Object.assign({}, c._delDl, { [u.id]: (typeof delStampAfter === 'function' ? delStampAfter(c.deadlines[i], c._delDl && c._delDl[u.id], Date.now()) : Date.now()) }); c.deadlines.splice(i, 1); await put('cases', c); } }
     else await del(u.store, u.id);
-  } catch (e) { logErr('inbox:undo', e); toast('Не удалось отменить: ' + ((e && e.message) || 'ошибка записи'), true); return; }
-  // запись возвращается в «Неразобранные» (набранная в строке — тоже, чтобы не потерялась)
-  // сборка 362 (O-282): с новым id — прежний уже отмечен удалённым, и при обмене запись исчезла бы
-  if (u.item && u.item.id) inboxSave([{ ...u.item, id: uid('ИБ') }, ...inboxItems().filter(x => x.id !== u.item.id)]); else if (u.item && u.item.text) inboxAdd(u.item.text);
+  } catch (e) { logErr('inbox:undo', e); if (back) inboxRemove(back.id); INBOX_UNDO = u; toast('Не удалось отменить: ' + ((e && e.message) || 'ошибка записи'), true); return; }
   if (u.item && u.item.cal && typeof calImpLinked === 'function') calImpLinked(u.item.cal.key, '', '');
   await refreshCasesCache(); toast('Отменено — запись снова в «Неразобранных»'); inboxRefresh();
 }
@@ -27092,7 +27159,7 @@ async function inboxOpenForm(type, r, x, c) {
   const setv = (id, v) => { const el = document.getElementById(id); if (el && v != null && v !== '') { el.value = v; el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true })); } };
   const store = { hearing: 'hearings', meeting: 'meetings', task: 'tasks', deadline: 'cases', expense: 'expenses' }[type];
   // набранная в строке запись сначала попадает в «Неразобранные»: форму закрыли без сохранения — текст не пропал
-  if (!x.id) { x = inboxAdd(x.text); const t = inboxEl('ib-text'); if (t) t.value = ''; }
+  if (!x.id) { x = inboxAdd(x.text); if (!x) return; const t = inboxEl('ib-text'); if (t) t.value = ''; }
   INBOX_PENDING = { id: x.id, store, since: Date.now(), ext: x.cal ? x.cal.key : '' };
   // из календаря — место события: у встречи в поле «Место», у заседания — в примечание (зал и суд проверьте)
   const place = x.cal && x.cal.place ? x.cal.place : '';
@@ -33043,7 +33110,7 @@ ${typeof helpFig === 'function' ? helpFig('navw') : ''}
 ${typeof helpFig === 'function' ? helpFig('topsearch') : ''}
 <p><b>Ближайшее заседание — первым.</b> Карточка ближайшего заседания (время, дело, суд, что подготовить, кнопка «Подготовлено» или «Открыть заседание») стоит первой и на телефоне — выше «Требует внимания»; на компьютере — вверху правой колонки. На телефоне карточка короче: предмет спора и форма участия — в самом заседании. Если вы уже переставили блоки («Настроить экран»), ваш порядок не меняется. В блоке «В работе» на телефоне — три дела, остальные — «Все дела».</p>
 <p><b>Сводка недели.</b> С понедельника на «Сегодня» — блок «Сводка недели»: сколько просрочено сроков и задач, дел без движения 30 дней и больше, неоплаченных счетов (срок оплаты прошёл или они выставлены месяц назад) и доверителей, ждущих ответа; нажатие на строку открывает нужный экран. «Скрыть до следующей недели» убирает блок до понедельника. При включённых напоминаниях в Telegram та же сводка приходит накануне и утром в понедельник — только числа, без имён и номеров дел.</p>
-<p><b>Проверка копии на сервере.</b> Раз в 30 дней, когда подключён личный сервер и введён пароль шифрования, программа сама скачивает базу с сервера, расшифровывает её и разбирает так же, как при восстановлении, и сравнивает число дел, заседаний, доверителей, задач, счетов и документов с устройством. В базу ничего не записывается. Итог — на «Сегодня»: «Копия на сервере читается» (неделю), «Копия на сервере читается не полностью» — если часть записей или файлов прочитать не удалось, с перечнем, — или «Копию на сервере проверить не удалось» с причиной. «Проверить сейчас» — в любой момент.</p>
+<p><b>Проверка копии на сервере.</b> Раз в 30 дней, когда подключён личный сервер и введён пароль шифрования, программа сама скачивает базу с сервера, расшифровывает её и разбирает так же, как при восстановлении, и сравнивает все разделы базы с устройством: нет ли в копии записей или правок, которые есть здесь (файлы документов хранятся отдельно и в это сравнение не входят). В базу ничего не записывается. Итог — на «Сегодня»: «Копия на сервере читается» (неделю), «Копия на сервере читается не полностью» — если часть записей или файлов прочитать не удалось, с перечнем, — или «Копию на сервере проверить не удалось» с причиной. «Проверить сейчас» — в любой момент.</p>
 <p><b>Порядок блоков «Сегодня»</b> можно менять. Кнопка «Настроить экран» вверху «Сегодня» открывает список блоков: стрелки «вверх» и «вниз» меняют место блока, на компьютере стрелка «влево» или «вправо» переносит блок в другую колонку, «Скрыть» убирает блок с экрана, «Показать» возвращает. «Требует внимания», «Записи на приём» и напоминания программы скрыть нельзя — в них просроченное и то, что ждёт действия; у их строк есть своё «×». На компьютере блок можно просто перетащить: наведите указатель на блок — слева вверху появится ручка из точек; потяните за неё и отпустите над другим блоком (выше или ниже него) или в пустой колонке. Отпустили блок над ним самим — порядок не меняется. Нажатие на ручку открывает тот же список. «Сбросить порядок» возвращает порядок по умолчанию. Порядок запоминается на этом устройстве: на телефоне и компьютере он может быть разным и на другие устройства не переходит.</p>
 <p><b>Цвет блоков «Сегодня».</b> В том же листе «Настроить экран» у каждого блока есть кнопка «Цвет»: выберите один из семи цветов — у края блока появится цветная полоса, по ней блок проще найти взглядом. Вид цвета выбирается там же, в листе цвета, — сразу для всех блоков: «Полоса» — полоса у края блока, «Заголовок» — заголовок блока на цветном фоне и цветными буквами, «Весь блок» — блок слегка окрашен целиком, заголовок цветной. «Без цвета» убирает цвет блока, «Сбросить цвета» — у всех блоков сразу и возвращает вид «Полоса»; «Сбросить порядок» цвета не трогает. Оттенок подстраивается под тему, цвета хранятся на этом устройстве вместе с порядком блоков.</p>
 ${typeof helpFig === 'function' ? helpFig('todaycolor') : ''}
@@ -33051,13 +33118,14 @@ ${typeof helpFig === 'function' ? helpFig('todaycolor') : ''}
 <p>Кнопка «Считать все проведёнными» в «Требует внимания» открывает список прошедших заседаний без результата. Снимите галочку у тех, что отложены или перенесены, и нажмите «Отметить». Сразу после этого 8 секунд видна кнопка «Отменить» — она вернёт прежний статус.</p>
 <p><b>«Требует внимания» целиком.</b> На телефоне в блоке видны первые три строки, на компьютере — восемь; кнопка «Показать все: N» раскрывает весь список прямо на «Сегодня», без перехода в другой раздел. Просроченные задачи на телефоне стоят в «Плане на сегодня», а не здесь; остальные строки видны, сколько бы просроченных задач ни было. Скрытый вами срок возвращается в список в свой последний день, а скрытый в последний день — назавтра, уже просроченным. В блоке «В работе» стадия дела написана так же, как в карточке дела. Доверенность, у которой до конца срока 14 дней или меньше, поднимается в списке выше обычных напоминаний. Суммы в программе показываются с копейками, если они есть (например, «1 234,50 ₽»), и без копеек, если сумма целая.</p>
 <p><b>Наложение по времени.</b> Форма заседания и встречи при сохранении предупреждает «Время занято»: от начала более раннего события до начала следующего нужно столько, сколько длится более раннее (заседание — 30 минут, встреча — своя длительность), а если одно из них — заседание в другом суде, ещё и время на дорогу (задаётся в карточке суда, по умолчанию час до каждого суда). В одном суде между заседаниями — не менее 30 минут; заседание без указанного суда считается заседанием в другом месте. Встреча 10:00–10:30 и встреча в 10:30 не накладываются; встреча 10:00–12:00 и заседание в 11:30 — накладываются. Повторное «Сохранить» записывает всё равно. Записи, пришедшие не через форму (с сайта суда, из карточки КАД, с другого устройства, из онлайн-записи), «Сегодня» проверяет само на 60 дней вперёд и показывает строку «Наложение по времени»; «Не ошибка» убирает её, пока не изменится время одной из записей.</p>
-<p id="help-repeat"><b>Повторяющаяся задача.</b> В форме задачи поле «Повторять»: каждую неделю или каждый месяц. Отметите «Выполнено» — программа сама создаст следующую на новую дату; пропущенные повторы не накапливаются. Чтобы прекратить, откройте задачу и выберите «Не повторять».</p>
+<p id="help-repeat"><b>Повторяющаяся задача.</b> В форме задачи поле «Повторять»: каждую неделю или каждый месяц. Отметите «Выполнено» — программа сама создаст следующую на новую дату; пропущенные повторы не накапливаются. Сняли отметку «выполнено» — следующая задача, если вы её не меняли, уходит в корзину. Чтобы прекратить, откройте задачу и выберите «Не повторять».</p>
 <h3>Быстрая запись</h3>
 <p>«Создать» → «Быстрая запись» (или раздел «Быстрые записи»): одна фраза, как в блокноте. Программа предложит, что это:</p>
 <ul><li>дата и «заседание» — заседание (откроется форма с заполненными полями);</li><li>«до 15.10 …» — срок в деле;</li><li>«встреча», «консультация» — встреча;</li><li>другая дата («завтра», «в пятницу», «через 3 дня», «12.10», «5 октября», «в 10:30») — задача: откроется форма задачи, текст записи — в «Примечании», срок и время заполнены, название впишите сами;</li><li>без даты — заметка в ленту дела.</li></ul>
 <p>Время можно писать и без минут: «в 10» — 10:00, «в 9 утра» — 09:00, «в 7 вечера» — 19:00. «В 10 января», «в 3 дня», «в 2 раза» временем не считаются. Дело программа узнаёт по номеру («по Д-42» без года — дело Д-42 текущего года, «по Д-42/2025» — как написано) или по фамилии доверителя.</p>
 <p>Дело программа ищет по номеру, номеру в суде или фамилии доверителя. Если подходит несколько дел или ни одного — нажмите «Выбрать дело». «Так и есть» записывает сразу срок, заметку и учёт времени, а задачу, заседание и встречу открывает формой; «Отменить» возвращает запись. Некогда — «В неразобранные».</p>
-<p>Неразобранные быстрые записи расходятся между устройствами вместе с настройками: записи, сделанные на телефоне и на компьютере независимо, после обмена есть на обоих, а разобранная или удалённая запись не возвращается с другого устройства. Настройки (тема, прайс, чек-листы и другие) при обмене сравниваются по каждой отдельно — правка на одном устройстве не затирает другую правку на другом.</p>` },
+<p>Текст записи сохраняется целиком, до 20 000 знаков, и старые неразобранные записи новыми не вытесняются. Если запись не поместилась, программа скажет об этом, а текст останется в поле.</p>
+<p>Неразобранные быстрые записи расходятся между устройствами вместе с настройками: записи, сделанные на телефоне и на компьютере независимо, после обмена есть на обоих; изменённая на одном из них остаётся в последнем виде, а разобранная или удалённая запись не возвращается с другого устройства. Настройки (тема, прайс, чек-листы и другие) при обмене сравниваются по каждой отдельно — правка на одном устройстве не затирает другую правку на другом.</p>` },
   { id: 'cases', title: 'Дела, сроки, стадии', html: `
 <h3 id="help-cases-list">Список дел и поиск</h3>
 <p id="help-pin"><b>Закрепить важное дело.</b> Карточка дела → «Ещё» → «Закрепить». Дело со звёздочкой стоит первым в списке «Дела» и отдельной кнопкой вверху экрана «Сегодня» — на всех ваших устройствах. «Открепить» — там же.</p>
@@ -33239,7 +33307,7 @@ ${typeof helpFig === 'function' ? helpFig('docdiff') : ''}
 <p>«Доверенности» — реестр с контролем срока. Срок не указан — доверенность действует год со дня совершения; без даты совершения она ничтожна (п. 1 ст. 186 ГК РФ). За 30 дней до окончания доверенность появляется на «Сегодня».</p>
 <p>Доверенность на дату заседания: если по делу в реестре есть доверенности (по этому делу или общие доверенности доверителя), а на дату назначенного заседания в ближайшие 90 дней ни одна не действует — на «Сегодня» строка «Доверенность не действует на дату заседания» с кнопкой «Новая доверенность», а в форме заседания — предупреждение. Если доверенностей в реестре нет вовсе, программа молчит (например, участие по ордеру). С включёнными напоминаниями в Telegram приходит сообщение о доверенности за 30 и 7 дней до окончания и в последний день — по умолчанию без имени доверителя: «Доверенность по делу …».</p>
 <p>«Вставить реквизиты из текста» — в форме доверителя и в блоке противной стороны формы дела: вставьте карточку организации из письма или договора и нажмите «Разобрать». Программа найдёт ИНН, КПП, ОГРН, адрес с индексом, телефон, почту, банк, БИК и счета и сверит контрольные цифры ИНН, ОГРН и счетов (по БИК); номер, у которого цифра не сходится, не подставляется. Разбор идёт на устройстве, текст никуда не отправляется. У доверителя банковские реквизиты, КПП и ОГРН записываются строкой в «Примечание» — своих полей для них нет. «Проверить по ИНН в ЕГРЮЛ» — запрос в DaData по нажатию.</p>
-<p>«Обращения» — заявки до заключения соглашения: срок ответа на претензию, статус, «Создать дело» — дело и доверитель заполняются из обращения.</p>
+<p>«Обращения» — заявки до заключения соглашения: срок ответа на претензию, статус, «Создать дело» — дело и доверитель заполняются из обращения. Если запись прервалась на середине, нажмите «Создать дело» ещё раз: откроется уже созданное дело, второго не появится.</p>
 <h3>Онлайн-запись на консультацию</h3>
 <p>Доверитель открывает страницу записи на вашем личном сервере, выбирает свободное время и оставляет имя, телефон и тему. Нужен подключённый личный сервер («Синхронизация»).</p>
 <ol><li>Настройки → «Онлайн-запись на консультацию» → «Включить онлайн-запись»; укажите дни и часы приёма, перерыв, длительность, адрес и телефон, которые увидит доверитель.</li>
@@ -35556,7 +35624,7 @@ function shareFromApp() {
     } catch (e) { logErr('sharein:read', e); bad.push(String(m.name || 'файл')); }
   });
   try { app.shareDone(); } catch (e) { logErr('sharein:done', e); }
-  return { text: String(meta.text || '').slice(0, 20000), subject: String(meta.subject || '').slice(0, 300), files, bad };
+  return { text: String(meta.text || '').slice(0, 200000), subject: String(meta.subject || '').slice(0, 300), files, bad };
 }
 // приложение зовёт, пока не получит «ok»; до загрузки и под PIN — «wait»
 function crmShareIn() {
@@ -35585,7 +35653,7 @@ async function shareOpen(x) {
 async function shareNew() {
   const x = SHARE_IN; if (!x) { toast('Файл уже записан или передан заново', true); return; }
   const m = shareModel(x, []), t = x.text.trim();
-  await openMailForm('', { dir: 'in', channel: m.tracks[0] ? 'Почта России' : 'Другое', barcode: m.tracks[0] || '', title: m.title, body: t && t !== m.title ? t.slice(0, 2000) : '', share: x.id });
+  await openMailForm('', { dir: 'in', channel: m.tracks[0] ? 'Почта России' : 'Другое', barcode: m.tracks[0] || '', title: m.title, body: t && t !== m.title ? t : '', share: x.id });
 }
 // файлы — к записанному отправлению; первый сбой не мешает остальным. Возвращает число приложенных
 async function shareAttach(mailId, shareId) {
@@ -35606,7 +35674,8 @@ async function shareChoose() {
   const list = (await getAll('mail')).filter(m => m && !m._deleted).sort((a, b) => (b._upd || b.createdAt || 0) - (a._upd || a.createdAt || 0)).slice(0, 50);
   openSheet('К какому отправлению', list.length ? `<div class="list-rows" id="sh-list">${list.map(m => `<button type="button" class="list-btn" onclick="shareTo('${jsq(m.id)}')"><span>${esc(m.title || m.barcode || 'Без темы')}</span><span class="muted small">${esc([m.dir === 'in' ? 'входящее' : 'исходящее', m.caseNum, m.date ? fmtDate(m.date) : ''].filter(Boolean).join(' · '))}</span></button>`).join('')}</div>` : emptyState('mail', 'Отправлений пока нет'), true);
 }
-function shareNote() { const x = SHARE_IN; if (!x) return; inboxAdd([x.subject, x.text].map(s => String(s || '').trim()).filter(Boolean).join('\n')); SHARE_IN = null; closeSheet(); toast('Записано в «Неразобранные»'); }
+// сборка 396 (A08): длинный текст делится на записи «часть 1 из 2» — поля, чтобы сократить его самому, в этом листе нет
+function shareNote() { const x = SHARE_IN; if (!x) return; const t = [x.subject, x.text].map(s => String(s || '').trim()).filter(Boolean).join('\n'), k = t.length > 20000 ? Math.ceil(t.length / 19900) : 1; for (let i = k; i >= 1; i--) if (!inboxAdd(k === 1 ? t : '(часть ' + i + ' из ' + k + ') ' + t.slice((i - 1) * 19900, i * 19900))) return; SHARE_IN = null; closeSheet(); toast('Записано в «Неразобранные»'); }
 
 // ▼▼▼ ui/gasdata.js
 // ═══ ui/gasdata.js — данные дела для электронной подачи (O-292, п. 6; поручение 08.12.2026) ═══
@@ -35985,6 +36054,8 @@ function weekRemindItem(m, today) {
 // следующей удачной проверки (сбой); «Проверить сейчас» — в любой момент.
 const RESTORE_CHECK_KEY = 'crm_restore_check', RESTORE_CHECK_HIDE = 'crm_restore_check_hidden', RESTORE_CHECK_DAYS = 30, RESTORE_SHOW_DAYS = 7;
 const RESTORE_MAIN = [['cases', 'дел', 'дело', 'дела'], ['hearings', 'заседаний', 'заседание', 'заседания'], ['clients', 'доверителей', 'доверитель', 'доверителя'], ['tasks', 'задач', 'задача', 'задачи'], ['finance', 'счетов', 'счёт', 'счёта'], ['documents', 'документов', 'документ', 'документа']];
+// сборка 396 (A13): сравниваются все разделы базы, а не шесть главных; файлы версий (docBlobs) в копию на сервере не входят — они хранятся отдельно
+const restoreStores = () => (typeof STORES !== 'undefined' ? STORES : RESTORE_MAIN.map(x => x[0])).filter(s => s !== 'docBlobs');
 let RESTORE_CHECK_ON = false;
 const restoreAlive = rows => (rows || []).filter(r => r && !r._deleted).length;
 // local, copy — { store: [записи] }; итог: строки сравнения и признак «на устройстве больше» (неотправленные правки)
@@ -35992,8 +36063,8 @@ function restoreCompare(local, copy) {
   const rows = RESTORE_MAIN.map(([s, many, one, few]) => ({ store: s, one, few, many, local: restoreAlive(local[s]), copy: restoreAlive(copy[s]) }));
   // сборка 353 (O-274, A-10): одинаковое число записей не значит «копия свежая» — сравниваются и версии: правка, удаление, которых в копии нет
   let stale = 0;
-  for (const [s] of RESTORE_MAIN) { const m = new Map((copy[s] || []).filter(Boolean).map(x => [x.id, Number(x._upd) || 0])); for (const x of local[s] || []) if (x && x.id != null && (m.has(x.id) ? (Number(x._upd) || 0) > m.get(x.id) : !x._deleted)) stale++; }
-  return { rows, stale, behind: stale > 0 || rows.some(r => r.copy < r.local) };
+  for (const s of restoreStores()) { const m = new Map((copy[s] || []).filter(Boolean).map(x => [x.id, Number(x._upd) || 0])); for (const x of local[s] || []) if (x && x.id != null && (m.has(x.id) ? (Number(x._upd) || 0) > m.get(x.id) : !x._deleted)) stale++; }
+  return { rows, stale, behind: stale > 0 || restoreStores().some(s => restoreAlive(copy[s]) < restoreAlive(local[s])) };
 }
 function restoreCheckLoad() { try { return JSON.parse(localStorage.getItem(RESTORE_CHECK_KEY) || 'null'); } catch (e) { return null; } }
 function restoreCheckSave(st) { try { localStorage.setItem(RESTORE_CHECK_KEY, JSON.stringify(st)); } catch (e) { logErr('restore:save', e); } }
@@ -36014,7 +36085,7 @@ async function restoreCheckRun(silent) {
       if (dump) {
         const v = validateBackup(dump);
         if (!v || !v.ok) st = { at, ok: false, error: (v && v.error) || 'копия не прошла проверку' };
-        else { const local = {}; for (const s of RESTORE_MAIN.map(x => x[0])) local[s] = await getAllRaw(s); const cmp = restoreCompare(local, v.parsed ? v.parsed.data : dump.data);
+        else { const local = {}; for (const s of restoreStores()) local[s] = await getAllRaw(s); const cmp = restoreCompare(local, v.parsed ? v.parsed.data : dump.data);
           st = { at, ok: true, ver: Number(g.ver || 0), exportedAt: Number(dump._exportedAt || 0), rows: cmp.rows.map(r => [r.store, r.copy, r.local]), behind: cmp.behind, stale: cmp.stale, losses: (v.losses || []).slice(0, 6) }; }
       }
     }
@@ -37119,6 +37190,7 @@ async function phonePlanDone(id, on) {
   try {
     const r = await upd('tasks', id, t => { if (!!t.done === !!on) return false; if (on) { t.done = true; t.doneAt = todayISO(); } else { t.done = false; delete t.doneAt; } });
     toast(r ? (on ? 'Задача выполнена' : 'Отметка «выполнено» снята') : 'Задача не найдена или уже отмечена'); if (r && on && typeof taskRepeatNext === 'function') await taskRepeatNext(id);
+    if (r && !on && typeof taskRepeatUndo === 'function') { const o = await taskRepeatUndo(id); if (o) toast('Отметка снята; следующая такая задача — ' + fmtDate(o.due) + ' — убрана в корзину'); }
   } catch (e) { logErr('plan:done', e); toast('Не удалось сохранить отметку — подробности в журнале ошибок', true); return; }
   // отметка не сбрасывает место в ленте
   const box = () => typeof document === 'object' ? document.getElementById('phone-day') : null, top = (box() || {}).scrollTop || 0;
