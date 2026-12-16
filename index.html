@@ -10,8 +10,8 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Санегор">
 <link rel="manifest" id="manifest-placeholder">
-<meta name="build" content="16.12.2026 08:05 · ef1a166">
-<meta name="build-no" content="396">
+<meta name="build" content="16.12.2026 09:51 · 3e6288b">
+<meta name="build-no" content="397">
 <meta name="theme-color" content="#172c48">
 <title>Санегор</title>
 <style>
@@ -224,6 +224,8 @@ html[data-prof=law] .adv-only,html:not([data-prof=law]) .law-only{display:none!i
 .agenda-stripe.task{border-color:var(--warn)}
 .agenda-stripe.deadline{border-color:var(--bad)}
 .agenda-stripe.done{opacity:.7}
+/* сборка 397 (O-315): выполненные задача и срок в календаре зачёркнуты, как отменённое заседание в сетке */
+.agenda-stripe.struck .agenda-title{text-decoration:line-through}
 .agenda-row .badge{margin-top:8px}
 .day-mark{font-size:var(--fs-xs);color:var(--text-muted);text-transform:uppercase;letter-spacing:.06em;padding:10px 20px;background:var(--surface2);border-bottom:1px solid var(--line)}
 .upcoming-hero{background:var(--inv);color:var(--inv-ink);padding:20px 22px 22px;border-radius:var(--radius)}
@@ -16628,7 +16630,8 @@ function shellRender() {
 async function navOverdueRefresh() {
   if (!UI.ready || typeof tasksModel !== 'function') return;
   let n = 0;
-  try { n = tasksModel(await getAll('cases'), await getAll('tasks'), { tab: 'all', range: 'all' }, typeof todayKeyISO === 'function' ? todayKeyISO() : todayISO()).counts.overdue || 0; } catch (e) { logErr('nav:overdue', e); return; }
+  // сборка 397 (аудит 392, A22): тот же отбор по ответственному, что на экране «Задачи и сроки»
+  try { const all = await getAll('cases'), rc = typeof respCtx === 'function' ? respCtx(all) : null, ts = await getAll('tasks'); n = tasksModel(rc ? all.filter(rc.cases) : all, rc ? rc.recs(ts) : ts, { tab: 'all', range: 'all' }, typeof todayKeyISO === 'function' ? todayKeyISO() : todayISO()).counts.overdue || 0; } catch (e) { logErr('nav:overdue', e); return; }
   document.querySelectorAll('.nav-overdue').forEach(el => { el.textContent = n > 99 ? '99+' : String(n); el.hidden = !n; el.title = n ? 'Просрочено: ' + n : ''; });
   document.querySelectorAll('.bottom-nav [data-nav=tasks]').forEach(b => b.setAttribute('aria-label', 'Задачи и сроки' + (n ? ', просрочено ' + n : '')));
 }
@@ -24252,8 +24255,13 @@ function calEvents(d, from, to) {
   (d.hearings || []).forEach(h => { if (!h || !inR(h.date)) return; const c = caseOf(h), mk = matterOf(h);
     out.push({ date: h.date, time: h.time || '', type: 'hearing', id: h.id, title: (mk ? 'Заседание (' + MATTER_LABEL[mk] + ')' : 'Заседание') + ' · ' + (title(c, h.caseNum) || 'дело не указано'), matter: mk, judge: todayJudgeOf(h, c), subject: (c && (c.subject || c.category)) || '', client: (c && short(c.client)) || '', number: (c && c.number) || h.caseNum || '', sub: [hearingCourtOf(h, c), h.room ? 'зал ' + h.room : ''].filter(Boolean).join(' · '), status: h.status || 'Назначено', muted: h.status === 'Отменено' || h.status === 'Проведено' }); });
   (d.meetings || []).forEach(m => { if (m && inR(m.date)) out.push({ date: m.date, time: m.time || '', type: 'meeting', id: m.id, title: 'Встреча · ' + (m.with || 'без участника'), sub: [m.place, m.caseNum].filter(Boolean).join(' · '), status: '' }); });
-  (d.tasks || []).forEach(t => { if (t && !t.done && inR(t.due)) out.push({ date: t.due, time: t.time || '', type: 'task', id: t.id, title: t.title || 'Задача', sub: title(caseOf(t), t.caseNum), status: '' }); });
-  cases.filter(c => c && !c.archived && c.status !== 'Завершено').forEach(c => (c.deadlines || []).forEach(dl => { if (dl && !dl.done && inR(dl.date)) out.push({ date: dl.date, time: '', type: 'deadline', id: c.id, title: 'Срок · ' + (dl.title || 'срок'), sub: title(c), status: '' }); }));
+  // сборка 397 (O-315; поручение пользователя 13.12.2026): выполненные задачи и сроки остаются — done, приглушены и зачёркнуты. Срок, который
+  // программа сняла сама (акт отменён, сторона жалобы изменена, истёк до записи с сайта), выполненным не был — его в календаре нет, как и раньше
+  const fin = done => done ? { status: 'Выполнено', muted: true, done: true } : { status: '' };
+  const dlShown = dl => !dl.done || typeof dlDoneWhy !== 'function' || ['', 'docFiled', 'filed'].includes(dlDoneWhy(dl));
+  (d.tasks || []).forEach(t => { if (t && inR(t.due)) out.push({ date: t.due, time: t.time || '', type: 'task', id: t.id, title: t.title || 'Задача', sub: title(caseOf(t), t.caseNum), ...fin(t.done) }); });
+  // сборка 397 (аудит 392, A20): dlId — ключ самого срока, нажатие открывает его, а не карточку дела
+  cases.filter(c => c && !c.archived && c.status !== 'Завершено').forEach(c => (c.deadlines || []).forEach((dl, i) => { if (dl && inR(dl.date) && dlShown(dl)) out.push({ date: dl.date, time: '', type: 'deadline', id: c.id, dlId: typeof dlKey === 'function' ? dlKey(dl, i) : dl.id || '', title: 'Срок · ' + (dl.title || 'срок'), sub: title(c), ...fin(dl.done) }); }));
   return out.sort((a, b) => a.date.localeCompare(b.date) || (a.time || '99:99').localeCompare(b.time || '99:99') || a.title.localeCompare(b.title, 'ru'));
 }
 // ФИО человека — «Фамилия И. О.» (для узкой плитки месяца); организация, ИП, несколько лиц, уже сокращённое — как есть
@@ -24278,6 +24286,12 @@ function calChip(e) {
   // сборка 236 (O-106, шаг 1): заседание о расходах или обеспечении — короткая пометка в конце
   return (e.time ? e.time + ' ' : '') + what + (e.matter && typeof MATTER_BADGE === 'object' ? ' · ' + MATTER_BADGE[e.matter] : '');
 }
+// выбранный день месяца: нажатый; без него — сегодня, а в другом месяце — первое число
+function calDayOf(opts, today) { const ym = /^\d{4}-\d{2}$/.test(opts.month || '') ? opts.month : today.slice(0, 7); return opts.day && opts.day.slice(0, 7) === ym ? opts.day : (today.slice(0, 7) === ym ? today : ym + '-01'); }
+// сборка 397 (аудит 392, A19): смещение недели дня iso от текущей недели
+function calWeekOf(iso, today) { return Math.round((parseLocalDate(calMonday(iso)) - parseLocalDate(calMonday(today))) / (7 * 864e5)); }
+// сборка 397 (O-315): в клетке месяца место для двух записей — сначала невыполненное; в счёт событий выполненные задачи и сроки не идут
+const calOpenFirst = a => [...a.filter(e => !e.done), ...a.filter(e => e.done)], calOpenN = a => a.filter(e => !e.done).length;
 // opts: { view, month: 'YYYY-MM', week: смещение недель от текущей, day: выбранный день (месяц), past: показывать прошедшие (список) }
 function calendarModel(d, opts, now) {
   const today = localISO(now), view = ['month', 'week', 'list'].includes(opts.view) ? opts.view : 'month';
@@ -24285,20 +24299,20 @@ function calendarModel(d, opts, now) {
   if (view === 'month') {
     const ym = /^\d{4}-\d{2}$/.test(opts.month || '') ? opts.month : today.slice(0, 7), first = ym + '-01', start = calMonday(first);
     const evs = calEvents(d, start, calAddDays(start, 41)), by = {}; evs.forEach(e => (by[e.date] = by[e.date] || []).push(e));
-    const day = opts.day && opts.day.slice(0, 7) === ym ? opts.day : (today.slice(0, 7) === ym ? today : first);
+    const day = calDayOf(opts, today);
     // сборка 249 (снимки пользователя 05.11.2026 с планшета): «Ноябрь 2026 г.» переносилось на две строки — заголовок без «г.»
     m.month = { ym, title: parseLocalDate(first).toLocaleDateString('ru-RU', { month: 'long', year: 'numeric' }).replace(/\s*г\.$/, ''), day,
-      cells: Array.from({ length: 42 }, (_, i) => { const date = calAddDays(start, i); return { date, n: Number(date.slice(8)), dim: date.slice(0, 7) !== ym, today: date === today, selected: date === day, items: by[date] || [] }; }),
-      dayItems: by[day] || [], total: evs.filter(e => e.date.slice(0, 7) === ym).length };
+      cells: Array.from({ length: 42 }, (_, i) => { const date = calAddDays(start, i); return { date, n: Number(date.slice(8)), dim: date.slice(0, 7) !== ym, today: date === today, selected: date === day, items: calOpenFirst(by[date] || []) }; }),
+      dayItems: by[day] || [], dayTotal: calOpenN(by[day] || []), total: calOpenN(evs.filter(e => e.date.slice(0, 7) === ym)) };
   } else if (view === 'week') {
     const monday = calAddDays(calMonday(today), 7 * (Number(opts.week) || 0)), names = ['Понедельник', 'Вторник', 'Среда', 'Четверг', 'Пятница', 'Суббота', 'Воскресенье'];
     const evs = calEvents(d, monday, calAddDays(monday, 6)), by = {}; evs.forEach(e => (by[e.date] = by[e.date] || []).push(e));
-    m.week = { monday, sunday: calAddDays(monday, 6), offset: Number(opts.week) || 0, total: evs.length,
+    m.week = { monday, sunday: calAddDays(monday, 6), offset: Number(opts.week) || 0, total: calOpenN(evs),
       days: Array.from({ length: 7 }, (_, i) => { const date = calAddDays(monday, i); return { date, name: names[i], today: date === today, items: by[date] || [] }; }) };
   } else {
     const evs = calEvents(d, '0000-01-01', '9999-12-31'), group = list => { const out = []; list.forEach(e => { const g = out[out.length - 1]; if (g && g.date === e.date) g.items.push(e); else out.push({ date: e.date, items: [e] }); }); return out; };
     const upcoming = evs.filter(e => e.date >= today), past = evs.filter(e => e.date < today).sort((a, b) => b.date.localeCompare(a.date) || (a.time || '99:99').localeCompare(b.time || '99:99'));
-    m.list = { upcoming: group(upcoming), past: opts.past ? group(past) : [], pastTotal: past.length, upcomingTotal: upcoming.length };
+    m.list = { upcoming: group(upcoming), past: opts.past ? group(past) : [], pastTotal: past.length, upcomingTotal: calOpenN(upcoming) };
   }
   return m;
 }
@@ -24306,7 +24320,11 @@ function calendarModel(d, opts, now) {
 // ── экран ──
 function calPrefs() { const v = localStorage.getItem(CAL_VIEW_KEY); return { view: ['month', 'week', 'list'].includes(v) ? v : 'month', month: UI.calMonth || '', week: UI.calWeek || 0, day: UI.calDay || '', past: !!UI.calPast }; }
 function calSet(k, v) {
-  if (k === 'view') { localStorage.setItem(CAL_VIEW_KEY, v); bumpSettings(); }
+  if (k === 'view') {
+    // сборка 397 (аудит 392, A19): «Неделя» из «Месяца» — неделя выбранного дня, а не всегда текущая
+    const p = calPrefs(), today = localISO(typeof tzNow === 'function' ? tzNow() : new Date()); if (v === 'week' && p.view === 'month') UI.calWeek = calWeekOf(calDayOf(p, today), today);
+    localStorage.setItem(CAL_VIEW_KEY, v); bumpSettings();
+  }
   else if (k === 'month') { const p = calPrefs(), [y, mo] = (p.month || localISO(typeof tzNow === 'function' ? tzNow() : new Date()).slice(0, 7)).split('-').map(Number); const d = new Date(y, mo - 1 + Number(v), 1); UI.calMonth = v === 0 ? '' : localISO(d).slice(0, 7); if (v === 0) UI.calDay = ''; }
   else if (k === 'week') UI.calWeek = v === 0 ? 0 : (UI.calWeek || 0) + Number(v);
   // сборка 352 (пользователь 06.12.2026: «внизу видны 1, 2, 3 января… не кликабельны»): день соседнего месяца открывает тот месяц
@@ -24322,19 +24340,19 @@ SCREENS.calendar = async function () {
   const p = calPrefs(), m = calendarModel(d, p, typeof tzNow === 'function' ? tzNow() : new Date());
   const views = CAL_VIEWS.map(([k, t, i]) => `<button type="button" class="button small-btn" aria-pressed="${m.view === k}" onclick="calSet('view','${k}')">${icon(i, 'icon-sm')}${esc(t)}</button>`).join('');
   const dayLabel = iso => todayDayLabel(iso, m.today) + (todayDayDiff(iso, m.today) === 0 || Math.abs(todayDayDiff(iso, m.today)) === 1 ? ' · ' + parseLocalDate(iso).toLocaleDateString('ru-RU', { day: 'numeric', month: 'long' }) : '');
-  const row = x => `<button type="button" class="agenda-row" onclick="todayOpen('${x.type}', '${jsq(x.id)}')"><span class="agenda-time">${esc(x.time || ({ task: 'задача', deadline: 'срок' }[x.type] || '—'))}</span>
-    <span class="agenda-stripe ${x.type}${x.muted ? ' done' : ''}"><span class="agenda-title">${typeof eventIcon === 'function' ? eventIcon(x.type) : ''}${x.type === 'hearing' && x.client ? `Заседание${x.matter && typeof MATTER_LABEL === 'object' ? ' (' + esc(MATTER_LABEL[x.matter]) + ')' : ''} · ${esc(x.client)}<span class="l-long">${esc(x.number ? ' · ' + x.number : '')}</span>` : esc(x.title)}</span>${x.judge ? `<span class="agenda-judge">Судья: ${esc(x.judge)}</span>` : ''}${x.subject ? `<span class="agenda-sub">${esc(x.subject)}</span>` : ''}${x.sub ? `<span class="agenda-sub">${esc(x.sub)}</span>` : ''}${x.status ? badge(x.status, x.status === 'Проведено' ? 'good' : x.status === 'Дата прошла' ? 'warn' : x.status === 'Отменено' ? '' : 'accent') : ''}</span></button>`;
+  const row = x => `<button type="button" class="agenda-row" onclick="${x.type === 'deadline' && x.dlId ? `openDeadlineSheet('${jsq(x.id)}', '${jsq(x.dlId)}')` : `todayOpen('${x.type}', '${jsq(x.id)}')`}"><span class="agenda-time">${esc(x.time || ({ task: 'задача', deadline: 'срок' }[x.type] || '—'))}</span>
+    <span class="agenda-stripe ${x.type}${x.muted ? ' done' : ''}${x.done ? ' struck' : ''}"><span class="agenda-title">${typeof eventIcon === 'function' ? eventIcon(x.type) : ''}${x.type === 'hearing' && x.client ? `Заседание${x.matter && typeof MATTER_LABEL === 'object' ? ' (' + esc(MATTER_LABEL[x.matter]) + ')' : ''} · ${esc(x.client)}<span class="l-long">${esc(x.number ? ' · ' + x.number : '')}</span>` : esc(x.title)}</span>${x.judge ? `<span class="agenda-judge">Судья: ${esc(x.judge)}</span>` : ''}${x.subject ? `<span class="agenda-sub">${esc(x.subject)}</span>` : ''}${x.sub ? `<span class="agenda-sub">${esc(x.sub)}</span>` : ''}${x.status ? badge(x.status, x.status === 'Проведено' || x.done ? 'good' : x.status === 'Дата прошла' ? 'warn' : x.status === 'Отменено' ? '' : 'accent') : ''}</span></button>`;
   const rows = items => items.map(row).join('');
   const nav3 = (prev, next, label, reset) => `<div class="cal-nav">${iconBtn('Назад', prev, 'chevron-left')}<span class="cal-title">${esc(label)}</span>${iconBtn('Вперёд', next, 'chevron-right')}${reset ? btn('Сегодня', reset, 'small-btn') : ''}</div>`;
   let body = '';
   if (m.view === 'month') {
     const mo = m.month;
-    const cells = mo.cells.map(c => `<button type="button" class="day-cell${c.dim ? ' dim' : ''}${c.today ? ' today' : ''}${c.selected ? ' selected' : ''}" aria-pressed="${c.selected}" aria-label="${esc(parseLocalDate(c.date).toLocaleDateString('ru-RU', { day: 'numeric', month: 'long' }))}, записей: ${c.items.length}" onclick="calSet('day','${c.date}')"><span class="day-number">${c.n}</span>${c.items.slice(0, 2).map(e => `<span class="day-event ${e.type}${e.status === 'Отменено' ? ' cancelled' : e.muted ? ' done' : ''}">${typeof eventIcon === 'function' ? eventIcon(e.type) : ''}${esc(calChip(e))}</span>`).join('')}${c.items.length > 2 ? `<span class="day-event more">ещё ${c.items.length - 2}</span>` : ''}<span class="day-dots">${c.items.slice(0, 4).map(e => `<i class="${e.type}${e.status === 'Отменено' ? ' cancelled' : e.muted ? ' done' : ''}"></i>`).join('')}</span></button>`).join('');
+    const cells = mo.cells.map(c => `<button type="button" class="day-cell${c.dim ? ' dim' : ''}${c.today ? ' today' : ''}${c.selected ? ' selected' : ''}" aria-pressed="${c.selected}" aria-label="${esc(parseLocalDate(c.date).toLocaleDateString('ru-RU', { day: 'numeric', month: 'long' }))}, записей: ${c.items.length}" onclick="calSet('day','${c.date}')"><span class="day-number">${c.n}</span>${c.items.slice(0, 2).map(e => `<span class="day-event ${e.type}${e.status === 'Отменено' || e.done ? ' cancelled' : e.muted ? ' done' : ''}">${typeof eventIcon === 'function' ? eventIcon(e.type) : ''}${esc(calChip(e))}</span>`).join('')}${c.items.length > 2 ? `<span class="day-event more">ещё ${c.items.length - 2}</span>` : ''}<span class="day-dots">${c.items.slice(0, 4).map(e => `<i class="${e.type}${e.status === 'Отменено' || e.done ? ' cancelled' : e.muted ? ' done' : ''}"></i>`).join('')}</span></button>`).join('');
     // сборка 259 (аудит 256, D4): на телефоне в сетке только точки — подпись цветов под сеткой
     const dotLegend = `<div class="day-legend" aria-hidden="true"><span><i class="hearing"></i>заседание</span><span><i class="meeting"></i>встреча</span><span><i class="task"></i>задача</span><span><i class="deadline"></i>срок</span></div>`;
     body = `<div class="month-layout"><section class="panel">${nav3("calSet('month',-1)", "calSet('month',1)", mo.title, mo.ym !== m.today.slice(0, 7) ? "calSet('month',0)" : '')}
       <div class="weekdays">${['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс'].map(x => `<span class="weekday">${x}</span>`).join('')}</div><div class="month-grid">${cells}</div>${dotLegend}</section>
-      <section class="panel month-agenda"><div class="panel-title"><h2>${esc(dayLabel(mo.day))}</h2>${badge(String(mo.dayItems.length), mo.dayItems.length ? 'accent' : '')}</div>${mo.dayItems.length ? rows(mo.dayItems) : emptyState('calendar-check', 'В этот день пусто', 'Заседаний, встреч, задач и сроков нет.')}</section></div>`;
+      <section class="panel month-agenda"><div class="panel-title"><h2>${esc(dayLabel(mo.day))}</h2>${badge(String(mo.dayTotal), mo.dayTotal ? 'accent' : '')}</div>${mo.dayItems.length ? rows(mo.dayItems) : emptyState('calendar-check', 'В этот день пусто', 'Заседаний, встреч, задач и сроков нет.')}</section></div>`;
   } else if (m.view === 'week') {
     const w = m.week, f = iso => parseLocalDate(iso).toLocaleDateString('ru-RU', { day: 'numeric', month: 'short' });
     body = `<section class="panel">${nav3("calSet('week',-1)", "calSet('week',1)", f(w.monday) + ' — ' + f(w.sunday), w.offset ? "calSet('week',0)" : '')}
@@ -24527,6 +24545,8 @@ function tasksModel(cases, tasks, p, today) {
   // сборка 392 (O-308 п. 4): организационная форма — сокращённо; поиск (find) — по полному имени
   const caseTitle = c => [c.number, typeof partyShort === 'function' ? partyShort(c.client) : c.client].filter(Boolean).join(' · ');
   const items = [];
+  // сборка 397 (аудит 392, A23, A34): дело задачи — по caseId, затем по номеру (как в календаре), через словари, а не перебором на каждую задачу
+  const byId = new Map(), byNum = new Map(); (cases || []).forEach(c => { if (!c) return; if (c.id) byId.set(c.id, c); if (c.number && !byNum.has(c.number)) byNum.set(c.number, c); });
   (cases || []).filter(activeCase).forEach(c => (c.deadlines || []).forEach((dl, i) => {
     if (!dl || !dl.date) return;
     // сборка 348 (O-258): контрольный срок — dlIsControl (ui/deadlines.js), и прежний «рабочий план» тоже
@@ -24534,9 +24554,8 @@ function tasksModel(cases, tasks, p, today) {
     items.push({ kind: 'deadline', id: dl.id || (typeof dlKey === 'function' ? dlKey(dl, i) : 'i:' + i), caseId: c.id, date: dl.date, time: '', title: dl.title || 'Срок', sub: caseTitle(c), find: [dl.title, c.number, c.client, typeof partyShort === 'function' ? partyShort(c.client) : '', dl.note].join('\n'), basis: [dl.baseEv, dl.norm ? String(dl.norm).split(' — ')[0] : ''].filter(Boolean).join(' · '),
       fuse: typeof dlFuse === 'function' ? dlFuse(dl, today) : null, unconfirmed: !!dl.autoKey && !dl.confirmedAt && !dl.done, baseGone: !!dl.baseGone && !dl.done, ruleGone: !!dl.ruleGone && !dl.done, srcCheck: !!dl.srcCheck && !dl.done, sideCheck: !!dl.sideCheck && !dl.done, rebindCheck: !!dl.rebindCheck && !dl.done, control: ctl, done: !!dl.done, doneAt: dl.doneAt || '', doneLabel: dl.done && typeof dlDoneWhy === 'function' && dlDoneWhy(dl) ? dlDoneLabel(dl) : '' });
   }));
-  (tasks || []).forEach(t => { if (!t || t._deleted) return; const c = t.caseNum ? (cases || []).find(x => x.number === t.caseNum) : null;
-    items.push({ kind: 'task', id: t.id, date: t.due || '', time: t.time || '', title: t.title || 'Задача', sub: c ? caseTitle(c) : (t.caseNum || ''), find: [t.title, t.caseNum, c && c.client, c && typeof partyShort === 'function' ? partyShort(c.client) : '', t.note].join('\n'), basis: '', priority: t.priority || '', done: !!t.done, doneAt: t.doneAt || '' }); });
-  const unconfirmed = items.filter(x => x.unconfirmed).length;
+  (tasks || []).forEach(t => { if (!t || t._deleted) return; const c = (t.caseId && byId.get(t.caseId)) || (t.caseNum && byNum.get(t.caseNum)) || null;
+    items.push({ kind: 'task', id: t.id, date: t.due || '', time: t.time || '', title: t.title || 'Задача', sub: c ? caseTitle(c) : (t.caseNum || ''), find: [t.title, t.caseNum, c && c.number, c && c.client, c && typeof partyShort === 'function' ? partyShort(c.client) : '', t.note].join('\n'), basis: '', priority: t.priority || '', done: !!t.done, doneAt: t.doneAt || '' }); });
   const qq = String(p.q || '').trim().toLowerCase().replace(/ё/g, 'е');
   if (qq) items.splice(0, items.length, ...items.filter(x => x.find.toLowerCase().replace(/ё/g, 'е').includes(qq)));
   const diff = x => x.date ? todayDayDiff(x.date, today) : null;
@@ -24546,9 +24565,13 @@ function tasksModel(cases, tasks, p, today) {
   const byTab = x => p.tab === 'all' || (p.tab === 'deadlines' ? x.kind === 'deadline' : x.kind === 'task');
   const counts = {}; TASKS_RANGES.forEach(([r]) => { counts[r] = items.filter(x => byTab(x) && inRange(x, r)).length; });
   const tabCounts = {}; TASKS_TABS.forEach(([t]) => { tabCounts[t] = items.filter(x => !x.done && (t === 'all' || (t === 'deadlines' ? x.kind === 'deadline' : x.kind === 'task'))).length; });
+  // сборка 397 (аудит 392, A21): числа на «Всё / Сроки / Задачи» и «ещё не подтверждённых» — по тому, что показано (вкладка, отбор, поиск);
+  // tabCounts (все текущие) — для строки под заголовком
+  const tabHits = {}; TASKS_TABS.forEach(([t]) => { tabHits[t] = items.filter(x => inRange(x, p.range) && (t === 'all' || (t === 'deadlines' ? x.kind === 'deadline' : x.kind === 'task'))).length; });
+  const unconfirmed = items.filter(x => x.unconfirmed && byTab(x) && inRange(x, p.range)).length;
   let rows = items.filter(x => byTab(x) && inRange(x, p.range)).map(x => { const k = diff(x); return { ...x, k, when: x.done ? (x.doneLabel || 'выполнено') + (x.doneAt ? ' ' + fmtDate(x.doneAt) : '') : k === null ? 'без даты' : k < 0 && x.control ? 'можно с ' + fmtDate(x.date) : k < 0 ? 'просрочен: ' + (-k) + ' ' + plural(-k, 'день', 'дня', 'дней') : k === 0 ? 'сегодня' : k === 1 ? 'завтра' : 'через ' + k + ' ' + plural(k, 'день', 'дня', 'дней') }; });
   rows.sort((a, b) => p.range === 'done' ? String(b.doneAt || '').localeCompare(String(a.doneAt || '')) : (a.date || '9999').localeCompare(b.date || '9999') || (a.time || '').localeCompare(b.time || ''));
-  return { counts, tabCounts, rows, unconfirmed };
+  return { counts, tabCounts, tabHits, rows, unconfirmed };
 }
 // сборка 392 (O-308 п. 8): метка срока — короткое слово, полная причина — в подсказке и в листе срока (нажатие на строку)
 function badgeT(text, full, cls) { return `<span class="badge ${cls || ''}" title="${esc(full)}" aria-label="${esc(full)}">${esc(text)}</span>`; }
@@ -24556,7 +24579,7 @@ SCREENS.tasks = async function () {
   // сборка 345 (O-244, этап 1): дела и задачи выбранного ответственного; задача без дела — всегда
   const allCases = await getAll('cases'), rc = typeof respCtx === 'function' ? respCtx(allCases) : null;
   const p = tasksPrefs(); p.q = UI.tasksQ || ''; const m = tasksModel(rc ? allCases.filter(rc.cases) : allCases, rc ? rc.recs(await getAll('tasks')) : await getAll('tasks'), p, typeof todayKeyISO === 'function' ? todayKeyISO() : todayISO());
-  const tabs = TASKS_TABS.map(([k, t]) => `<button type="button" class="button small-btn" aria-pressed="${p.tab === k}" onclick="tasksSet('tab','${k}')">${esc(t)} <span class="chip-n">${m.tabCounts[k] || 0}</span></button>`).join('');
+  const tabs = TASKS_TABS.map(([k, t]) => `<button type="button" class="button small-btn" aria-pressed="${p.tab === k}" onclick="tasksSet('tab','${k}')">${esc(t)} <span class="chip-n">${m.tabHits[k] || 0}</span></button>`).join('');
   const chips = TASKS_RANGES.map(([k, t]) => `<button type="button" class="chip" aria-pressed="${p.range === k}" onclick="tasksSet('range','${k}')">${esc(t)} <span class="chip-n">${m.counts[k] || 0}</span></button>`).join('');
   const open = x => x.kind === 'deadline' ? `openDeadlineSheet('${jsq(x.caseId)}', '${jsq(x.id)}')` : `openTaskForm('${jsq(x.id)}')`;
   // Б15 (11.10.2026): невыполненную строку можно смахнуть вправо — «Выполнено» (ui/swipe.js)
@@ -24881,8 +24904,12 @@ function importDecode(buf) {
   // BOM \u0441\u043D\u0438\u043C\u0430\u0435\u0442 \u0441\u0430\u043C TextDecoder (ignoreBOM \u043F\u043E \u0443\u043C\u043E\u043B\u0447\u0430\u043D\u0438\u044E false) \u2014 \u043E\u0442\u0434\u0435\u043B\u044C\u043D\u043E\u0433\u043E \u0441\u043D\u044F\u0442\u0438\u044F \u043D\u0435 \u043D\u0443\u0436\u043D\u043E (\u043C\u0443\u0442\u0430\u0446\u0438\u044F \u043F\u043E\u043A\u0430\u0437\u0430\u043B\u0430 \u043C\u0451\u0440\u0442\u0432\u044B\u0439 \u043A\u043E\u0434, \u0443\u0440\u043E\u043A 156)
   return t;
 }
-// разделитель CSV — по первым строкам: чего больше вне кавычек
+// разделитель CSV. Сборка 397 (аудит 392, A36): тот, при котором в первых пяти строках столько же ячеек, сколько в заголовке, — запятые в
+// адресах файла с «;» его не переломят; поровну или не решить по заголовку — чего больше вне кавычек
 function importDelim(text) {
+  const first = String(text || '').split(/\r?\n/).slice(0, 50).join('\n');
+  const fit = [';', ',', '\t'].map(d => { const rs = importParseCsv(first, d).slice(0, 5), n = rs.length ? rs[0].length : 0; return { d, n, same: n > 1 ? rs.filter(r => r.length === n).length : 0, of: rs.length }; }).filter(x => x.same > 1).sort((a, b) => b.same / b.of - a.same / a.of || b.n - a.n);
+  if (fit.length && (fit.length === 1 || fit[0].same / fit[0].of > fit[1].same / fit[1].of)) return fit[0].d;
   const head = String(text || '').split(/\r?\n/).slice(0, 5).join('\n');
   const count = ch => { let n = 0, q = false; for (const c of head) { if (c === '"') q = !q; else if (!q && c === ch) n++; } return n; };
   const c = [[';', count(';')], [',', count(',')], ['\t', count('\t')]].sort((a, b) => b[1] - a[1]);
@@ -24901,6 +24928,13 @@ function importParseCsv(text, delim) {
   }
   if (cell !== '' || row.length) { row.push(cell); rows.push(row); }
   return rows.map(r => r.map(c => c.trim())).filter(r => r.some(Boolean));
+}
+// сборка 397 (аудит 392, A36): что в таблице CSV может сдвинуть колонки — незакрытая кавычка и строки с другим числом ячеек; rows — разобранные
+function importCsvWarns(text, rows) {
+  const out = [], n = rows.length ? rows[0].length : 0, bad = []; rows.forEach((r, i) => { if (r.length !== n) bad.push(i + 1); });
+  if ((String(text || '').match(/"/g) || []).length % 2) out.push('В файле есть незакрытая кавычка: всё, что после неё, могло попасть в одну ячейку.');
+  if (bad.length) out.push('Строк, где ячеек не столько, сколько в первой строке (' + n + '): ' + bad.length + ' — ' + bad.slice(0, 5).map(x => '№ ' + x).join(', ') + (bad.length > 5 ? ' и другие' : '') + '. Колонки в них могли сдвинуться.');
+  return out;
 }
 // ── vCard: контакты телефона ──
 const IMPORT_VCF_HEAD = ['ФИО', 'Телефон', 'Email', 'Адрес', 'Организация', 'Дата рождения', 'Примечание'];
@@ -25069,7 +25103,7 @@ async function importReadFile(file) {
   if (kind === 'xlsx') return { kind, rows: await importParseXlsx(buf) };
   const text = importDecode(buf);
   if (kind === 'vcf' || /^BEGIN:VCARD/im.test(text)) return { kind: 'vcf', rows: importParseVcf(text) };
-  return { kind: 'csv', rows: importParseCsv(text, importDelim(text)) };
+  const rows = importParseCsv(text, importDelim(text)); return { kind: 'csv', rows, warns: importCsvWarns(text, rows) };
 }
 async function openImportSheet(target) {
   target = IMPORT_TARGETS[target] ? target : 'clients';
@@ -25089,7 +25123,7 @@ async function importRead() {
   let r; try { r = await importReadFile(file); } catch (e) { logErr('import:read', e); fErr('Файл не прочитан: ' + ((e && e.message) || e)); return null; }
   if (!r.rows.length) { fErr('В файле не нашлось ни одной строки с данными'); return null; }
   if (r.kind === 'vcf' && IMPORT.target !== 'clients') importSetTarget('clients');
-  IMPORT.rows = r.rows; IMPORT.kind = r.kind; IMPORT.file = file.name; IMPORT.hasHeader = true; IMPORT.map = importGuess(r.rows[0], IMPORT.target); IMPORT.plan = null; IMPORT.done = null;
+  IMPORT.rows = r.rows; IMPORT.warns = r.warns || []; IMPORT.kind = r.kind; IMPORT.file = file.name; IMPORT.hasHeader = true; IMPORT.map = importGuess(r.rows[0], IMPORT.target); IMPORT.plan = null; IMPORT.done = null;
   importRender(); return r;
 }
 async function importPlanNow() {
@@ -25118,6 +25152,7 @@ async function importRender() {
   // v193 (аудит 24.10.2026): строки сверх предела не читаются — об этом сказано словами, а не молча
   const nBody = I.rows.length - (I.hasHeader ? 1 : 0), over = nBody > IMPORT_MAX_ROWS ? ` · <b>читаются первые ${IMPORT_MAX_ROWS}</b>, остальные ${nBody - IMPORT_MAX_ROWS} — отдельным файлом` : '';
   box.innerHTML = `<div class="section-label">Файл: ${esc(I.file)} · строк с данными: ${nBody}${over}</div>
+    ${I.warns && I.warns.length ? `<div class="info-box warning" id="im-warns">${I.warns.map(esc).join('<br>')} Проверьте таблицу ниже; если значения не на своих местах — исправьте файл и выберите его снова.</div>` : ''}
     <label class="check"><input type="checkbox" id="im-header"${I.hasHeader ? ' checked' : ''} onchange="importHeaderSet(this.checked)"> Первая строка — заголовки колонок</label>
     <div class="section-label">Сопоставление колонок</div><div class="form-grid" id="im-map">${mapping}</div>
     <div class="section-label">Будет добавлено: ${p.add.length} из ${p.total}${I.target === 'cases' && p.newClients.length ? ' · новых доверителей: ' + p.newClients.length : ''}</div>${table}${p.add.length > 5 ? `<p class="small muted">Показаны первые 5.</p>` : ''}${skips}
@@ -25559,7 +25594,9 @@ const r2 = n => Math.round(Number(n || 0) * 100) / 100;
 // предел суммы одной записи — защита от опечатки и от «бесконечности» (аудит 02.10.2026)
 const FIN_MAX = 1e9;
 // оплачено: журнал платежей, а у старых записей без журнала — поле paid (finPayments v312)
-function finPaymentsOf(f) { if (Array.isArray(f.payments) && f.payments.length) return f.payments; const paid = Number(f.paid || 0); return paid > 0 ? [{ id: '__legacy', at: f.paidAt || f.createdAt || '', sum: paid, method: '', note: '', legacy: true }] : []; }
+// сборка 397 (аудит 392, A38): у старых записей дата — число миллисекунд (createdAt); «Оплачено за год» и «Платежи» за период сравнивают даты ISO
+function finAtISO(v) { if (typeof v !== 'number' && !/^\d{11,}$/.test(String(v || ''))) return v || ''; const d = new Date(Number(v)); return isNaN(d) ? '' : localISO(d); }
+function finPaymentsOf(f) { if (Array.isArray(f.payments) && f.payments.length) return f.payments.some(p => p && finAtISO(p.at) !== (p.at || '')) ? f.payments.map(p => p ? { ...p, at: finAtISO(p.at) } : p) : f.payments; const paid = Number(f.paid || 0); return paid > 0 ? [{ id: '__legacy', at: finAtISO(f.paidAt || f.createdAt), sum: paid, method: '', note: '', legacy: true }] : []; }
 function finPaidOf(f) { return r2(finPaymentsOf(f).reduce((a, p) => a + Number(p.sum || 0), 0)); }
 function finDebtOf(f) { return f.pending ? 0 : Math.max(0, r2(Number(f.amount || 0) - finPaidOf(f))); }
 // состояние: pending — условный гонорар; done — оплачен; overdue — долг и срок оплаты прошёл; partial — часть; debt — не оплачен
@@ -25605,7 +25642,7 @@ SCREENS.finance = async function () {
   // 15.10.2026 (решение пользователя, пп. 1 и 3): шесть плиток — ещё «Не отработано» (аванс сверх выполненных этапов) и «Деньги на расходы»
   // (остаток денег доверителей, ui/depord.js); класс fin-stats — три колонки на компьютере и показ на телефоне (tokens.css)
   const dep = typeof depositsSummary === 'function' ? depositsSummary(rs(await getAll('deposits')), await getAll('cases')) : { rows: [], total: 0 };
-  const stats = `<div class="stats fin-stats">${stat('Оплачено в ' + today.slice(0, 4), fmtMoney(m.totals.paidYear), 'по журналу платежей', '', 'wallet', "finSet('period','year');finSet('tab','payments')")}${stat('К оплате', fmtMoney(m.totals.debt), m.totals.overdue ? 'из них просрочено ' + fmtMoney(m.totals.overdue) : 'без просрочек', m.totals.overdue ? 'bad' : '', 'circle-alert', m.totals.overdue ? "finSet('f','overdue')" : "finSet('f','debt')")}${stat('Ожидается', fmtMoney(m.totals.pending), 'гонорар успеха', '', 'clock-3', "finSet('f','pending')")}${stat('Не отработано', fmtMoney(m.totals.unworked), m.totals.unworkedN ? 'аванс по ' + m.totals.unworkedN + ' ' + plural(m.totals.unworkedN, 'счёту', 'счетам', 'счетам') + ' сверх выполненных этапов' : 'по этапам работ', m.totals.unworked ? 'warn' : '', 'list-checks', "finSet('f','unworked')")}${stat('Расходы', fmtMoney(m.totals.expenses), m.totals.recoverable ? 'к возмещению ' + fmtMoney(m.totals.recoverable) : 'возмещать нечего', '', 'hard-drive', "finSet('tab','expenses')")}${stat('Деньги на расходы', fmtMoney(dep.total), dep.rows.length ? 'остаток у доверителей по ' + dep.rows.length + ' ' + plural(dep.rows.length, 'делу', 'делам', 'делам') : 'деньги доверителей на госпошлину, экспертизу', '', 'wallet', "finSet('tab','deposits')")}</div>`;
+  const stats = `<div class="stats fin-stats">${stat('Оплачено в ' + today.slice(0, 4), fmtMoney(m.totals.paidYear), 'по журналу платежей', '', 'wallet', "finSet('period','year');finSet('tab','payments')")}${stat('К оплате', fmtMoney(m.totals.debt), 'на сегодня, за всё время · ' + (m.totals.overdue ? 'просрочено ' + fmtMoney(m.totals.overdue) : 'без просрочек'), m.totals.overdue ? 'bad' : '', 'circle-alert', m.totals.overdue ? "finSet('f','overdue')" : "finSet('f','debt')")}${stat('Ожидается', fmtMoney(m.totals.pending), 'гонорар успеха', '', 'clock-3', "finSet('f','pending')")}${stat('Не отработано', fmtMoney(m.totals.unworked), m.totals.unworkedN ? 'аванс по ' + m.totals.unworkedN + ' ' + plural(m.totals.unworkedN, 'счёту', 'счетам', 'счетам') + ' сверх выполненных этапов' : 'по этапам работ', m.totals.unworked ? 'warn' : '', 'list-checks', "finSet('f','unworked')")}${stat('Расходы', fmtMoney(m.totals.expenses), m.totals.recoverable ? 'к возмещению ' + fmtMoney(m.totals.recoverable) : 'возмещать нечего', '', 'hard-drive', "finSet('tab','expenses')")}${stat('Деньги на расходы', fmtMoney(dep.total), dep.rows.length ? 'остаток у доверителей по ' + dep.rows.length + ' ' + plural(dep.rows.length, 'делу', 'делам', 'делам') : 'деньги доверителей на госпошлину, экспертизу', '', 'wallet', "finSet('tab','deposits')")}</div>`;
   const tabs = FIN_TABS.map(([k, t]) => `<button type="button" class="button small-btn" aria-pressed="${p.tab === k}" onclick="finSet('tab','${k}')">${esc(t)}</button>`).join('');
   let body;
   if (p.tab === 'payments') {
@@ -25654,7 +25691,7 @@ function formModelFinance(v, prev, ctx) {
   if (billType !== 'hourly') { delete obj.rate; delete obj.hours; } if (billType !== 'success') { delete obj.successBase; delete obj.successPct; }
   // замечание пользователя 30.09.2026: оплата при выставлении — сразу в форме счёта, без отдельного захода в карточку
   const paidNow = num(v.paidNow);
-  if (paidNow > 0 && !obj.pending) { if (!Array.isArray(obj.payments)) { const old = Number(p.paid || 0); obj.payments = old > 0 ? [{ id: 'ПЛ0-' + obj.id, at: p.paidAt || p.createdAt || obj.createdAt, sum: old, method: '', note: 'до журнала' }] : []; } obj.payments.push({ id: uid('ПЛ'), at: prev ? todayISO() : obj.createdAt, sum: r2(paidNow), method: PAY_METHODS[v.payMethod] !== undefined ? v.payMethod : '', note: prev ? '' : 'при выставлении', createdAt: Date.now(), updatedAt: Date.now() }); }
+  if (paidNow > 0 && !obj.pending) { if (!Array.isArray(obj.payments)) { const old = Number(p.paid || 0); obj.payments = old > 0 ? [{ id: 'ПЛ0-' + obj.id, at: finAtISO(p.paidAt || p.createdAt || obj.createdAt), sum: old, method: '', note: 'до журнала' }] : []; } obj.payments.push({ id: uid('ПЛ'), at: prev ? todayISO() : obj.createdAt, sum: r2(paidNow), method: PAY_METHODS[v.payMethod] !== undefined ? v.payMethod : '', note: prev ? '' : 'при выставлении', createdAt: Date.now(), updatedAt: Date.now() }); }
   if (Array.isArray(obj.payments) && obj.payments.length) finRecalc(obj); else { obj.paid = Number(p.paid || 0); obj.status = obj.paid <= 0 ? 'Не оплачено' : (obj.paid >= amount ? 'Оплачено' : 'Частично оплачено'); }
   return { obj, paidNow: paidNow > 0 && !obj.pending ? r2(paidNow) : 0 };
 }
@@ -25821,7 +25858,7 @@ function formModelPayment(f, v, payId, now) {
   // аудит 14.10.2026: сумма платежа — в копейках (как счёт и депозиты), «100,005» не даёт дробных копеек в итоге счёта
   const sum = Math.round((Number(String(v.sum || '').replace(/\s/g, '').replace(',', '.')) || 0) * 100) / 100; if (!(sum > 0 && sum <= FIN_MAX)) return { error: 'Укажите сумму платежа — больше нуля и не больше 1 млрд ₽' };
   if (v.at && !/^\d{4}-\d{2}-\d{2}$/.test(v.at)) return { error: 'Дата платежа — из поля даты' };
-  const obj = { ...f }; if (!Array.isArray(obj.payments)) { const paid = Number(f.paid || 0); obj.payments = paid > 0 ? [{ id: 'ПЛ0-' + f.id, at: f.paidAt || f.createdAt || todayISO(), sum: paid, method: '', note: 'до журнала' }] : []; } else obj.payments = obj.payments.map(x => ({ ...x }));
+  const obj = { ...f }; if (!Array.isArray(obj.payments)) { const paid = Number(f.paid || 0); obj.payments = paid > 0 ? [{ id: 'ПЛ0-' + f.id, at: finAtISO(f.paidAt || f.createdAt) || todayISO(), sum: paid, method: '', note: 'до журнала' }] : []; } else obj.payments = obj.payments.map(x => ({ ...x }));
   const method = PAY_METHODS[v.method] !== undefined ? v.method : '', note = String(v.note || '').trim(), at = v.at || todayISO();
   if (payId) { const pm = obj.payments.find(x => x.id === payId); if (!pm) return { error: 'Платёж не найден' }; if (typeof payHistPush === 'function') payHistPush(pm, { sum, at, method, note }, now); Object.assign(pm, { sum, at, method, note, updatedAt: now }); }
   else obj.payments.push({ id: uid('ПЛ'), at, sum, method, note, createdAt: now, updatedAt: now });
@@ -25874,12 +25911,13 @@ function planView(f) {
 }
 // сборка 382 (М3): сколько ещё неудалённых счетов с тем же номером
 function finNoDupCount(f, all) { const no = String(f && f.no || '').trim(); return no ? (all || []).filter(x => x && !x._deleted && x.id !== f.id && String(x.no || '').trim() === no).length : 0; }
-function planBuild(total, n, startISO) { n = Math.max(2, Math.min(36, Math.floor(Number(n) || 0))); const cents = Math.round(Number(total || 0) * 100), base = Math.floor(cents / n), out = []; for (let i = 0; i < n; i++) out.push({ due: addMonthsLocalISO(startISO, i), amount: (i === n - 1 ? cents - base * (n - 1) : base) / 100, paid: false }); return out; }
+// сборка 397 (аудит 392, A28): платежей не больше, чем копеек в остатке, — нулевых платежей в графике нет
+function planBuild(total, n, startISO) { n = Math.max(2, Math.min(36, Math.floor(Number(n) || 0))); const cents = Math.round(Number(total || 0) * 100); if (cents > 0) n = Math.min(n, cents); const base = Math.floor(cents / n), out = []; for (let i = 0; i < n; i++) out.push({ due: addMonthsLocalISO(startISO, i), amount: (i === n - 1 ? cents - base * (n - 1) : base) / 100, paid: false }); return out; }
 async function openPlanForm(finId) {
   const f = await getOne('finance', finId); if (!f) return; const rest = finDebtOf(f); if (rest <= 0) { toast('Счёт уже оплачен — разбивать нечего', true); return; }
   openSheet('Рассрочка', `<p class="small muted">Остаток ${esc(fmtMoney(rest))} делится на равные ежемесячные платежи; копейки уходят в последний.</p><div class="form-grid">${fInput('pl-n', 'Число платежей (2–36) *', 3, 'type="number" inputmode="numeric" min="2" max="36"')}${fInput('pl-start', 'Первый платёж', todayISO(), 'type="date"')}</div>${fSaveBar(`planSave('${jsq(finId)}')`, 'Создать график')}`, true);
 }
-async function planSave(finId) { const n = Number(fv('pl-n')), start = fv('pl-start'); if (!(Number.isInteger(n) && n >= 2 && n <= 36)) { fErr('Число платежей — целое, от 2 до 36'); return; } if (!/^\d{4}-\d{2}-\d{2}$/.test(start)) { fErr('Дата первого платежа — из поля даты'); return; } if (await finSave(finId, f => { f.plan = planBuild(finDebtOf(f), n, start); }, `График из ${n} платежей создан`)) finReopen(finId); }
+async function planSave(finId) { const n = Number(fv('pl-n')), start = fv('pl-start'); if (!(Number.isInteger(n) && n >= 2 && n <= 36)) { fErr('Число платежей — целое, от 2 до 36'); return; } if (!/^\d{4}-\d{2}-\d{2}$/.test(start)) { fErr('Дата первого платежа — из поля даты'); return; } const cur = await getOne('finance', finId), k = cur ? planBuild(finDebtOf(cur), n, start).length : n; if (await finSave(finId, f => { f.plan = planBuild(finDebtOf(f), n, start); }, k === n ? `График из ${n} платежей создан` : `Остаток мал: платежей в графике ${k}, а не ${n}`)) finReopen(finId); }
 // сборка 365 (аудит 361, Д1): часть счёта уже внесена через «Оплата» — платёж по графику больше остатка не записывается
 function planPayStop(f, pl) { const rest = finDebtOf(f); return Number(pl.amount || 0) <= rest + 0.004 ? '' : rest > 0 ? 'По счёту осталось ' + fmtMoney(rest) + ' — меньше платежа по графику. Запишите остаток кнопкой «Оплата»' : 'Счёт уже оплачен полностью'; }
 async function planPay(finId, i) { if (await finSave(finId, f => { const pl = (f.plan || [])[i], pv = planView(f)[i]; if (!pl || !pv || pv.paid) return false; const stop = planPayStop(f, { amount: pv.left }); if (stop) { toast(stop, true); return false; } const r = formModelPayment(f, { sum: pv.left, at: todayISO(), method: localStorage.getItem('crm_pay_method') || 'cash', note: 'по графику, платёж ' + (i + 1) }, '', Date.now()); if (r.error) return false; Object.assign(f, r.obj); pl.paid = true; pl.paidAt = todayISO(); pl.payId = f.payments[f.payments.length - 1].id; }, 'Платёж по графику записан')) finReopen(finId); }
@@ -26404,6 +26442,8 @@ function repClosedInRange(c, from, to) {
   return ev.some(e => repIn(new Date(Number(e.at)), from, to)) || repIn(c.closedAt, from, to) || repIn(c.lastClosedAt, from, to);
 }
 const repPays = f => (typeof finPaymentsOf === 'function' ? finPaymentsOf(f) : (Array.isArray(f.payments) && f.payments.length ? f.payments : (Number(f.paid || 0) > 0 ? [{ at: f.paidAt || f.createdAt, sum: Number(f.paid), method: '' }] : [])));
+// сборка 397 (аудит 392, A06): долг — по журналу платежей, как в «Финансах» и на «Сегодня»; поле paid у старых записей отстаёт от журнала
+const repDebt = f => typeof finDebtOf === 'function' ? finDebtOf(f) : f.pending ? 0 : Math.max(0, Number(f.amount || 0) - Number(f.paid || 0));
 // результат дела — последний из кассации → апелляции → первой инстанции (anOutcomeKey v221)
 function repOutcome(c) {
   // сборка 212 (Ш-11): поле «Исход дела», без него — вывод по инстанциям со стороной доверителя (ui/outcome.js)
@@ -26445,7 +26485,7 @@ function reportsModel(d, from, to, opts) {
   const byMethod = { cash: 0, bank: 0, card: 0, '': 0 }; payPeriod.forEach(pp => { byMethod[pp.method in byMethod ? pp.method : ''] += Number(pp.sum || 0); });
   const billedList = finance.filter(f => repIn(f.createdAt, from, to));
   const billed = billedList.reduce((a, f) => a + Number(f.amount || 0), 0);
-  const debt = billedList.reduce((a, f) => a + (f.pending ? 0 : Math.max(0, Number(f.amount || 0) - Number(f.paid || 0))), 0);
+  const debt = billedList.reduce((a, f) => a + repDebt(f), 0);
   const Y = opts.year || new Date().getFullYear(); let yNow = 0, yPrev = 0;
   finance.forEach(f => repPays(f).forEach(pp => { const yy = Number(String(pp.at || '').slice(0, 4)); if (yy === Y) yNow += Number(pp.sum || 0); else if (yy === Y - 1) yPrev += Number(pp.sum || 0); }));
   const months = {}; finance.forEach(f => repPays(f).forEach(pp => { if (!repIn(pp.at, from, to) || !Number(pp.sum)) return; const dd = repDate(pp.at), k = dd.getFullYear() + '-' + String(dd.getMonth() + 1).padStart(2, '0'); months[k] = (months[k] || 0) + Number(pp.sum || 0); }));
@@ -26453,10 +26493,12 @@ function reportsModel(d, from, to, opts) {
   const finCase = {}; payPeriod.forEach(pp => { const k = pp.f.caseNum || REP_NO_CASE; finCase[k] = (finCase[k] || 0) + Number(pp.sum || 0); });
   const byCase = repTop(finCase).filter(r => r[1] > 0).map(([num, sum]) => ({ num, sum, client: num !== REP_NO_CASE && byNum[num] ? byNum[num].client || '' : '', caseId: byNum[num] ? byNum[num].id : '' }));
   // сборка 365 (аудит 361, Д2): однофамильцы — отдельными строками; счета одного доверителя складываются, даже если часть без связи с карточкой
-  const owing = finance.filter(f => !f.pending && Number(f.amount || 0) - Number(f.paid || 0) > 0), debtIds = {}, debtCl = {};
+  const owing = finance.filter(f => repDebt(f) > 0), debtIds = {}, debtCl = {}, debtNo = {};
   owing.forEach(f => { const n = f.client || '— без участника —'; if (f.clientId) (debtIds[n] = debtIds[n] || new Set()).add(f.clientId); });
-  owing.forEach(f => { const n = f.client || '— без участника —', k = debtIds[n] && debtIds[n].size > 1 ? n + '\n' + (f.clientId || '') : n; debtCl[k] = (debtCl[k] || 0) + Number(f.amount || 0) - Number(f.paid || 0); });
-  const debtors = repTop(debtCl).map(([k, s]) => [k.split('\n')[0], s]), totalDebt = debtors.reduce((a, r) => a + r[1], 0);
+  owing.forEach(f => { const n = f.client || '— без участника —', k = debtIds[n] && debtIds[n].size > 1 ? n + '\n' + (f.clientId || '') : n; debtCl[k] = (debtCl[k] || 0) + repDebt(f); if (f.caseNum) (debtNo[k] = debtNo[k] || new Set()).add(f.caseNum); });
+  // сборка 397 (аудит 392, A27): у однофамильцев — приписка, по которой их различить: номера дел, без них — телефон из карточки
+  const debtSub = k => { const id = k.split('\n')[1]; if (id === undefined) return ''; const nos = [...(debtNo[k] || [])], cl = id ? (d.clients || []).find(x => x && x.id === id) : null; return nos.length ? nos.slice(0, 2).join(', ') + (nos.length > 2 ? ' и ещё ' + (nos.length - 2) : '') : (cl && cl.phone) || ''; };
+  const debtors = repTop(debtCl).map(([k, s]) => { const sub = debtSub(k); return sub ? [k.split('\n')[0], s, sub] : [k.split('\n')[0], s]; }), totalDebt = debtors.reduce((a, r) => a + r[1], 0);
   const kindInc = {}, kindCnt = {}; payPeriod.forEach(pp => { const cs = byNum[pp.f.caseNum], k = (cs && cs.kind) || '— прочее —'; kindInc[k] = (kindInc[k] || 0) + Number(pp.sum || 0); });
   period.forEach(c => { const k = c.kind || '— прочее —'; kindCnt[k] = (kindCnt[k] || 0) + 1; });
   const kindIncome = Array.from(new Set([...Object.keys(kindInc), ...Object.keys(kindCnt)])).map(k => [k, kindInc[k] || 0, kindCnt[k] || 0]).sort((a, b) => b[1] - a[1] || b[2] - a[2]);
@@ -26506,7 +26548,7 @@ const repPanel = (id, title, when, body) => `<section class="panel rep-panel" id
 const repStat = (t, v, sub, ico) => `<div class="stat"><span class="stat-label"><span>${esc(t)}</span>${icon(ico)}</span><span class="stat-value small-value">${esc(v)}</span><span class="stat-meta">${esc(sub)}</span></div>`;
 SCREENS.reports = async function () {
   const p = repPrefs(), now = new Date(), r = repRange(p, now);
-  const d = {}; for (const st of ['cases', 'finance', 'hearings', 'leads', 'time']) { try { d[st] = await getAll(st); } catch (e) { logErr('reports:' + st, e); d[st] = []; } }
+  const d = {}; for (const st of ['cases', 'finance', 'hearings', 'leads', 'time', 'clients']) { try { d[st] = await getAll(st); } catch (e) { logErr('reports:' + st, e); d[st] = []; } }
   const m = reportsModel(d, r.from, r.to, { year: now.getFullYear(), preset: p.preset });
   const chips = REP_PRESETS.map(([k, t]) => `<button type="button" class="chip" aria-pressed="${p.preset === k}" onclick="repSet('preset','${k}')">${esc(t)}</button>`).join('');
   const custom = p.preset === 'custom' ? `<div class="form-grid" style="margin-bottom:12px">${fInput('rp-from', 'С', p.from, 'type="date"')}${fInput('rp-to', 'По', p.to, 'type="date"')}<div class="field"><span>&nbsp;</span>${btn('Показать', 'repSetRange()', 'primary', 'search')}</div></div>` : '';
@@ -26529,7 +26571,7 @@ SCREENS.reports = async function () {
       + repPanel('rep-months', 'Получено по месяцам', P, repCols(f.byMonth.map(([k, s]) => ({ label: repMonth(k, f.year.y), value: s, text: Math.round(s / 1000) + ' тыс.' })), { empty: 'Нет оплат за период', solid: true }))
       + repPanel('rep-bycase', 'Получено по делам', P, repBars(f.byCase.map(x => ({ label: x.num, sub: x.client, value: x.sum, text: fmtMoney(x.sum), open: caseOpen(x) })), { cls: 'good', empty: 'Нет оплат за период' }))
       + repPanel('rep-kindinc', 'По видам дел', P, repBars(f.kindIncome.map(([k, s, n]) => ({ label: k, sub: n + ' ' + plural(n, 'дело', 'дела', 'дел'), value: s, text: fmtMoney(s) }))))
-      + repPanel('rep-debtors', 'Кто должен', N, f.debtors.length ? `<p class="small" style="margin:0 0 10px">Всего к получению: <b>${esc(fmtMoney(f.totalDebt))}</b></p>` + repBars(f.debtors.map(([cl, s]) => ({ label: cl, value: s, text: fmtMoney(s) })), { cls: 'warn' }) : `<p class="small muted rep-empty">Задолженностей нет — все счета оплачены</p>`)
+      + repPanel('rep-debtors', 'Кто должен', N, f.debtors.length ? `<p class="small" style="margin:0 0 10px">Всего к получению: <b>${esc(fmtMoney(f.totalDebt))}</b></p>` + repBars(f.debtors.map(([cl, s, sub]) => ({ label: cl, sub, value: s, text: fmtMoney(s) })), { cls: 'warn' }) : `<p class="small muted rep-empty">Задолженностей нет — все счета оплачены</p>`)
       + repPanel('rep-unworked', 'Неотработанные авансы', N, f.unworked.rows.length ? `<p class="small" style="margin:0 0 10px">Оплачено сверх выполненных этапов работ: <b>${esc(fmtMoney(f.unworked.total))}</b> — при расторжении соглашения подлежит возврату</p>` + repBars(f.unworked.rows.map(x => ({ label: x.num, sub: x.client, value: x.sum, text: fmtMoney(x.sum), open: caseOpen(x) })), { cls: 'warn' }) : `<p class="small muted rep-empty">Неотработанных авансов нет — этапы работ по оплаченным счетам выполнены или не заведены</p>`)
       + (f.ip.length ? repPanel('rep-ip', 'Взыскано по исполнительным производствам · ' + fmtMoney(f.ipTotal), P, repBars(f.ip.map(([cl, s]) => ({ label: cl, value: s, text: fmtMoney(s) })), { cls: 'good' })) : '');
   } else if (p.tab === 'load') {
@@ -27306,7 +27348,7 @@ function csvCell(v) { if (v === null || v === undefined) v = ''; if (typeof v ==
 function csvText(store, rows) {
   const cols = CSV_COLS[store]; const head = cols.map(c => csvCell(c[1])).join(';');
   // противная сторона дела — по правилу caseOpponentOf (screens/cases.js), а не только поле opponent (13.10.2026)
-  const body = (rows || []).filter(r => r && !r._deleted).map(r => cols.map(c => csvCell(store === 'cases' && c[0] === 'opponent' ? caseOpponentName(r) : store === 'orders' && c[0] === 'inst' ? (typeof orderInstOf === 'function' ? orderInstOf(r) : r.inst) : typeof r[c[0]] === 'number' && c[0] === 'createdAt' ? localISO(new Date(r[c[0]])) : r[c[0]])).join(';')).join('\r\n');
+  const body = (rows || []).filter(r => r && !r._deleted).map(r => cols.map(c => csvCell(store === 'cases' && c[0] === 'opponent' ? caseOpponentName(r) : store === 'orders' && c[0] === 'inst' ? (typeof orderInstOf === 'function' ? orderInstOf(r) : r.inst) : store === 'finance' && c[0] === 'paid' && typeof finPaidOf === 'function' ? finPaidOf(r) : typeof r[c[0]] === 'number' && c[0] === 'createdAt' ? localISO(new Date(r[c[0]])) : r[c[0]])).join(';')).join('\r\n');
   return '﻿' + head + '\r\n' + body;
 }
 async function exportCSV(store) {
@@ -27521,8 +27563,8 @@ function caseSummaryHtml(c, d, mode, today) {
   // счета и гонорар — только в досье
   if (full) {
     const fs = live(d.finance).filter(mine).sort((a, b) => Number(a.createdAt || 0) - Number(b.createdAt || 0));
-    if (fs.length) { const sum = k => fs.reduce((a, f) => a + (Number(f[k]) || 0), 0), billed = sum('amount'), paid = sum('paid');
-      h += `<h2>Счета (${fs.length})</h2><table><thead><tr><th>Услуга</th><th>Срок оплаты</th><th class="r">Сумма</th><th class="r">Оплачено</th><th class="r">Остаток</th></tr></thead><tbody>${fs.map(f => `<tr><td>${prEsc(f.service || f.billType || '')}</td><td>${prEsc(date(f.dueDate))}</td><td class="r">${prEsc(money(f.amount))}</td><td class="r">${prEsc(money(f.paid))}</td><td class="r">${prEsc(money(Math.max(0, (Number(f.amount) || 0) - (Number(f.paid) || 0))))}</td></tr>`).join('')}</tbody><tfoot><tr><td colspan="2">Итого</td><td class="r">${prEsc(money(billed))}</td><td class="r">${prEsc(money(paid))}</td><td class="r">${prEsc(money(Math.max(0, billed - paid)))}</td></tr></tfoot></table>`; }
+    if (fs.length) { const paidOf = f => typeof finPaidOf === 'function' ? finPaidOf(f) : Number(f.paid) || 0, billed = fs.reduce((a, f) => a + (Number(f.amount) || 0), 0), paid = fs.reduce((a, f) => a + paidOf(f), 0);
+      h += `<h2>Счета (${fs.length})</h2><table><thead><tr><th>Услуга</th><th>Срок оплаты</th><th class="r">Сумма</th><th class="r">Оплачено</th><th class="r">Остаток</th></tr></thead><tbody>${fs.map(f => `<tr><td>${prEsc(f.service || f.billType || '')}</td><td>${prEsc(date(f.dueDate))}</td><td class="r">${prEsc(money(f.amount))}</td><td class="r">${prEsc(money(paidOf(f)))}</td><td class="r">${prEsc(money(Math.max(0, (Number(f.amount) || 0) - paidOf(f))))}</td></tr>`).join('')}</tbody><tfoot><tr><td colspan="2">Итого</td><td class="r">${prEsc(money(billed))}</td><td class="r">${prEsc(money(paid))}</td><td class="r">${prEsc(money(Math.max(0, billed - paid)))}</td></tr></tfoot></table>`; }
     const notes = [['Комментарий', c.comment], ['Претензионная работа', c.prNote], ['Первая инстанция', c.i1Note], ['Апелляция', c.apNote], ['Позиция защиты', c.crimDefense], ['Судебное разбирательство', c.crimCourtNote], ['Следующий шаг', c.nextAction ? c.nextAction + (c.nextActionDue ? ' — до ' + date(c.nextActionDue) : '') : '']].filter(x => x[1]);
     if (notes.length) h += `<h2>Заметки</h2>${notes.map(([k, v]) => `<p><b>${prEsc(k)}:</b> ${prEsc(v)}</p>`).join('')}`;
   } else h += '<p class="sub" style="margin-top:24pt">Отчёт подготовлен в порядке информирования доверителя о ходе оказания юридической помощи.</p>';
@@ -29787,7 +29829,7 @@ async function openFilingSheet(docId) {
   const dlSel = dls.length ? `<label class="field wide"><span>Срок, под который готовился документ</span><select id="fl-dl"><option value="">— не связан со сроком —</option>${dls.map(x => `<option value="${esc(x.id)}"${x.id === guess ? ' selected' : ''}>${esc(x.title + ' · до ' + fmtDate(x.date) + (x.prev ? ' · прежнее рассмотрение' : '') + (x.closed ? ' · исполнен этой подачей' : ''))}</option>`).join('')}</select></label>
     <label class="check" style="grid-column:1/-1"><input type="checkbox" id="fl-close"${guess ? ' checked' : ''}><span>Отметить выбранный срок исполненным подачей</span></label>` : '';
   openSheet(d.title || d.fileName || 'Документ', `<p class="small muted" id="fl-state">${esc([c ? c.number : '', d.category || '', state || 'подача не отмечена'].filter(Boolean).join(' · '))}</p>
-    <div class="actions" style="margin-bottom:10px">${d.currentVersionId ? btn('Открыть файл', `mailFileOpen('${jsq(d.id)}')`, 'small-btn', 'files') : ''}${f.state !== 'filed' && f.state !== 'ready' ? btn('Готов к подаче', `filingReady('${jsq(d.id)}')`, 'small-btn', 'clock-3') : ''}${f.state === 'filed' ? btn('Снять отметку о подаче', `filingUndo('${jsq(d.id)}')`, 'small-btn', 'rotate-ccw') : ''}</div>
+    <div class="actions" style="margin-bottom:10px">${d.currentVersionId ? btn('Открыть файл', `mailFileOpen('${jsq(d.id)}')`, 'small-btn', 'files') : ''}${typeof docPdfBtn === 'function' ? docPdfBtn(d, 'small-btn') : ''}${f.state !== 'filed' && f.state !== 'ready' ? btn('Готов к подаче', `filingReady('${jsq(d.id)}')`, 'small-btn', 'clock-3') : ''}${f.state === 'filed' ? btn('Снять отметку о подаче', `filingUndo('${jsq(d.id)}')`, 'small-btn', 'rotate-ccw') : ''}</div>
     <div class="section-label">Подача</div>
     <div class="form-grid">${fInput('fl-date', 'Дата подачи *', f.date || today, 'type="date"')}${fSelect('fl-method', 'Способ *', f.method || '', FILING_METHODS, true)}
       ${fInput('fl-where', 'Куда подан', f.where || (c ? c.court || '' : ''), 'autocomplete="off"')}${fInput('fl-inNo', 'Входящий номер', f.inNo || '', 'autocomplete="off"')}
@@ -33278,7 +33320,7 @@ ${typeof helpFig === 'function' ? helpFig('zaoch') : ''}
 <h3 id="help-cases-docs">Документы по делу</h3>
 <p><b>Документы</b> (кнопка в карточке дела; у доверителя и обращения — «Документ по шаблону») — претензия, ходатайство, заявление об ознакомлении с материалами дела, заявление о выдаче копии мотивированного решения, заявление о составлении мотивированного решения (мировой судья, упрощённое производство), апелляционная жалоба, заявление о взыскании судебных расходов, сопроводительное письмо, акт об оказании юридической помощи, соглашение и доверенность, а также свои шаблоны. Сведения подставляются из дела, доверителя, участников, расходов, учёта времени и реквизитов адвоката («Настройки» → «Реквизиты адвоката»); ФИО и процессуальное положение склоняются. В своих шаблонах есть фильтры ({{СуммаИска:прописью}}, {{ДатаРешения:словами}}, {{Дата:плюс_дней 10}}, {{Доверитель:кратко}}), условия ({{#если Оппонент}} … {{#иначе}} … {{/если}}) и повторы по спискам дела ({{#каждый расходы}} {{№}}. {{категория}} — {{сумма}} {{/каждый}}; списки: расходы, платежи, заседания, работы); «Проверить шаблон» в форме находит незакрытые блоки и незнакомые поля, прежние версии своего шаблона хранятся в его форме («Вернуть»). Чего нет в данных — на этом месте «[УКАЗАТЬ: …]» с жёлтой отметкой, вверху листа — перечень того, что заполнить до подписания. Нормы подставляются по виду дела (ГПК, АПК, КАС) — проверьте их по действующей редакции. Текст правится прямо в листе; дальше — «Скачать .docx» (Word и редакторы на телефоне), «Печать или PDF», «В документы дела» и «Отправление с этим документом» (запись в «Переписке» с адресатом и приложенным файлом). Свои шаблоны — «Настройки» → «Шаблоны документов»: готовый шаблон можно взять копией и поправить.</p>
 <p><b>Папка документов</b> — путь к папке дела на компьютере и ссылка на папку в облаке. Задаётся в форме дела (группа «Папка документов», видна сразу) или кнопкой «Папка документов» в карточке дела — она есть всегда. Папку называете и раскладываете как удобно. В приложении для компьютера: «Выбрать папку» открывает окно Windows, в карточке — список файлов папки (файл открывается программой, назначенной в Windows), «Открыть папку» — проводник, «Создать папку» — если её ещё нет. В браузере путь копируется — вставьте его в адресную строку проводника.</p>
-<p><b>Фото → PDF.</b> Карточка дела → «Фото → PDF»: «Снять страницу» (камера телефона; в приложении для Android — с версии 1.30, прежние открывали галерею) или «Выбрать фото» (несколько сразу); страницы можно повернуть, переставить стрелками и убрать. Лишние края (стол, пальцы, соседний лист) — кнопка ✂ «Обрезать края» у страницы: под ней появляются четыре ползунка «Сверху», «Снизу», «Слева», «Справа» (до 45 % каждый) и снимок, на котором срезаемые края затемнены; в строке страницы — «края обрезаны». «Без обрезки» возвращает снимок целиком, «Готово» закрывает ползунки; поворот страницы поворачивает и обрезку. «Сохранить PDF в дело» собирает один PDF (каждая страница уменьшается до 1600 точек и обрезается, лист A4 по ориентации снимка) и кладёт его в документы дела с выбранным видом. Если во время загрузки снимков открыть «Фото → PDF» другого дела, загрузка останавливается — снимки одного дела не попадают в другое. Пока выбранные фото ещё загружаются, «Сохранить PDF в дело» отвечает «Подождите: ещё загружаются выбранные фото» — PDF собирается со всеми выбранными страницами.</p>
+<p><b>Фото → PDF.</b> Карточка дела → «Фото → PDF»: «Снять страницу» (камера телефона; в приложении для Android — с версии 1.30, прежние открывали галерею) или «Выбрать фото» (несколько сразу); страницы можно повернуть, переставить стрелками и убрать. Лишние края (стол, пальцы, соседний лист) — кнопка ✂ «Обрезать края» у страницы: под ней появляются четыре ползунка «Сверху», «Снизу», «Слева», «Справа» (до 45 % каждый) и снимок, на котором срезаемые края затемнены; в строке страницы — «края обрезаны». «Без обрезки» возвращает снимок целиком, «Готово» закрывает ползунки; поворот страницы поворачивает и обрезку. «Сохранить PDF в дело» собирает один PDF (каждая страница уменьшается до 1600 точек и обрезается, лист A4 по ориентации снимка) и кладёт его в документы дела с выбранным видом. После сохранения — «Поделиться PDF»: телефон предложит, куда отправить файл (Яндекс Диск, Telegram, почта); сама программа ничего не отправляет. В приложении для Android сначала спросит, открыть файл или отправить. Где такого меню нет — «Скачать PDF». Та же кнопка — у любого PDF в «Документах» дела: нажмите документ, она рядом с «Открыть файл». Если во время загрузки снимков открыть «Фото → PDF» другого дела, загрузка останавливается — снимки одного дела не попадают в другое. Пока выбранные фото ещё загружаются, «Сохранить PDF в дело» отвечает «Подождите: ещё загружаются выбранные фото» — PDF собирается со всеми выбранными страницами.</p>
 <p><b>Шаблон из своего файла Word.</b> Подготовьте в Word свой документ — с бланком, шрифтами, таблицами — и впишите поля: {{Суд}}, {{Доверитель:род}}, {{НомерВСуде}}. Затем «Настройки» → «Шаблоны документов» → «Из файла Word». Список полей и образец — кнопка «Поля для Word» там же. Шаблон появится среди своих в «Документах» дела: программа подставит данные, оформление останется вашим; в листе показан только текст. Файл — .docx до 200 КБ. Условия {{#если …}} работают, повторы {{#каждый …}} и готовые таблицы — нет.</p>
 <p><b>Подача документов.</b> В карточке дела — список «Документы» (файлы писем и документы по шаблонам) с отметкой: «готов к подаче» или «подан …». Нажатие открывает лист документа: «Открыть файл», «Готов к подаче» и блок «Подача» — дата, способ (нарочно, Почта России, «Мой арбитр», ГАС «Правосудие», электронная почта суда, иное), куда подан, входящий номер. Если в деле есть открытые сроки, можно выбрать тот, под который готовился документ, и отметить его исполненным подачей (программа предлагает срок по названию документа; флажок можно снять). «Подано» записывает подачу в журнал дела. Документ по шаблону в суд (ходатайство, жалоба, заявление) при «В документы дела» сразу становится «готов к подаче»; со следующего дня на «Сегодня» — строка «Документ готов, не подан N дней» с кнопкой «Подано». «Снять отметку о подаче» возвращает документ в «готов к подаче» и снова открывает срок, который закрыла эта подача; если срок после подачи изменили (исполнили иначе, закрыли другим документом), программа его не трогает и говорит об этом. У поданного документа срок, закрытый подачей, остаётся в списке с пометкой «исполнен этой подачей»: правка входящего номера, даты или адресата связь не меняет; если выбрать другой срок или снять флажок, прежний срок снова в работе. Если при подаче срок записать не удалось, программа так и пишет: «Подача сохранена, но срок не отмечен исполненным». Два подходящих срока с одним названием (например, разных рассмотрений) программа не выбирает сама — выберите в списке; срок прежнего рассмотрения помечен «прежнее рассмотрение». Исправили дату подачи того же документа — дата исполнения срока, закрытого этой подачей, исправляется вместе с ней; если дату исполнения уже меняли в карточке срока, она остаётся, а программа так и пишет.</p>
 ${typeof helpFig === 'function' ? helpFig('filing') : ''}
@@ -33296,7 +33338,7 @@ ${typeof helpFig === 'function' ? helpFig('docdiff') : ''}
 <p><b>ОГРН и КПП доверителя-организации.</b> В форме доверителя при типе «Юридическое лицо» вместо паспорта и сведений о рождении — поля «ОГРН» (13 цифр, у ИП — 15) и «КПП» (9 знаков); неверная длина не сохраняется. «По ИНН» и «Вставить реквизиты из текста» заполняют их сами (банковские реквизиты по-прежнему — строкой в «Примечание»). В карточке доверителя — строки «ОГРН» и «КПП».</p>
 <p>«Проверка данных» («Справочники» → «Проверка данных») находит дубли доверителей (одинаковое имя или ИНН) и объединяет их в одну карточку — дела, счета и доверенности переходят к ней, остальные карточки уходят в корзину; делу с повторяющимся номером даётся новый номер. Заседания-двойники (одно заседание, записанное по событию суда на нескольких устройствах до обмена базой, — до 19.10.2026 у каждого устройства получалась своя запись) программа сводит сама при запуске и после обмена, если ваши поля у копий совпадают (статус, итог, комментарий, участие, подготовка), а сведения с сайта суда не противоречат: пустое у одной копии дополняется из другой, суд, записанный коротко и с регионом («… городской суд» и «… городской суд … области»), — один суд, остаётся полное название; копии, которые различаются по существу (разные залы, итоги, комментарии), показывает здесь строкой «Заседания-двойники» с листом «Оставить одно». Так же со сроками, которые программа рассчитала сама (от даты акта, по жалобе), — прежние версии программы на каждом устройстве записывали свою копию: одинаковые копии сводятся сами, различающиеся — строка «Сроки-двойники», в листе отмечаете, какую оставить. Пока есть неразобранные двойники, на «Сегодня» стоит строка «Повторяющиеся записи» с кнопкой «Разобрать».</p>
 <h3>Импорт из файла</h3>
-<p>Переезд из Excel или другой программы: «Доверители» или «Дела» → «Импорт» (или «Настройки» → «Документы» → «Импорт из файла»). Подойдут таблица CSV (в Excel — «Сохранить как» → «CSV (разделители — запятые)»; разделитель «;», «,» или табуляция, кодировка Windows-1251 или UTF-8), книга Excel (.xlsx, читается первый лист) и контакты телефона (.vcf — «Экспорт контактов» в приложении контактов). В первой строке файла — заголовки колонок: программа сама подберёт поля («ФИО», «Телефон», «ИНН», «Адрес»; для дел — «Номер дела», «Доверитель», «Предмет», «Суд», «Ответчик»), сопоставление можно поправить списками. Перед записью показывается, сколько строк добавится и какие пропущены: без ФИО или доверителя, с таким же телефоном, ИНН или ФИО (доверители), с занятым номером (дела). Дело без номера получает следующий свободный «Д-N/год»; доверитель дела, которого нет в базе, создаётся один раз на все его дела. Файл читается на этом устройстве и никуда не отправляется. Без лицензии действует предел новых записей в месяц.</p>
+<p>Переезд из Excel или другой программы: «Доверители» или «Дела» → «Импорт» (или «Настройки» → «Документы» → «Импорт из файла»). Подойдут таблица CSV (в Excel — «Сохранить как» → «CSV (разделители — запятые)»; разделитель «;», «,» или табуляция, кодировка Windows-1251 или UTF-8), книга Excel (.xlsx, читается первый лист) и контакты телефона (.vcf — «Экспорт контактов» в приложении контактов). В первой строке файла — заголовки колонок: программа сама подберёт поля («ФИО», «Телефон», «ИНН», «Адрес»; для дел — «Номер дела», «Доверитель», «Предмет», «Суд», «Ответчик»), сопоставление можно поправить списками. Если в таблице CSV есть незакрытая кавычка или строки с другим числом ячеек, программа предупредит и назовёт номера строк: колонки в них могли сдвинуться. Перед записью показывается, сколько строк добавится и какие пропущены: без ФИО или доверителя, с таким же телефоном, ИНН или ФИО (доверители), с занятым номером (дела). Дело без номера получает следующий свободный «Д-N/год»; доверитель дела, которого нет в базе, создаётся один раз на все его дела. Файл читается на этом устройстве и никуда не отправляется. Без лицензии действует предел новых записей в месяц.</p>
 <h3>Реквизиты по ИНН и подсказки адресов</h3>
 <p>Программа заполняет наименование, адрес, ОГРН и КПП организации или ИП по ИНН из ЕГРЮЛ/ЕГРИП и подсказывает адреса при вводе. Для этого нужен бесплатный ключ сервиса DaData — один раз: на другие ваши устройства он придёт сам при обмене (на сервере лежит внутри зашифрованной базы).</p>
 <ol><li>Откройте <b>dadata.ru</b> → «Регистрация» (электронная почта и пароль). Бесплатного тарифа хватает: 10 000 запросов в день.</li>
@@ -33324,7 +33366,7 @@ ${typeof helpFig === 'function' ? helpFig('docdiff') : ''}
 <p>Если вопрос (или заявку онлайн-записи) программа получила, а записать на устройство не смогла — например, не хватило места, — на «Сегодня» появится строка «Вопрос с сайта получен, но не сохранён» с кнопкой «Повторить». Такой вопрос остаётся на сервере и придёт снова при следующей проверке; освободите место на устройстве и нажмите «Повторить».</p>` },
   { id: 'money', title: 'Финансы, отчёты, калькуляторы', html: `
 <h3 id="help-money-fin">Счета и деньги по делу</h3>
-<p>«Финансы»: счета (фиксированная сумма, почасовая оплата, гонорар успеха, абонентская плата), оплата из строки счёта, рассрочка, расходы, «Платежи» за период с итогом и «Выписка для печати». В графике рассрочки платёж отмечается оплаченным по внесённой сумме: всё равно, записан он кнопкой «Оплата» или «Оплачен» в графике и на каком устройстве.</p>
+<p>«Финансы»: счета (фиксированная сумма, почасовая оплата, гонорар успеха, абонентская плата), оплата из строки счёта, рассрочка, расходы, «Платежи» за период с итогом и «Выписка для печати». «К оплате» вверху — весь долг на сегодня, за всё время, а не за год. В «Отчётах» у должников с одинаковым именем рядом — номер дела или телефон. В графике рассрочки платёж отмечается оплаченным по внесённой сумме: всё равно, записан он кнопкой «Оплата» или «Оплачен» в графике и на каком устройстве.</p>
 <p id="help-time"><b>Время по делу.</b> «Создать» → «Время» или карточка дела → «Добавить» → «Время»: дело, дата, часы, что сделано; после заседания время записывается там же, где итог. Время, которое ещё не вошло в счёт, видно в «Финансах» строкой «Не выставлено по времени»: «Показать» → «Выставить счёт» — почасовой счёт с готовым числом часов; после сохранения эти записи отмечаются «в счёте». Если счёт уже выставлен иначе — «Уже в счёте». Сумма считается по точным минутам: 20 минут при ставке 3 000 ₽ — 1 000 ₽; если число часов в форме исправить, счёт считается по исправленному. Счёт помнит, какие записи времени в него вошли: в документах по делу каждая запись считается по ставке своего счёта, строки — с копейками, «Итого» — их сумма. Расход, отмеченный «Уже возмещено», в заявление о взыскании расходов не попадает.</p>
 <p><b>Абонентская плата.</b> Когда подходит дата следующего счёта, в «Финансах» появляется строка «Пора выставить абонентскую плату»: нажмите на неё — счёт за следующий месяц создастся.</p>
 <p><b>Номер счёта.</b> Новому счёту программа сама ставит номер «12/2026» — следующий в году, по дате выставления; в поле «Номер счёта» его можно исправить или стереть. Если такой номер уже есть, программа предупредит. Если два устройства до обмена выдали счетам один номер, после обмена в карточке счёта появится предупреждение «Номер … есть ещё у одного счёта» — исправьте номер у одного из них. Номер виден в заголовке карточки счёта («Счёт № 12/2026 от 06.12.2026»), в списках, поиске и назначении платежа QR. У счетов, выставленных раньше, номера нет — впишите его по кнопке «Изменить».</p>
@@ -33500,7 +33542,7 @@ ${typeof helpFig === 'function' ? helpFig('tgbot') : ''}
 <p>Если пишет «не заданы бот и чат» — повторите шаг 3. Если бот молчит в назначенное время — проверьте, что нажали «Start» у бота и что таймер есть: мастер сервера создаёт его сам, вручную — «Триггеры» функции crm-bridge. С сервера 201 вызов таймера принимается только с 07:30 до 10:00 по Москве (защита от чужого вызова функции): если ваш таймер стоит на другое время, задайте функции переменную TIMER_WINDOW, например 18:00-19:00, или переменную TIMER_KEY и то же значение в поле «Payload» таймера.</p>
 <h3>Экран «Календарь»</h3>
 <p>В таблице дел на компьютере предмет, ближайший срок и следующее действие занимают не больше двух строк и не переносятся по слогам; если текст длиннее — в конце многоточие, а весь текст виден в подсказке при наведении.</p>
-<p>Виды «Месяц», «Неделя» и «Список». На компьютере в клетке месяца у заседания — время, доверитель (фамилия и инициалы) и номер дела, например «11:30 Вымышленная А. П. · Д-35/2026»; у организации — название без «ООО», «АО» и кавычек («11:00 Северный ветер · Д-12/2026»), у ИП — фамилия и инициалы. Подпись занимает до двух строк, целиком — в списке дня справа. На телефоне в клетке — точки по числу записей; под сеткой — подпись цветов: заседание, встреча, задача, срок. Отменённое заседание в клетке зачёркнуто и бледное (на телефоне — бледная точка), проведённое — бледнее предстоящих. Бледные дни по краям сетки — соседний месяц: нажатие открывает его на этом дне. Нажмите день — справа (на телефоне ниже) записи этого дня: «Заседание · доверитель · номер дела» (номер на телефоне — в карточке заседания), судья, суд и зал.</p>
+<p>Виды «Месяц», «Неделя» и «Список». На компьютере в клетке месяца у заседания — время, доверитель (фамилия и инициалы) и номер дела, например «11:30 Вымышленная А. П. · Д-35/2026»; у организации — название без «ООО», «АО» и кавычек («11:00 Северный ветер · Д-12/2026»), у ИП — фамилия и инициалы. Подпись занимает до двух строк, целиком — в списке дня справа. На телефоне в клетке — точки по числу записей; под сеткой — подпись цветов: заседание, встреча, задача, срок. Отменённое заседание в клетке зачёркнуто и бледное (на телефоне — бледная точка), проведённое — бледнее предстоящих. Выполненные задачи и сроки остаются в календаре зачёркнутыми, с отметкой «Выполнено»; в числе событий над сеткой их нет. Нажатие открывает саму задачу или срок; у срока там же — «Вернуть в работу». Сроки завершённых и архивных дел и сроки, которые программа сняла сама, в календаре не показываются. «Неделя» из «Месяца» открывается на неделе выбранного дня. Бледные дни по краям сетки — соседний месяц: нажатие открывает его на этом дне. Нажмите день — справа (на телефоне ниже) записи этого дня: «Заседание · доверитель · номер дела» (номер на телефоне — в карточке заседания), судья, суд и зал.</p>
 <h3>Где настройки календаря и что выбрать</h3>
 <p>Все настройки календаря — «Настройки» (на телефоне — «Ещё» → «Настройки»), группа «Уведомления и календарь»: «Лента календаря», «Google Календарь», «События из календаря». Нерабочие дни для расчёта сроков — «Справочники» → «Нерабочие дни». У отдельной записи — кнопка «В календарь» в её карточке.</p>
 <ul><li><b>iPhone, iPad, Mac</b> — «Лента календаря» (подписка в приложении «Календарь», нужен личный сервер). Без сервера — «В календарь» у отдельной записи (файл .ics, копия без обновления). «Google Календарь» на iPhone недоступен: он работает только в приложении «Санегор» для Android.</li>
@@ -36722,6 +36764,44 @@ async function phLoadImage(file) {
   const url = URL.createObjectURL(file);
   try { return await new Promise((res, rej) => { const im = new Image(); im.onload = () => res(im); im.onerror = () => rej(new Error('не изображение')); im.src = url; }); } finally { setTimeout(() => URL.revokeObjectURL(url), 30000); }
 }
+// ── «Поделиться PDF» / «Скачать PDF» (O-316, сборка 397; решение пользователя 13.12.2026 «Вариант Б») ──
+// Меню «Поделиться» — где оно есть (урок 123: по возможности, а не по устройству): приложение для Android (мост shareBlob, с 1.22) и браузер с
+// передачей файлов; иначе файл сохраняется: на компьютере — окном «Сохранить как», в браузере — загрузкой. Только по нажатию пользователя
+const docIsPdf = d => !!d && !!d.currentVersionId && (d.mime === 'application/pdf' || (!d.mime && /\.pdf$/i.test(d.fileName || '')));
+const docPdfAndroid = () => typeof AndroidApp !== 'undefined' && !!AndroidApp && typeof AndroidApp.shareBlob === 'function';
+function docPdfMenuOk() {
+  if (docPdfAndroid()) return true; if (typeof fileDeskApp === 'function' && fileDeskApp()) return false;
+  try { return typeof navigator.share === 'function' && !!navigator.canShare && navigator.canShare({ files: [new File([new Uint8Array(1)], 'd.pdf', { type: 'application/pdf' })] }); } catch (e) { return false; }
+}
+function docPdfBtn(d, cls) { if (!docIsPdf(d)) return ''; const menu = docPdfMenuOk(); return `<button type="button" class="button ${cls || ''}" data-pdf-share onclick="docPdfShare('${jsq(d.id)}')">${icon(menu ? 'send' : 'cloud-download')}${menu ? 'Поделиться PDF' : 'Скачать PDF'}</button>`; }
+async function docPdfShare(docId) {
+  const d = await getOne('documents', docId); if (!docIsPdf(d)) { toast('Файл не найден', true); return ''; }
+  let data = '';
+  try { const v = await getOne('docVersions', d.currentVersionId); data = v ? await docBlobGet(v) : ''; if (!data && typeof nextBlobFetch === 'function') data = await nextBlobFetch(d.currentVersionId); }
+  catch (e) { logErr('pdf:share:read', e); toast((e && e.message) || 'Файл не прочитан', true); return ''; }
+  if (!/;base64,/.test(data || '')) { toast('Файла нет на этом устройстве и в хранилище сервера — откройте его на устройстве, где его сохраняли, после обмена', true); return ''; }
+  const b64 = data.split(',')[1], name0 = d.fileName || d.title || 'document', name = /\.pdf$/i.test(name0) ? name0 : name0 + '.pdf', mime = 'application/pdf';
+  if (docPdfAndroid()) { try { AndroidApp.shareBlob(name, mime, b64); return 'android'; } catch (e) { logErr('pdf:share:android', e); } }
+  if (typeof fileDeskApp === 'function' && fileDeskApp()) { await fileDeskSaveOpen(name, mime, b64, '', false); return 'saved-as'; }
+  const bytes = Uint8Array.from(atob(b64), ch => ch.charCodeAt(0));
+  if (docPdfMenuOk()) {
+    try { await navigator.share({ files: [new File([bytes], name, { type: mime })], title: d.title || name }); return 'shared'; }
+    catch (e) {
+      if (e && e.name === 'AbortError') return 'cancel';
+      // файл читался дольше, чем браузер помнит нажатие, — второе нажатие откроет меню: файл уже на устройстве
+      if (e && e.name === 'NotAllowedError') { toast('Меню не открылось — нажмите «Поделиться PDF» ещё раз', true); return 'again'; }
+      logErr('pdf:share', e);
+    }
+  }
+  try { const url = URL.createObjectURL(new Blob([bytes], { type: mime })), a = document.createElement('a'); a.href = url; a.download = name; a.style.display = 'none'; document.body.appendChild(a); a.click(); setTimeout(() => { a.remove(); URL.revokeObjectURL(url); }, 4000); }
+  catch (e) { logErr('pdf:save', e); toast('Файл не сохранён', true); return ''; }
+  toast('PDF сохранён: ' + name); return 'saved';
+}
+// лист после сохранения — на месте «Фото → PDF»: «Готово» и «←» возвращают туда, откуда его открыли
+function phSavedSheet(doc, number) {
+  openSheet('PDF сохранён', `<p><b>${esc(doc.title)}</b></p><p class="small muted">${esc(doc.fileName)} · ${Math.round(doc.size / 1024)} КБ — в документах дела ${esc(number || '')}.</p>
+    <div class="form-actions">${docPdfBtn(doc, 'primary')}<button type="button" class="button" onclick="sheetBack()">Готово</button></div>`, 'replace');
+}
 // ── лист ──
 async function openPhotoPdfSheet(caseId) {
   const c = await getOne('cases', caseId); if (!c || c._deleted) { toast('Дело не найдено', true); return null; }
@@ -36813,8 +36893,10 @@ async function phSave() {
   try { await docVersionSave(ver); Object.assign(doc, { currentVersionId: ver.id, fileName, mime: ver.mime, size: ver.size, detached: false }); await put('documents', doc); }
   catch (e) { logErr('photopdf:save', e); toast('Не сохранено: ' + ((e && e.message) || 'ошибка записи'), true); if (btnEl) btnEl.disabled = false; return null; }
   try { addCaseHistoryEvent(c, 'doc', '', 'Документ из фото: ' + title + ' (' + pagesOf.length + ' стр.)', 'card'); } catch (e) { logErr('photopdf:history', e); }
-  // лист закрывается и PHPDF сбрасывается, только если открыт всё тот же сеанс
-  const n = pagesOf.length; toast('PDF сохранён в документы дела ' + (c.number || '') + ': ' + fileName + ' · ' + Math.round(pdf.length / 1024) + ' КБ'); if (PHPDF === S) { PHPDF = null; sheetBack(); }
+  // лист сменяется на «PDF сохранён» и PHPDF сбрасывается, только если открыт всё тот же сеанс. Сборка 397: пока PDF записывался, лист закрыли или
+  // открыли другой — чужой лист не заменяется, остаётся сообщение
+  const mine = !btnEl || ((typeof sheetIsOpen !== 'function' || sheetIsOpen()) && !!document.getElementById('ph-save'));
+  const n = pagesOf.length; toast('PDF сохранён в документы дела ' + (c.number || '') + ': ' + fileName + ' · ' + Math.round(pdf.length / 1024) + ' КБ'); if (PHPDF === S) { PHPDF = null; if (mine) phSavedSheet(doc, c.number); }
   return { id: doc.id, pages: n, size: pdf.length };
 }
 
