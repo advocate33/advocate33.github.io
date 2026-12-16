@@ -10,8 +10,8 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Санегор">
 <link rel="manifest" id="manifest-placeholder">
-<meta name="build" content="16.12.2026 12:11 · 64b012b">
-<meta name="build-no" content="399">
+<meta name="build" content="16.12.2026 13:16 · 27ae8dd">
+<meta name="build-no" content="400">
 <meta name="theme-color" content="#172c48">
 <title>Санегор</title>
 <style>
@@ -11149,7 +11149,7 @@ async function crmMonHearListApply(lists) {
 const MON_DUP_RANK = { applied: 4, ignored: 3, flow: 2, new: 1 };
 // v173: отметки происхождения и владельца (actWrote, actSeen, proceedingId, procManual…) тоже переходят к оставшейся копии — иначе удаление
 // дубля стирало бы доказательство происхождения даты и выбор пользователя (найдено при исправлении S2 аудита сборки 172)
-const MON_DUP_FIELDS = ['status', 'appliedAction', 'appliedAt', 'appliedRecordId', 'actApplied', 'actSkip', 'autoSkip', 'actWrote', 'actSeen', 'proceedingId', 'procManual', 'procRepair', 'procHow', 'cmpApplied', 'cmpSide', 'cmpSideManual', 'cmpNeed'];
+const MON_DUP_FIELDS = ['status', 'appliedAction', 'appliedAt', 'appliedRecordId', 'actApplied', 'actSkip', 'autoSkip', 'actWrote', 'actSeen', 'proceedingId', 'procManual', 'procRepair', 'procHow', 'cmpApplied', 'cmpSide', 'cmpSideBy', 'cmpRoleAsk', 'cmpSideManual', 'cmpNeed'];
 // группы одинаковых событий: остаётся запись с меньшим id — выбор не зависит от состояния, и два устройства, убирая дубли каждое у
 // себя, удаляют одни и те же копии (иначе после обмена пропали бы обе). Отметки применения и привязку к делу оставшаяся запись берёт у
 // лучшей копии (применённая, пропущенная пользователем, привязанная)
@@ -11631,7 +11631,9 @@ function crmComplaintInfo(e) {
   const backKind = back ? (dismissed ? 'dismissed' : 'returned') : '';
   return { inst, kind: String(ro.kind || ''), kindLabel, by: String(ro.by || ''), status: String(ro.status || ''), result, noMotion: String(ro.noMotion || ''), fixDue: String(ro.fixDue || ''),
     fixed: String(ro.fixed || ''), sentUp: String(ro.sentUp || ''), decided: String(ro.decided || ''), returned, back, backKind, backLabel: dismissed ? 'Оставлена без рассмотрения' : 'Возвращена',
-    backResult: dismissed ? 'Оставлена без рассмотрения' : 'Жалоба возвращена', st: String(ro.st || ''), title: t };
+    backResult: dismissed ? 'Оставлена без рассмотрения' : 'Жалоба возвращена', st: String(ro.st || ''), title: t,
+    // сборка 400 (коллектор 3.39): сведения карточки первой инстанции о вышестоящем суде
+    card: !!ro.card, upCourt: String(ro.upCourt || '').trim(), upDate: String(ro.upDate || ''), upTime: String(ro.upTime || ''), upDecided: String(ro.upDecided || ''), upResult: String(ro.upResult || ''), backDown: String(ro.backDown || '') };
 }
 // v156 (предложение 6): сроки дела, поставленные по этой жалобе (устранение недостатков, возражения) — ещё не исполненные
 function crmComplaintDeadlines(c, e) {
@@ -11708,7 +11710,7 @@ function crmComplaintReapply(c, e) {
   if (e.cmpSideManual && e.cmpSideManual !== 'none' && e.cmpSide !== e.cmpSideManual) return true;
   // v160 (M1): выбор «Не установлена» при вычисленной стороне — тоже смена стороны, последствия прежней снимаются
   if (e.cmpSideManual === 'none' && e.cmpSide) return true;
-  if (e.cmpSide === '' && !e.cmpSideManual) { const i = crmComplaintInfo(e); return !!(CMP_FIELDS[i.inst] && CMP_FIELDS[i.inst][1] && crmComplaintWho(c, i.by)); }
+  if (e.cmpSide === '' && !e.cmpSideManual) { const i = crmComplaintInfo(e); return !!(CMP_FIELDS[i.inst] && CMP_FIELDS[i.inst][1] && crmComplaintWho(c, i.by, i.status)); }
   return false;
 }
 // v159 (аудит сборки 158, R3): частная жалоба — не жалоба на решение: поля «Жалоба подана» / «Кто обжалует» / результат инстанции она не
@@ -11737,8 +11739,50 @@ function crmComplaintProcOf(c, e) {
 // противоположной роли доверителя (CASE_OPP_ROLES; при неизвестной роли доверителя — «Ответчик», «Истец», «Противная сторона») →
 // «Жалоба оппонента». v158 (аудит сборки 157, A2): представитель, третье лицо, иное лицо, свидетель, участник той же роли, что доверитель,
 // и незнакомое имя — сторона не установлена (пусто): у представителя не записано, кого он представляет, а третье лицо не оппонент по умолчанию
-function crmComplaintWho(c, by) {
-  if (!by || typeof partySame !== 'function') return '';
+// сборка 400 (O-319, коллектор 3.39): карточка «ЖАЛОБА № N» первой инстанции называет не имя подавшего, а его положение в деле («ИСТЕЦ»).
+// Роль сравнивается с ролью доверителя: та же — «Наша жалоба», противоположная — «Жалоба оппонента». Роль одного лица не доказывает, если в деле
+// есть другое лицо с той же ролью (соистец, соответчик): тогда, а также у третьего лица, заинтересованного лица, защитника, прокурора и при
+// нескольких ролях через запятую сторона не установлена. «Наша жалоба» по совпавшей роли — только когда состав сторон прочитан с сайта суда
+// (участники с отметкой источника): иначе второй ответчик может быть просто не записан, и чужая жалоба закрыла бы срок на подачу своей.
+// Возвращает { side, why, like }; like — на чью сторону роль похожа, хотя сама по себе её не доказывает
+const CMP_ROLE_MANY = ['третье лицо', 'заинтересованное лицо', 'потерпевший', 'свидетель', 'законный представитель'];
+const CMP_ROLE_ACCUSED = ['подозреваемый', 'обвиняемый', 'подсудимый', 'осужденный', 'оправданный'];
+function crmComplaintRoleKey(s) {
+  const t = String(s || '').toLowerCase().replace(/ё/g, 'е').replace(/\([^)]*\)/g, ' ').replace(/\s+/g, ' ').trim();
+  if (/^лицо, (?:в отношении|привлекаем)/.test(t)) return 'лицо';
+  const k = t.replace(/^административн\S* (?=со|истец|ответчик)/, '').replace(/^со(?=истец$|ответчик$)/, '');
+  return CMP_ROLE_ACCUSED.includes(k) ? 'обвиняемый' : k;
+}
+function crmComplaintRoleSide(c, status) {
+  const raw = String(status || '').trim(), no = (why, like) => ({ side: '', why, like: like || '' }); if (!raw || !c) return no('');
+  const said = 'на сайте суда вместо имени указано «' + raw.toLowerCase() + '»', k = crmComplaintRoleKey(raw);
+  if (k !== 'лицо' && /[,;]/.test(raw)) return no(said + ' — жалобы разных сторон в одной строке; укажите сторону');
+  const mine = crmComplaintRoleKey(c.clientRole); if (!mine) return no(said + ', а роль доверителя в деле не указана; укажите роль («Изменить») или сторону');
+  const isClient = p => typeof caseIsClientName === 'function' && caseIsClientName(c, p.name);
+  const other = (c.participants || []).some(p => p && p.name && !isClient(p) && crmComplaintRoleKey(p.role) === k);
+  if (k === mine && CMP_ROLE_MANY.includes(k)) return no(said + ' — таких лиц в деле обычно несколько; если жалоба ваша, нажмите «Наша жалоба»');
+  if (k === mine && !other && Object.keys((c._delItems && c._delItems.participants) || {}).length) return no(said + ' — роль та же, что у доверителя, но кто-то из участников убран из дела; если жалоба ваша, нажмите «Наша жалоба»', 'Наша жалоба');
+  if (k === mine && !other && !(c.participants || []).some(p => p && (/^с сайта суда/.test(String(p.note || '')) || Object.values(p.src && typeof p.src === 'object' ? p.src : {}).includes('site')))) return no(said + ' — роль та же, что у доверителя, но стороны дела с сайта суда не прочитаны («Данные с сайта суда» в карточке дела); если жалоба ваша, нажмите «Наша жалоба»', 'Наша жалоба');
+  if (k === mine) return other ? no(said + ': такая роль и у доверителя, и у другого участника дела; укажите сторону', 'Наша жалоба') : { side: 'Наша жалоба', why: said + ' — это роль доверителя' };
+  const opp = ((typeof CASE_OPP_ROLES === 'object' && CASE_OPP_ROLES[String(c.clientRole || '')]) || []).map(crmComplaintRoleKey).filter(x => x !== 'заинтересованное лицо');
+  if (opp.includes(k)) return (c.participants || []).some(p => p && p.name && isClient(p) && crmComplaintRoleKey(p.role) === k) ? no(said + ': эта роль есть и у вашего доверителя; укажите сторону', 'Жалоба оппонента') : { side: 'Жалоба оппонента', why: said + ' — роль, противоположная роли доверителя' };
+  return no(said + ' — по этой роли сторона не определяется; укажите сторону');
+}
+// одна и та же жалоба приходит двумя событиями: из карточки первой инстанции (роль, card) и из таблицы вышестоящего суда (имя), даты разные —
+// поступление в каждый суд. Пара — та же инстанция и рассмотрение, ровно одно событие с card, обе частные или обе нет, ни одна не возвращена,
+// стороны не спорят, запись по имени не раньше карточки и не позже 60 дней от неё (от отправки дела, если она известна); пара единственная
+// с обеих сторон — иначе жалобы двух лиц слились бы и одна осталась бы без срока. Нужна, чтобы по одной жалобе не было двух сроков на возражения или на устранение недостатков
+function crmComplaintTwins(c, e, events) {
+  const i = crmComplaintInfo(e), scope = crmComplaintProcOf(c, e); if (!i.inst || !e.date || scope === null || i.back) return [];
+  const day = s => Date.parse(String(s) + 'T00:00:00Z') / 86400000;
+  return (events || []).filter(x => { if (!x || x._deleted || x.eventType !== 'complaint' || x.id === e.id || x.caseId !== c.id || x.status === 'ignored' || !x.date) return false;
+    const j = crmComplaintInfo(x); if (j.inst !== i.inst || j.card === i.card || j.back || crmComplaintIsPrivate(j) !== crmComplaintIsPrivate(i) || (x.cmpSide && e.cmpSide && x.cmpSide !== e.cmpSide) || crmComplaintProcOf(c, x) !== scope) return false;
+    const [cd, ci, nm] = i.card ? [e, i, x] : [x, j, e]; return day(nm.date) >= day(cd.date) && day(nm.date) - day(ci.sentUp && ci.sentUp > cd.date ? ci.sentUp : cd.date) <= 60; });
+}
+function crmComplaintTwin(c, e, events) { const a = crmComplaintTwins(c, e, events); return a.length === 1 && crmComplaintTwins(c, a[0], events).length === 1 ? a[0] : null; }
+function crmComplaintWho(c, by, status) {
+  if (!by) return status ? crmComplaintRoleSide(c, status).side : '';
+  if (typeof partySame !== 'function') return '';
   // сборка 276 (O-167): любой доверитель дела, не только первый
   if (typeof caseIsClientName === 'function' ? caseIsClientName(c, by) : (c.client && partySame(by, c.client))) return 'Наша жалоба';
   if (c.opponent && partySame(by, c.opponent)) return 'Жалоба оппонента';
@@ -11755,9 +11799,10 @@ function crmComplaintWhyText(c, e) {
   if (!e) return '';
   if (e.cmpSideManual === 'none') return 'вы указали: сторона не установлена';
   if (e.cmpSideManual) return 'ваш выбор';
-  const by = crmComplaintInfo(e).by;
-  if (!by) return 'на странице суда не указано, кто подал жалобу; укажите сторону';
+  const { by, status } = crmComplaintInfo(e);
+  if (!by && !status) return 'на странице суда не указано, кто подал жалобу; укажите сторону';
   if (!c) return 'событие не привязано к делу';
+  if (!by) { const r = crmComplaintRoleSide(c, status); return e.cmpSide && r.side !== e.cmpSide ? (r.side || r.like !== e.cmpSide ? 'сторона записана при разборе, по нынешним данным дела ' + (r.side ? '— «' + r.side + '»' : 'не определяется') + '; нажмите «Разобрать заново»' : 'сторона записана раньше; сейчас не однозначна: ' + r.why) : r.why; }
   if (typeof partySame !== 'function') return '';
   const who = crmComplaintWho(c, by);
   if (e.cmpSide && who !== e.cmpSide) return 'сторона записана при разборе, по нынешним данным дела ' + (who ? '— «' + who + '»' : 'не определяется') + '; нажмите «Разобрать заново»';
@@ -11820,16 +11865,17 @@ function crmComplaintSideChanged(c, e, i, f, prevSide, who, events, priv) {
 // (правила сроков текущего его не видят). Ответ { ch, need }: need — почему контроля нет и нужно действие пользователя
 function crmComplaintExtraApply(c, e, procId) {
   const i = crmComplaintInfo(e), ch = []; if (!e.date) return { ch, need: '' };
-  const who = (e.cmpSideManual === 'Наша жалоба' || e.cmpSideManual === 'Жалоба оппонента') ? e.cmpSideManual : (e.cmpSideManual === 'none' ? '' : crmComplaintWho(c, i.by));
+  const who = (e.cmpSideManual === 'Наша жалоба' || e.cmpSideManual === 'Жалоба оппонента') ? e.cmpSideManual : (e.cmpSideManual === 'none' ? '' : crmComplaintWho(c, i.by, i.status));
   e.cmpSide = who;
-  if (!i.fixDue || i.back) return { ch, need: '' };
+  if (!i.fixDue || i.back || i.sentUp || i.upDecided) return { ch, need: '' };
   if (who === 'Жалоба оппонента') return { ch, need: '' };
   if (who !== 'Наша жалоба') return { ch, need: 'жалоба оставлена без движения (устранить до ' + fmtDate(i.fixDue) + '), а сторона не установлена — срок не создан; выберите сторону в листе события' };
   c.deadlines = Array.isArray(c.deadlines) ? c.deadlines : [];
   const key = 'p:' + procId + '|cmp:fix:' + (e.externalId || e.id), ex = c.deadlines.find(d => d && d.autoKey === key);
   const lab = typeof procLabelOf === 'function' ? procLabelOf(c, procId) : '';
   if (!ex) {
-    c.deadlines.push({ id: crmDlId(c, key), title: 'Устранить недостатки ' + (i.kindLabel ? i.kindLabel.toLowerCase() : 'жалобы') + (lab ? ' — ' + lab : '') + ' (оставлена без движения)', date: i.fixDue, note: 'срок из карточки дела на сайте суда (параллельное рассмотрение) — проверьте по определению и подтвердите', done: false, kind: 'procedural',
+    const late = i.fixDue < todayISO();
+    c.deadlines.push({ id: crmDlId(c, key), title: 'Устранить недостатки ' + (i.kindLabel ? i.kindLabel.toLowerCase() : 'жалобы') + (lab ? ' — ' + lab : '') + ' (оставлена без движения)', date: i.fixDue, note: 'срок из карточки дела на сайте суда (параллельное рассмотрение) — проверьте по определению и подтвердите' + (late ? '. Срок прошёл до получения сведений — отмечен исполненным; если недостатки не устранены, снимите отметку' : ''), done: late, ...(late ? { doneAt: todayISO(), closedWhy: 'late' } : {}), kind: 'procedural',
       baseEv: 'Жалоба оставлена без движения' + (i.by ? ' (' + i.by + ')' : ''), baseDate: e.date, norm: 'ст. 323, 333 ГПК РФ; ст. 263, 272 АПК РФ (сверить по КонсультантПлюс)', calcDate: i.fixDue, src: 'Судебный акт', autoKey: key, proceedingId: procId, evId: e.id, confirmedAt: '', confirmedDate: '' });
     c.deadlines.sort((a, b) => (a.date || '').localeCompare(b.date || '')); ch.push('срок устранения недостатков жалобы — до ' + fmtDate(i.fixDue));
   } else if (!ex.confirmedAt && !ex.done && ex.date !== i.fixDue) { ex.date = i.fixDue; ex.calcDate = i.fixDue; ch.push('срок устранения недостатков жалобы — до ' + fmtDate(i.fixDue)); }
@@ -11840,10 +11886,18 @@ function crmComplaintApply(c, e, events) {
   const ch = [], priv = crmComplaintIsPrivate(i), instName = i.inst === 'Надзор' ? 'надзор' : i.inst.toLowerCase();
   if (crmComplaintRekeyDeadlines(c, e)) ch.push('сроки по жалобе переведены на новый ключ события');
   if (!priv && !c[f[0]]) { c[f[0]] = e.date; ch.push('жалоба подана (' + instName + '): ' + fmtDate(e.date)); }
-  const who = f[1] ? ((e.cmpSideManual === 'Наша жалоба' || e.cmpSideManual === 'Жалоба оппонента') ? e.cmpSideManual : (e.cmpSideManual === 'none' ? '' : crmComplaintWho(c, i.by))) : '';
+  let who = f[1] ? ((e.cmpSideManual === 'Наша жалоба' || e.cmpSideManual === 'Жалоба оппонента') ? e.cmpSideManual : (e.cmpSideManual === 'none' ? '' : crmComplaintWho(c, i.by, i.status))) : '';
   // v160 (аудит сборки 159, M1): сторона той же жалобы изменилась (исправление, не вторая жалоба) — последствия прежней классификации
   // снимаются: сроки другой стороны по этому событию закрываются (неподтверждённые) или помечаются (подтверждённые), поле-сводка дела
   // «Кто обжалует» пересчитывается по живым жалобам инстанции, а не накапливается в «Обе стороны»
+  // сборка 400: сторона, найденная по роли, перестала быть однозначной (добавлен соистец) — срок молча не снимается: сторона остаётся, срок помечен
+  const rs = f[1] && !i.by && i.status && !e.cmpSideManual ? crmComplaintRoleSide(c, i.status) : null, held = !!(rs && !who && e.cmpSide && e.cmpSideBy === 'role' && rs.like === e.cmpSide);
+  if (rs && (who || held)) e.cmpSideBy = 'role'; else delete e.cmpSideBy;
+  if (!held) delete e.cmpRoleAsk;
+  else {
+    who = e.cmpSide; const q = e.cmpRoleAsk ? [] : crmComplaintDeadlines(c, e).filter(d => !d.sideCheck); e.cmpRoleAsk = 1; q.forEach(d => { d.sideCheck = 1; d.note = ((d.note || '') + ' · сторона жалобы больше не однозначна — проверьте, нужен ли срок').replace(/^ · /, ''); });
+    if (q.length) ch.push('сторона жалобы больше не однозначна: ' + crmComplaintRoleSide(c, i.status).why + '; срок «' + q.map(d => d.title).join('», «') + '» остаётся до вашего решения');
+  }
   const prevSide = f[1] ? String(e.cmpSide || '') : '', sideChanged = !!(f[1] && prevSide && prevSide !== who);
   if (f[1]) e.cmpSide = who;
   if (sideChanged) ch.push(...crmComplaintSideChanged(c, e, i, f, prevSide, who, events, priv));
@@ -11851,8 +11905,15 @@ function crmComplaintApply(c, e, events) {
   // v173 (S4): при смене стороны поле уже пересчитано сводкой рассмотрения (или сознательно не тронуто) — общее правило ниже не применяется
   else if (f[1] && who && !sideChanged) {
     if (!c[f[1]]) { c[f[1]] = who; ch.push('кто обжалует: ' + who); }
-    else if (c[f[1]] !== who && c[f[1]] !== 'Обе стороны' && (c[f[1]] === 'Наша жалоба' || c[f[1]] === 'Жалоба оппонента')) { c[f[1]] = 'Обе стороны'; ch.push('кто обжалует: обе стороны (' + who.toLowerCase() + ' — ' + i.by + ')'); }
+    else if (c[f[1]] !== who && c[f[1]] !== 'Обе стороны' && (c[f[1]] === 'Наша жалоба' || c[f[1]] === 'Жалоба оппонента')) { c[f[1]] = 'Обе стороны'; ch.push('кто обжалует: обе стороны (' + who.toLowerCase() + ' — ' + (i.by || i.status.toLowerCase()) + ')'); }
   } else if (f[1] && i.by && !i.back) ch.push('подал: ' + i.by + ' — сторона не установлена (не доверитель и не противная сторона), сроки по жалобе не поставлены; уточнить сторону можно в карточке события');
+  // сборка 400: то же, когда сайт суда назвал только роль; повторный разбор без новых сведений запись в журнал не повторяет
+  if (f[1] && !i.by && i.status && !who && !i.back && !e.cmpApplied && !sideChanged) ch.push('сторона жалобы не установлена: ' + crmComplaintRoleSide(c, i.status).why + '; сроки по жалобе не поставлены');
+  // сборка 400 (O-319): вышестоящий суд из карточки жалобы — в пустое поле инстанции (поле заполнено — не трогаем)
+  if (!priv && !i.back && i.upCourt && i.upCourt.length < 150 && /суд/i.test(i.upCourt)) {
+    const uf = i.inst === 'Апелляция' && !c.apCourt && !c.courtApp ? 'apCourt' : i.inst === 'Кассация' && !c.courtCass ? 'courtCass' : '';
+    if (uf) { c[uf] = i.upCourt; ch.push((uf === 'apCourt' ? 'апелляционный суд: ' : 'суд кассации: ') + i.upCourt + ' (по данным сайта суда)'); }
+  }
   // v156 (предложение 6): жалоба возвращена или оставлена без рассмотрения — результат инстанции в пустое поле («Жалоба возвращена»;
   // v157 — «Оставлена без рассмотрения» при оставлении без рассмотрения по существу); сроки по ней не ставятся, уже поставленные не
   // снимаются сами — «Снять срок» на «Сегодня» (решение за пользователем)
@@ -11863,9 +11924,11 @@ function crmComplaintApply(c, e, events) {
     const open = crmComplaintDeadlines(c, e); if (open.length) ch.push('жалоба возвращена — срок «' + open.map(d => d.title).join('», «') + '» остаётся до вашего решения («Снять срок» на «Сегодня»)');
     return ch;
   }
-  // v156 (предложение 4): жалоба оппонента — контрольный срок на возражения (отзыв). Срок устанавливает суд: ч. 2 ст. 325 ГПК РФ
-  // (срок для возражений — в определении суда первой инстанции), ст. 262 и 279 АПК РФ (отзыв — до начала заседания) — сверить по
+  // v156 (предложение 4): жалоба оппонента — контрольный срок на возражения (отзыв). По ГПК с 01.01.2026 — ст. 321 (49-ФЗ): в суд первой
+  // инстанции до конца срока обжалования, позже — в апелляционный (сборка 400; ст. 325 утратила силу), ст. 262 и 279 АПК РФ (отзыв — до начала заседания) — сверить по
   // КонсультантПлюс; дата контроля — 10 дней от поступления жалобы, подтверждается пользователем по определению
+  // сборка 400: та же жалоба вторым событием — её срок уже стоит; рассмотренная вышестоящим судом или дошедшая до него — новых сроков не даёт
+  const twin = crmComplaintTwin(c, e, events), twinHas = kind => !!twin && crmComplaintDeadlinesAll(c, twin).some(d => !d.sideDone && (crmComplaintKeyOf(d) || {}).kind === kind);
   if (who === 'Жалоба оппонента' && f[1] && (i.inst === 'Апелляция' || i.inst === 'Кассация')) {
     c.deadlines = Array.isArray(c.deadlines) ? c.deadlines : [];
     const key = 'cmp:obj:' + (e.externalId || e.id), exo = c.deadlines.find(d => d.autoKey === key);
@@ -11874,12 +11937,12 @@ function crmComplaintApply(c, e, events) {
     // данные v160 — sideDone при открытом или подтверждённом сроке — считаются ручными: отметка снимается, срок не меняется)
     if (exo && exo.sideDone && (!exo.done || exo.confirmedAt)) delete exo.sideDone;
     if (exo && exo.sideDone) { exo.done = false; delete exo.doneAt; delete exo.sideDone; exo.note = ((exo.note || '') + ' · сторона жалобы снова «Жалоба оппонента» — срок открыт').replace(/^ · /, ''); ch.push('контрольный срок на возражения открыт снова'); }
-    else if (!exo) {
+    else if (!exo && !twinHas('obj') && !i.upDecided) {
       const due = typeof addDaysLocalISO === 'function' ? addDaysLocalISO(e.date, 10) : e.date;
       // v157: сведения о жалобе получены после контрольной даты — срок создаётся исполненным с пометкой (как у сроков от поздно записанного акта)
       const late = due < todayISO();
-      c.deadlines.push({ id: crmDlId(c, key), title: 'Возражения (отзыв) на ' + (i.inst === 'Кассация' ? 'кассационную' : 'апелляционную') + ' жалобу оппонента', date: due, note: (late ? 'Дата наступила ' + fmtDate(due) + ' до получения сведений о жалобе с сайта суда (' + fmtDate(todayISO()) + ') — отмечен исполненным; если возражения ещё нужны, снимите отметку. ' : '') + 'срок устанавливает суд — уточните по определению о принятии жалобы и подтвердите; контрольная дата — 10 дней от поступления жалобы', done: late, ...(late ? { doneAt: todayISO(), closedWhy: 'late' } : {}), kind: 'control',
-        baseEv: 'Жалоба оппонента поступила ' + fmtDate(e.date) + (i.by ? ' (' + i.by + ')' : ''), baseDate: e.date, norm: i.inst === 'Кассация' ? 'ст. 279 АПК РФ — отзыв до начала заседания; ГПК срок не устанавливает (сверить по КонсультантПлюс)' : 'ч. 2 ст. 325 ГПК РФ — срок для возражений по определению суда; ст. 262 АПК РФ — отзыв до начала заседания (сверить по КонсультантПлюс)',
+      c.deadlines.push({ id: crmDlId(c, key), title: 'Возражения (отзыв) на ' + (i.inst === 'Кассация' ? 'кассационную' : 'апелляционную') + ' жалобу оппонента', date: due, note: (late ? 'Дата наступила ' + fmtDate(due) + ' до получения сведений о жалобе с сайта суда (' + fmtDate(todayISO()) + ') — отмечен исполненным; если возражения ещё нужны, снимите отметку. ' : '') + 'контрольная дата — 10 дней от поступления жалобы; уточните срок по основанию ниже или по определению суда и подтвердите', done: late, ...(late ? { doneAt: todayISO(), closedWhy: 'late' } : {}), kind: 'control',
+        baseEv: 'Жалоба оппонента поступила ' + fmtDate(e.date) + (i.by ? ' (' + i.by + ')' : ''), baseDate: e.date, norm: i.inst === 'Кассация' ? 'ст. 279 АПК РФ — отзыв до начала заседания; ГПК срок не устанавливает (сверить по КонсультантПлюс)' : 'ст. 321 ГПК РФ (с 01.01.2026, ФЗ от 01.04.2025 № 49-ФЗ; ст. 325 утратила силу) — возражения в суд первой инстанции до конца срока обжалования, позже — в апелляционный суд; ст. 262 АПК РФ — отзыв до начала заседания (сверить по КонсультантПлюс)',
         calcDate: due, src: 'Судебный акт', autoKey: key, evId: e.id, confirmedAt: '', confirmedDate: '' });
       c.deadlines.sort((a, b) => (a.date || '').localeCompare(b.date || '')); ch.push('контрольный срок: возражения на жалобу оппонента — до ' + fmtDate(due) + (late ? ' (дата уже прошла — отмечен исполненным)' : ' (уточнить по определению суда)'));
     }
@@ -11889,7 +11952,8 @@ function crmComplaintApply(c, e, events) {
   if (i.fixDue && who === 'Наша жалоба' && f[1]) {
     c.deadlines = Array.isArray(c.deadlines) ? c.deadlines : [];
     const key = 'cmp:fix:' + (e.externalId || e.id), ex = c.deadlines.find(d => d.autoKey === key);
-    if (!ex) { c.deadlines.push({ id: crmDlId(c, key), title: 'Устранить недостатки ' + (i.inst === 'Кассация' ? 'кассационной' : 'апелляционной') + ' жалобы (оставлена без движения)', date: i.fixDue, note: 'срок из карточки дела на сайте суда — проверьте по определению и подтвердите', done: false, kind: 'procedural',
+    if (!ex && (twinHas('fix') || i.sentUp || i.upDecided)) { /* недостатки этой жалобы уже на контроле или дело ушло выше */ }
+    else if (!ex) { const late = i.fixDue < todayISO(); c.deadlines.push({ id: crmDlId(c, key), title: 'Устранить недостатки ' + (i.inst === 'Кассация' ? 'кассационной' : 'апелляционной') + ' жалобы (оставлена без движения)', date: i.fixDue, note: (late ? 'Срок прошёл до получения сведений с сайта суда (' + fmtDate(todayISO()) + ') — отмечен исполненным; если недостатки не устранены, снимите отметку. ' : '') + 'срок из карточки дела на сайте суда — проверьте по определению и подтвердите', done: late, ...(late ? { doneAt: todayISO(), closedWhy: 'late' } : {}), kind: 'procedural',
       baseEv: 'Определение об оставлении жалобы без движения' + (i.noMotion ? ' от ' + fmtDate(i.noMotion) : ''), baseDate: i.noMotion || '', norm: i.inst === 'Кассация' ? 'ст. 378.2 ГПК РФ / ст. 280 АПК РФ — срок из определения (сверить по КонсультантПлюс)' : 'ст. 323 ГПК РФ / ст. 263 АПК РФ — срок из определения (сверить по КонсультантПлюс)',
       calcDate: i.fixDue, src: 'Судебный акт', autoKey: key, evId: e.id, confirmedAt: '', confirmedDate: '' }); c.deadlines.sort((a, b) => (a.date || '').localeCompare(b.date || '')); ch.push('срок устранения недостатков жалобы — до ' + fmtDate(i.fixDue)); }
     else if (ex.sideDone && (!ex.done || ex.confirmedAt)) { delete ex.sideDone; if (ex.confirmedAt && !ex.done && ex.date !== i.fixDue && ex.srcSeen !== i.fixDue && ex.srcDate !== i.fixDue) { ex.srcDate = i.fixDue; ex.srcCheck = 1; ch.push('срок устранения недостатков: сторона жалобы снова «Наша жалоба», на сайте суда до ' + fmtDate(i.fixDue) + ', у вас подтверждено до ' + fmtDate(ex.date) + ' — проверьте (в паспорте срока: «Принять дату суда» или «Оставить мою»)'); } }
@@ -19942,7 +20006,7 @@ async function openDeadlineSheet(caseId, key) {
     <div class="dl-date ${dl.done ? 'done' : k !== null && k < 0 && !dlIsControl(dl) ? 'overdue' : ''}">${esc(dl.date ? fmtDate(dl.date) : '—')}</div>
     <div class="task-badges">${unconfirmed ? badge('Требует проверки', 'warn') : ''}${dl.srcCheck && !dl.done ? badge('На сайте суда иная дата', 'bad') : ''}${dl.sideCheck && !dl.done ? badge('Сторона жалобы изменена', 'bad') : ''}${dl.rebindCheck && !dl.done ? badge('Жалоба отнесена к другому рассмотрению', 'bad') : ''}${dl.autoKey ? badge('Рассчитан автоматически', 'accent') : ''}${dl.done ? (dlDoneWhy(dl) ? badge(dlDoneLabel(dl).replace(/^./, s => s.toUpperCase()), 'warn') : badge('Выполнен', 'good')) : ''}</div>
     ${dl.srcCheck && dl.srcDate && !dl.done ? `<div class="info-box warning">На сайте суда срок устранения недостатков — до ${esc(fmtDate(dl.srcDate))}, у вас подтверждено до ${esc(fmtDate(dl.date))}. Подтверждённая дата не заменена: проверьте по определению суда.<div class="form-actions" style="margin-top:8px">${btn('Принять дату суда', `dlAcceptSrc('${jsq(caseId)}', '${jsq(dl.id || key)}')`, 'primary small-btn', 'check')}${btn('Оставить мою', `dlKeepMine('${jsq(caseId)}', '${jsq(dl.id || key)}')`, 'small-btn', 'x')}</div></div>` : ''}
-    ${dl.sideCheck && !dl.done ? `<div class="info-box warning">Сторона жалобы, по которой ставился этот срок, изменена, а срок подтверждён вами — программа его не сняла. Решите, нужен ли он.<div class="form-actions" style="margin-top:8px">${btn('Проверено — оставить срок', `dlSideKeep('${jsq(caseId)}', '${jsq(dl.id || key)}')`, 'primary small-btn', 'check')}${btn('Снять срок', `dlSideDrop('${jsq(caseId)}', '${jsq(dl.id || key)}')`, 'small-btn', 'x')}</div></div>` : ''}
+    ${dl.sideCheck && !dl.done ? `<div class="info-box warning">Сторона жалобы, по которой ставился этот срок, изменена (или больше не однозначна), а срок подтверждён вами или ещё может быть нужен — программа его не сняла. Решите, нужен ли он.<div class="form-actions" style="margin-top:8px">${btn('Проверено — оставить срок', `dlSideKeep('${jsq(caseId)}', '${jsq(dl.id || key)}')`, 'primary small-btn', 'check')}${btn('Снять срок', `dlSideDrop('${jsq(caseId)}', '${jsq(dl.id || key)}')`, 'small-btn', 'x')}</div></div>` : ''}
     ${dl.rebindCheck && !dl.done ? `<div class="info-box warning" id="dl-rebind-box">Жалобу, по которой ставился этот срок, вы отнесли к другому рассмотрению («${esc(dl.rebindCheck.from || '')}» → «${esc(dl.rebindCheck.to || '')}») — программа срок не сняла. Решите, нужен ли он.<div class="form-actions" style="margin-top:8px">${btn('Оставить срок', `dlRebindKeep('${jsq(caseId)}', '${jsq(dl.id || key)}')`, 'primary small-btn', 'check')}${btn('Снять срок', `dlRebindDrop('${jsq(caseId)}', '${jsq(dl.id || key)}')`, 'small-btn', 'x')}</div></div>` : ''}
     <div class="section-label">Паспорт срока</div><div class="list-rows">${rows}</div>
     ${unconfirmed ? `<div class="info-box">Срок справочный: проверьте исчисление по норме и обстоятельствам дела, затем подтвердите. Подтверждённый срок при пересчёте правил не меняется.</div>` : ''}
@@ -21439,8 +21503,8 @@ function todayComplaintItems(events, caseOf, today) {
     const c = caseOf(e); if (!c) continue;
     const i = typeof crmComplaintInfo === 'function' ? crmComplaintInfo(e) : { kindLabel: 'жалоба', by: '', noMotion: '', fixDue: '', result: '', back: false, returned: '' };
     // v158 (аудит сборки 157, A1–A2): сторона этой жалобы (e.cmpSide ставит crmComplaintApply) — своя у каждой жалобы, не поле дела
-    const side = e.cmpSide === 'Наша жалоба' ? 'наша жалоба' : e.cmpSide === 'Жалоба оппонента' ? 'жалоба оппонента' : (e.cmpApplied && i.by && !i.back ? 'сторона подавшего не установлена — сроки по жалобе не поставлены' : '');
-    const tail = [i.by ? 'подал: ' + i.by + (side ? ' (' + side + ')' : '') : '', i.noMotion ? 'оставлена без движения' + (i.fixDue ? ', срок устранения до ' + fmtDate(i.fixDue) : '') : (i.fixDue ? 'срок устранения до ' + fmtDate(i.fixDue) : ''), i.result || ''].filter(Boolean);
+    const side = e.cmpSide === 'Наша жалоба' ? 'наша жалоба' : e.cmpSide === 'Жалоба оппонента' ? 'жалоба оппонента' : (e.cmpApplied && (i.by || i.status) && !i.back ? 'сторона подавшего не установлена — сроки по жалобе не поставлены' : '');
+    const by = i.by || (i.status ? i.status.toLowerCase() : ''), tail = [by ? 'подал: ' + by + (side ? ' (' + side + ')' : '') : '', i.noMotion ? 'оставлена без движения' + (i.fixDue ? ', срок устранения до ' + fmtDate(i.fixDue) : '') : (i.fixDue ? 'срок устранения до ' + fmtDate(i.fixDue) : ''), i.result || ''].filter(Boolean);
     // v156 (предложение 6): жалоба возвращена или оставлена без рассмотрения — своя строка; сроки, поставленные по ней, снимаются кнопкой
     // «Снять срок» (решение за пользователем — программа сама срок не закрывает), без таких сроков — «Разобрано»
     const open = i.back && typeof crmComplaintDeadlines === 'function' ? crmComplaintDeadlines(c, e) : [];
@@ -33546,7 +33610,8 @@ ${typeof fsyncGuideHtml === 'function' ? fsyncGuideHtml('') : ''}
 <li>«Заседание с сайта суда не внесено в список» в карточке дела (блок «Данные суда») появляется, когда суд сообщил о заседании, которого в списке нет. Заседание того же дня, у которого время отличается не больше чем на 3 часа (или время не указано), считается тем же — предупреждения нет. «Внести» добавляет заседание; «Не вносить» убирает предупреждение насовсем — событие остаётся в «Судах и мониторинге» с отметкой «Не применены», и внести его можно оттуда.</li>
 <li>Если сбор «частично»: программа называет причину по каждой ссылке — сайт не ответил (повторится сам), страница не распознана (проверьте ссылку), на странице другое дело (ссылка ведёт не туда — исправьте в деле). С коллектора 3.20 дело на странице узнаётся не только по номеру своей инстанции, но и по УИД и по номерам других инстанций: если в поле «№ в суде» по ошибке стоит номер апелляции, страница первой инстанции всё равно читается, а «Данные с сайта суда» исправляют номер (номер первой инстанции, совпадающий с номером апелляции или кассации, заменяется номером со страницы сам; иное расхождение — кнопкой «Заменить на данные сайта»).</li>
 <li>Жалобы (коллектор 3.20): со страницы кассационного суда читается вкладка «Жалобы», со страницы первой инстанции — «Обжалование решений, определений»: дата поступления жалобы, кто подал, статус заявителя, оставление без движения и срок устранения недостатков, результат. Поданная жалоба — событие «жалоба» в «Судах и мониторинге» и в ленте дела; на «Сегодня» появляется строка «Подана … жалоба по делу …» с кнопкой «Разобрано» (после неё событие — «применено»; «×» — скрыть на 7 дней). В пустые поля дела записываются «Жалоба подана» нужной инстанции и «Кто обжалует» (сторона считается для каждой жалобы по имени подавшего: доверитель — «Наша жалоба», противная сторона дела или участник с ролью, противоположной роли доверителя, — «Жалоба оппонента»; представитель, третье лицо, иное лицо или незнакомое имя — сторона не установлена: поле не заполняется, сроки по такой жалобе не ставятся, на «Сегодня» это сказано в строке жалобы; при жалобах обеих сторон поле дела — «Обе стороны»; заполненное вами поле к чужой жалобе не относится). Сроки ставятся по стороне самой жалобы: у жалобы оппонента — контрольный срок возражений, у нашей жалобы без движения — срок устранения недостатков. Сторону можно задать самому в карточке события («Наша жалоба», «Жалоба оппонента», «Не установлена») — программа разберёт жалобу заново; «Разобрать заново» делает то же после исправления данных дела. Строка «Почему так» объясняет, откуда взялась сторона, а при неустановленной — чего не хватает; ниже перечислены все сроки по этой жалобе с состоянием, нажатие открывает паспорт срока. Если сторона той же жалобы изменилась, сроки, поставленные по прежней стороне, снимаются (подтверждённые вами остаются с пометкой «Сторона жалобы изменена» — в паспорте срока «Проверено — оставить срок» или «Снять срок»; вернулась прежняя сторона — пометка снимается сама). Срок, снятый программой, который вы потом правили, подтверждали или отмечали, считается вашим: при возврате стороны он не открывается и его дата не меняется — иная дата с сайта суда показывается предложением «Принять дату суда» / «Оставить мою». «Кто обжалует» пересчитывается по жалобам инстанции — исправление одной жалобы не превращается в две. Частная жалоба (на определение) поля «Жалоба подана», «Кто обжалует» и результат инстанции не заполняет — это не жалоба на решение, срок на подачу апелляции она не закрывает. Если срок устранения недостатков уже подтверждён вами, а на сайте суда появилась другая дата, срок получает пометку «На сайте суда иная дата» — в паспорте срока выберите «Принять дату суда» (принимается последняя дата с сайта) или «Оставить мою»; если сайт потом вернётся к отклонённой вами дате, прежнее предложение снимается без нового предупреждения. Возврат одной из нескольких жалоб результатом всей инстанции не записывается. Если наша жалоба оставлена без движения и на сайте указан срок устранения недостатков, в деле появляется срок «Устранить недостатки … жалобы» — подтвердите его по определению суда. Изменилось состояние жалобы (без движения, результат) — событие снова становится новым и снова показывается на «Сегодня».</li>
-<li>Что ещё делает программа по жалобе: стадия дела поднимается до «Апелляция» или «Кассация» по дате подачи жалобы (поле «Жалоба подана» в форме или событие с сайта), как по номеру дела или заседанию вышестоящей инстанции; по жалобе оппонента ставится контрольный срок «Возражения (отзыв) на … жалобу оппонента» — 10 дней от поступления, срок устанавливает суд в определении (ч. 2 ст. 325 ГПК РФ; по АПК отзыв — до начала заседания, ст. 262, 279) — уточните и подтвердите; жалоба возвращена или оставлена без рассмотрения — строка «Возвращена … жалоба по делу …» (или «Оставлена без рассмотрения …») с кнопкой «Снять срок», которая исполняет поставленные по этой жалобе сроки с пометкой (без таких сроков — «Разобрано»), в поле результата инстанции записывается «Жалоба возвращена» или «Оставлена без рассмотрения»; жалоба, уже показанная в «Требует внимания», в блоке «События судов» не повторяется. С карточки апелляции и кассации (и первой инстанции по гражданским, арбитражным и административным делам) в пустые поля дела записываются дата рассмотрения и результат, если результат на сайте переводится в значение списка формы («Оставлено без изменения», «Отменено полностью», «Отменено частично», «Изменено», «Жалоба возвращена», «Оставлена без рассмотрения», «Отказано в передаче»; для первой инстанции — «Удовлетворено», «Отказано» и другие); иначе в листе — строка «на сайте «…», выберите в форме вручную». Записанная дата акта пересчитывает сроки, как при вводе в форме. В карточке события строка «Дата акта» называет состояние: записана (куда и как — программой, вами или подтверждает уже стоявшую дату), пропущена вами, есть что записать или записать некуда; кнопка «Записать дату акта» показывается, только когда есть что записать, у пропущенного — «Записать всё же». В списке событий такое событие помечено «дата акта записана» (а не «новое») и в «Событиях судов» на «Сегодня» не считается требующим разбора. В утренней сводке Telegram (личный сервер) новая жалоба — строкой «Подана … жалоба по делу …» на следующее утро после получения, без имён (кто подал — только по отметке «Полные названия и имена в Telegram»); дайджест коллектора 3.21 называет жалобы тоже без имён.</li>
+<li id="help-complaint-card"><b>Карточка жалобы на сайте первой инстанции</b> (с версии 400, коллектор 3.39). Вместо имени подавшего суд пишет его роль: «истец», «ответчик». Программа сравнивает её с полем «Роль доверителя»: та же роль — «Наша жалоба» (когда стороны дела прочитаны с сайта суда, иначе второй ответчик мог быть не записан), противоположная — «Жалоба оппонента». Если роль доверителя не указана, в деле несколько лиц с той же ролью или подал третье лицо, защитник, прокурор — сторона не ставится, её выбираете вы в листе события. Там же видно, в какой суд ушло дело, на какую дату назначено и чем закончилось; вышестоящий суд записывается в пустое поле дела. После «Направлено в вышестоящую инстанцию» программа ищет дело там каждый день (до 45 дней), а не раз в неделю. Одна жалоба, о которой сообщили оба суда, второго срока не даёт.</li>
+<li>Что ещё делает программа по жалобе: стадия дела поднимается до «Апелляция» или «Кассация» по дате подачи жалобы (поле «Жалоба подана» в форме или событие с сайта), как по номеру дела или заседанию вышестоящей инстанции; по жалобе оппонента ставится контрольный срок «Возражения (отзыв) на … жалобу оппонента» — 10 дней от поступления (по ГПК с 01.01.2026 возражения подаются в суд первой инстанции до конца срока обжалования, позже — в апелляционный суд, ст. 321; по АПК отзыв — до начала заседания, ст. 262, 279) — уточните и подтвердите; жалоба возвращена или оставлена без рассмотрения — строка «Возвращена … жалоба по делу …» (или «Оставлена без рассмотрения …») с кнопкой «Снять срок», которая исполняет поставленные по этой жалобе сроки с пометкой (без таких сроков — «Разобрано»), в поле результата инстанции записывается «Жалоба возвращена» или «Оставлена без рассмотрения»; жалоба, уже показанная в «Требует внимания», в блоке «События судов» не повторяется. С карточки апелляции и кассации (и первой инстанции по гражданским, арбитражным и административным делам) в пустые поля дела записываются дата рассмотрения и результат, если результат на сайте переводится в значение списка формы («Оставлено без изменения», «Отменено полностью», «Отменено частично», «Изменено», «Жалоба возвращена», «Оставлена без рассмотрения», «Отказано в передаче»; для первой инстанции — «Удовлетворено», «Отказано» и другие); иначе в листе — строка «на сайте «…», выберите в форме вручную». Записанная дата акта пересчитывает сроки, как при вводе в форме. В карточке события строка «Дата акта» называет состояние: записана (куда и как — программой, вами или подтверждает уже стоявшую дату), пропущена вами, есть что записать или записать некуда; кнопка «Записать дату акта» показывается, только когда есть что записать, у пропущенного — «Записать всё же». В списке событий такое событие помечено «дата акта записана» (а не «новое») и в «Событиях судов» на «Сегодня» не считается требующим разбора. В утренней сводке Telegram (личный сервер) новая жалоба — строкой «Подана … жалоба по делу …» на следующее утро после получения, без имён (кто подал — только по отметке «Полные названия и имена в Telegram»); дайджест коллектора 3.21 называет жалобы тоже без имён.</li>
 <li>«Исправить участников» (карточка дела, рядом с «Изменить участников» — кнопка видна, когда есть что исправить): программа находит среди участников подписи со страницы суда («Вышестоящий суд», «Судебный акт …», роль без имени), доверителя в другом написании и одно лицо в двух написаниях («ИП … Е.А.» и «ИП … Екатерина Анатольевна») и предлагает убрать их отметками; «Применить» — одной записью дела, реквизиты дубля переходят к оставленной записи, убранные не вернутся при обмене и с сайта суда. Сама программа участников не удаляет.</li>
 <li><b>Расходы и обеспечение</b>. Строки движения дела о судебных расходах (заявление о взыскании расходов или процессуальных издержек, расходы на представителя, определение по ним) и об обеспечении иска (заявление, определение о принятии или отмене мер, обеспечительные меры) программа узнаёт по словам строки, её результата, основания и примечания. Под плашками стадий карточки дела (на телефоне они одной строкой, сдвигаются вбок; «Досудебная», «Первая инстанция», «Апелляция»…) — плашка «Материалы по делу». На ней — число материалов дела и записей ленты о судебных расходах и обеспечении иска («Материалы по делу · 2 · записей 6»). Нажатие открывает лист «Материалы по делу»: список материалов, кнопки «Добавить материал» и «Показать в ленте дела». Материал — заявление, которое суд рассматривает в этом же деле: обеспечение иска, отмена обеспечения иска, судебные расходы или иной материал. Отдельного дела и номера в программе он не получает; в форме — вид материала, инстанция (обычно первая), № материала в суде (например, 13-…/2026, если известен), суд, судья, ссылка и что рассматривается. Материалов в деле может быть несколько: «Материал №1 · обеспечение иска», «Материал №2 · судебные расходы». По материалу, как по делу, бывают жалобы: в листе материала — «Частная жалоба (апелляция)», а после неё — «Кассационная жалоба». Жалоба — часть того же материала и того же дела: «Материал №1 · обеспечение иска · частная жалоба (апелляция)», «… · кассационная жалоба»; у неё свой номер в суде (33-…/2026, 88-…/2026 — если известен), суд, судья, ссылка и свои заседания, стадию дела она не меняет. В списке материалов жалобы стоят сразу под своим материалом. Если материал удалили на одном устройстве, а жалобу к нему добавили на другом до обмена, жалоба не пропадает и не становится материалом: она называется «Жалоба по удалённому материалу · …», стоит в конце списка, а её лист предупреждает — проверьте её и удалите, если она не нужна. Материал с жалобами удаляется после того, как удалены его жалобы. Те же материалы — в форме дела: «Изменить» → вкладка «Материалы» (рядом с «Первая инстанция», «Апелляция»…; в краткой форме — группа «Материалы по делу»). Нажатие на материал открывает его форму — там вид, номер, суд и кнопка «Удалить»; «Добавить материал» — новый. Если в форме дела есть несохранённые изменения, программа сначала просит нажать «Сохранить». В листе материала — «Заседание по материалу»: такое заседание видно в ленте дела («Заседание · Материал №1 · обеспечение иска») и в календаре с пометкой вида, но не меняет стадию дела и заседания инстанций. Сайт суда по ссылке материала (нужен коллектор судов 3.30): впишите в форме материала «Ссылка на материал» — адрес страницы «МАТЕРИАЛ № 13-…/2026» с сайта суда; коллектор читает её при каждом сборе, как ссылку дела. Материал читается и у дела со статусом «Завершено» или в архиве: у такого дела коллектору уходят только ссылки его материалов и жалоб по ним, а ссылки самого дела не опрашиваются. Номер материала, судья, «Предмет представления, ходатайства, жалобы» (в «Что рассматривается», если поле пусто), дата и результат рассмотрения («Удовлетворено») заполняют материал, а «Движение материала» и его заседания приходят в материал с пометкой — заседания дела и стадия не меняются, хотя УИД у материала и дела общий. Так же читается ссылка частной и кассационной жалобы по материалу. Сразу после сохранения материала со ссылкой программа сама читает его страницу (нужен коллектор 3.32): номер, суд, судья и результат появляются в материале, его заседания — в «Мониторинге»; поля самого дела не меняются. Кнопка «Данные с сайта суда» (карточка дела → «Ещё») читает и ссылки материалов — она видна и тогда, когда ссылка на сайт суда есть только у материала. Если коллектор в облаке старше 3.32, программа так и скажет: материал придёт плановым сбором в 07:30 и 15:30, а коллектор обновится сам в течение 10–15 минут. Это не стадия: стадия дела не меняется. Над «Лентой дела» — фильтр «Расходы и обеспечение»: он оставляет в ленте события суда, заседания, сроки (например, «Заявление о взыскании судебных расходов»), задачи, переписку и заметки о расходах и обеспечении; кнопки нет, пока таких записей в деле нет. В группе «Суд, стороны, инстанции» (ниже ленты, раскрывается нажатием) те же строки движения дела собраны блоком «Расходы и обеспечение» — все, а не только последние 12, — а в общей ленте данных суда помечены «расходы» или «обеспечение». Заседание по такому заявлению помечено в списке заседаний дела, а в календаре называется «Заседание (судебные расходы)» или «Заседание (обеспечение иска)». Поиск материалов по фамилии доверителя на сайтах судов пока не делается — ссылку на материал вписывайте сами.</li></ul>
 <h3>Карточки всех дел разом</h3>
@@ -35165,6 +35230,8 @@ async function openMonitorEventSheet(id, mode) {
   const row = (k, v) => v ? `<div><span class="muted">${esc(k)}</span><span>${esc(v)}</span></div>` : '';
   const cmpRows = cmp ? row('Инстанция', cmp.inst) + row('Вид жалобы', cmp.kind) + row('Кто подал', cmp.by) + row('Статус заявителя', cmp.status) + row('Оставлена без движения', cmp.noMotion ? fmtDate(cmp.noMotion) : '') + row('Срок устранения недостатков', cmp.fixDue ? 'до ' + fmtDate(cmp.fixDue) : '')
     + row('Исправленная жалоба поступила', cmp.fixed ? fmtDate(cmp.fixed) : '') + row('Результат', cmp.result) + row('Определение', cmp.decided ? fmtDate(cmp.decided) : '') + row('Дело направлено в вышестоящий суд', cmp.sentUp ? fmtDate(cmp.sentUp) : '')
+    // сборка 400 (O-319): карточка жалобы первой инстанции — куда ушло дело и что там; заседание создаётся по странице самого вышестоящего суда
+    + row('Вышестоящий суд', cmp.upCourt) + row('Назначено там', cmp.upDate ? fmtDate(cmp.upDate) + (cmp.upTime ? ' в ' + cmp.upTime : '') : '') + row('Рассмотрена там', cmp.upDecided ? fmtDate(cmp.upDecided) : '') + row('Результат обжалования', cmp.upResult) + row('Дело вернулось в первую инстанцию', cmp.backDown ? fmtDate(cmp.backDown) : '')
     + row(cmp.backKind === 'dismissed' ? 'Оставлена без рассмотрения' : 'Возвращена', cmp.back ? (cmp.returned ? fmtDate(cmp.returned) : 'да (по результату)') : '') + row('Прочитано со страницы', cmp.st ? cmp.st.toLowerCase().replace(/^./, ch => ch.toUpperCase()) + (cmp.st === cmp.inst ? '' : ' (вкладка об обжаловании)') : '') : '';
   // v156 (предложение 6): по возвращённой жалобе — сроки дела, которые можно снять одной кнопкой
   const cmpOpen = cmp && c && typeof crmComplaintDeadlines === 'function' ? crmComplaintDeadlines(c, e) : [];
@@ -35553,18 +35620,32 @@ async function uidApply(caseId, url) {
 }
 // ── само ──
 // очередь: живые дела, где есть что искать; удачный поиск — раз в 7 дней, неудачный — через сутки; давно не искавшиеся первыми
-function uidDue(cases, store, now) {
+// сборка 400 (O-319): суд первой инстанции сообщил, что дело ушло в вышестоящий суд, — такое дело ищется первым и каждый день, до 45 дней от
+// отправки. Частная жалоба, возврат, рассмотренная жалоба и дело, вернувшееся обратно, — обычный порядок (раз в 7 дней)
+const UID_SENT_DAYS = 45, UID_SENT_SLOT = { 'Апелляция': 'ap', 'Кассация': 'cs' };
+function uidUrgent(events, now) {
+  const out = new Map(); if (typeof crmComplaintInfo !== 'function') return out;
+  for (const e of events || []) {
+    if (!e || e._deleted || e.eventType !== 'complaint' || e.status === 'ignored' || !e.caseId) continue;
+    const i = crmComplaintInfo(e), slot = UID_SENT_SLOT[i.inst], at = i.sentUp ? Date.parse(i.sentUp + 'T00:00:00') : NaN;
+    if (!slot || !(at <= now) || now - at > UID_SENT_DAYS * UID_DAY || i.back || i.backDown || i.upDecided || crmComplaintIsPrivate(i)) continue;
+    out.set(e.caseId, (out.get(e.caseId) || new Set()).add(slot));
+  }
+  return out;
+}
+function uidDue(cases, store, now, urgent) {
+  const hot = c => !!(urgent && urgent.has(c.id) && uidPlan(c).items.some(x => urgent.get(c.id).has(x.inst)));
   const closed = c => typeof procCaseClosed === 'function' ? procCaseClosed(c) : !!c.archived;
   return (cases || []).filter(c => c && !c._deleted && !closed(c) && uidPlan(c).items.length && !uidOpenFound(c, store[c.id]).length)
-    .filter(c => { const r = store[c.id]; return !r || !r.at || now - r.at > (r.ok ? 7 : 1) * UID_DAY; })
-    .sort((a, b) => ((store[a.id] || {}).at || 0) - ((store[b.id] || {}).at || 0)).slice(0, UID_PER_RUN);
+    .filter(c => { const r = store[c.id]; return !r || !r.at || now - r.at > (hot(c) ? 20 / 24 : r.ok ? 7 : 1) * UID_DAY; })
+    .sort((a, b) => Number(hot(b)) - Number(hot(a)) || ((store[a.id] || {}).at || 0) - ((store[b.id] || {}).at || 0)).slice(0, UID_PER_RUN);
 }
 async function uidAutoRun() {
   const now = Date.now(), cfg = crmCollectorSrvCfg();
   if (!cfg.url || !cfg.secret || !monPullAutoOn() || document.visibilityState !== 'visible' || (typeof navigator === 'object' && navigator.onLine === false)) return 0;
   if (now - Number(localStorage.getItem(UID_AT) || 0) < 6 * 3600000 || now - Number(localStorage.getItem(UID_OLD) || 0) < UID_DAY) return 0;
   localStorage.setItem(UID_AT, String(now));
-  const cases = await getAll('cases'), due = uidDue(cases, uidStore(), now); let hits = 0;
+  const cases = await getAll('cases'), due = uidDue(cases, uidStore(), now, uidUrgent(await getAll('monitorEvents'), now)); let hits = 0;
   // дела, которых больше нет, из памяти поиска убираются
   { const s = uidStore(), live = new Set(cases.filter(c => c && !c._deleted).map(c => c.id)); let cut = 0; for (const k of Object.keys(s)) if (!live.has(k)) { delete s[k]; cut++; } if (cut) localStorage.setItem(UID_KEY, JSON.stringify(s)); }
   for (const c of due) {
