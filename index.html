@@ -10,8 +10,8 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Санегор">
 <link rel="manifest" id="manifest-placeholder">
-<meta name="build" content="16.12.2026 14:11 · 5cb5085">
-<meta name="build-no" content="401">
+<meta name="build" content="16.12.2026 15:02 · 4509065">
+<meta name="build-no" content="402">
 <meta name="theme-color" content="#172c48">
 <title>Санегор</title>
 <style>
@@ -7834,11 +7834,26 @@ function calFeedVtz(tz, offMin) {
   return ['BEGIN:VTIMEZONE', 'TZID:' + tz, 'BEGIN:STANDARD', 'DTSTART:19700101T000000', 'TZOFFSETFROM:' + s, 'TZOFFSETTO:' + s, 'END:STANDARD', 'END:VTIMEZONE'];
 }
 const calFeedIso = v => /^\d{4}-\d{2}-\d{2}$/.test(String(v || ''));
+// сборка 402 (O-319, п. 3; жалоба коллеги 14.12.2026: на iPhone проведённые заседания и выполненные задачи пропадали): подписной календарь
+// удаляет всё, чего нет в ленте, поэтому лента хранит и прошедшее — 90 дней, 30 или нисколько (crm_ics_past, общий для устройств). Бледным
+// или зачёркнутым событие подписки сделать нельзя — состояние стоит в начале названия
+const CALF_PAST_KEY = 'crm_ics_past', CALF_PAST = [['90', '90 дней'], ['30', '30 дней'], ['0', 'не показывать']];
+if (typeof SYNC_SETTINGS_KEYS === 'object' && Array.isArray(SYNC_SETTINGS_KEYS) && !SYNC_SETTINGS_KEYS.includes(CALF_PAST_KEY)) SYNC_SETTINGS_KEYS.push(CALF_PAST_KEY);
+const calFeedPast = () => { const v = localStorage.getItem(CALF_PAST_KEY); return CALF_PAST.some(([k]) => k === v) ? Number(v) : 90; };
+function calFeedPastFrom(today, days) { const [y, m, d] = String(today).split('-').map(Number), x = new Date(Date.UTC(y, m - 1, d - days)); return x.getUTCFullYear() + '-' + calFeedP2(x.getUTCMonth() + 1) + '-' + calFeedP2(x.getUTCDate()); }
+// пометка состояния для ленты; встреча и напоминание «можно действовать» состояния не имеют — остаются как есть
+function calFeedMark(kind, x, today) {
+  if (kind === 'hearing') return x.status === 'Проведено' ? '✓ Проведено — ' : x.date < today || x.status === 'Дата прошла' ? 'Дата прошла — ' : '';
+  if (kind === 'task') return x.done ? '✓ Выполнено — ' : x.date < today ? 'Дата прошла — ' : '';
+  if (x.done) { const why = typeof dlDoneWhy === 'function' ? dlDoneWhy(x) : ''; return !why || why === 'filed' || why === 'docFiled' ? '✓ Выполнено — ' : 'Снят — '; }
+  return x.date < today && !(typeof dlIsControl === 'function' ? dlIsControl(x) : x.kind === 'control') ? 'Дата прошла — ' : '';
+}
 const CALF_DONE = ['Проведено', 'Отменено', 'Дата прошла'];
 // события ленты по данным базы: заседания (назначенные), задачи (невыполненные), встречи (кроме отменённых и отклонённых заявок),
 // сроки активных дел (невыполненные) — с сегодняшнего дня; anon — только номера дел, без имён, заметок и мест встреч.
 // opt.from (дата) — для календаря устройства (sync/devcal.js): события и прошлого, начиная с from, остаются в календаре историей —
-// прошедшие заседания (кроме отменённых) с результатом, выполненные задачи и сроки; будущее — по тем же правилам, что лента
+// прошедшие заседания (кроме отменённых) с результатом, выполненные задачи и сроки; будущее — по тем же правилам, что лента.
+// opt.marks (сборка 402) — лента с прошедшим: состояние — в начале названия; предстоящие сроки завершённых дел в ленту не входят, как прежде
 function calFeedModel(data, today, anon, opt) {
   const cases = (data.cases || []).filter(c => c && !c._deleted), byId = {}, byNum = {};
   cases.forEach(c => { if (c.id) byId[c.id] = c; if (c.number && !byNum[c.number]) byNum[c.number] = c; });
@@ -7848,7 +7863,7 @@ function calFeedModel(data, today, anon, opt) {
   // событие исчезало бы в день отметки и возвращалось на следующий, уже как прошедшее; убирают только удаление и отмена
   const hist = !!(opt && calFeedIso(opt.from));
   const from = hist && opt.from < today ? opt.from : today;
-  const future = d => calFeedIso(d) && d >= from;
+  const future = d => calFeedIso(d) && d >= from, marks = !!(hist && opt.marks), mk = (kind, x) => (marks ? calFeedMark(kind, x, today) : '');
   const out = [];
   (data.hearings || []).forEach(h => {
     if (!h || h._deleted || !future(h.date) || (hist ? h.status === 'Отменено' : CALF_DONE.includes(h.status))) return;
@@ -7856,15 +7871,15 @@ function calFeedModel(data, today, anon, opt) {
     const judge = typeof todayJudgeOf === 'function' ? todayJudgeOf(h, c || {}) : (h.judge || '');
     const addr = court && typeof courtAddrOf === 'function' ? courtAddrOf(court, '') : '';
     out.push({ kind: 'hearing', uid: String(h.id) + '@crm-advocate', date: h.date, time: h.time || '', min: 60,
-      summary: anon ? (num ? 'Заседание по делу ' + num : 'Заседание') : 'Заседание' + (client ? ': ' + client + (num ? ' (' + num + ')' : '') : num ? ': ' + num : ''),
+      summary: mk('hearing', h) + (anon ? (num ? 'Заседание по делу ' + num : 'Заседание') : 'Заседание' + (client ? ': ' + client + (num ? ' (' + num + ')' : '') : num ? ': ' + num : '')),
       location: [court, addr, h.room ? 'зал ' + h.room : ''].filter(Boolean).join(', '),
       desc: (anon ? [num ? 'Дело: ' + num : '', h.status ? 'Статус: ' + h.status : ''] : [num ? 'Дело: ' + num + (c && c.subject ? ' — ' + c.subject : '') : '', judge ? 'Судья: ' + judge : '', h.status ? 'Статус: ' + h.status : '', hist && h.result ? 'Результат: ' + h.result : '']).filter(Boolean).join('\n') });
   });
   (data.tasks || []).forEach(t => {
     if (!t || t._deleted || (t.done && !hist) || !future(t.due)) return;
-    const c = caseOf(t), num = numOf(t, c), mark = t.done ? ' (выполнена)' : '';
+    const c = caseOf(t), num = numOf(t, c), mark = t.done && !marks ? ' (выполнена)' : '';
     out.push({ kind: 'task', uid: String(t.id) + '@crm-advocate', date: t.due, time: t.time || '', min: 30,
-      summary: (anon ? (num ? 'Задача по делу ' + num : 'Задача') : 'Задача: ' + (t.title || 'без названия')) + mark,
+      summary: mk('task', { done: t.done, date: t.due }) + (anon ? (num ? 'Задача по делу ' + num : 'Задача') : 'Задача: ' + (t.title || 'без названия')) + mark,
       location: '', desc: (anon ? [num ? 'Дело: ' + num : ''] : [num ? 'Дело: ' + num : '', t.note || '']).filter(Boolean).join('\n') });
   });
   (data.meetings || []).forEach(m => {
@@ -7874,38 +7889,42 @@ function calFeedModel(data, today, anon, opt) {
       summary: anon ? 'Встреча' : 'Встреча' + (m.with ? ': ' + m.with : ''), location: anon ? '' : (m.place || ''),
       desc: (anon ? [num ? 'Дело: ' + num : '', pending] : [num ? 'Дело: ' + num : '', pending, m.note || '']).filter(Boolean).join('\n') });
   });
-  cases.filter(c => hist || (!c.archived && c.status !== 'Завершено' && c.stage !== 'Завершено')).forEach(c => (c.deadlines || []).forEach((dl, i) => {
-    if (!dl || (dl.done && !hist) || !future(dl.date)) return;
+  const open = c => !c.archived && c.status !== 'Завершено' && c.stage !== 'Завершено';
+  cases.filter(c => hist || open(c)).forEach(c => (c.deadlines || []).forEach((dl, i) => {
+    if (!dl || (dl.done && !hist) || !future(dl.date) || (marks && !dl.done && dl.date >= today && !open(c))) return;
     const unconf = !dl.done && dl.kind !== 'control' && !dl.confirmedAt ? 'Срок не подтверждён — проверьте в программе' : '';
     out.push({ kind: 'deadline', uid: 'dl-' + String(c.id) + '-' + String(dl.id || i + '-' + dl.date) + '@crm-advocate', date: dl.date, time: '', min: 0,
-      summary: (anon ? ((typeof dlIsControl === 'function' ? dlIsControl(dl) : dl.kind === 'control') ? 'Напоминание по делу ' : 'Срок по делу ') + (c.number || '') : ((typeof dlIsControl === 'function' ? dlIsControl(dl) : dl.kind === 'control') ? 'Можно действовать: ' : 'Срок: ') + (dl.title || 'срок') + (c.number ? ' (' + c.number + ')' : '')) + (dl.done ? ' (выполнен)' : ''),
+      summary: mk('deadline', dl) + (anon ? ((typeof dlIsControl === 'function' ? dlIsControl(dl) : dl.kind === 'control') ? 'Напоминание по делу ' : 'Срок по делу ') + (c.number || '') : ((typeof dlIsControl === 'function' ? dlIsControl(dl) : dl.kind === 'control') ? 'Можно действовать: ' : 'Срок: ') + (dl.title || 'срок') + (c.number ? ' (' + c.number + ')' : '')) + (dl.done && !marks ? ' (выполнен)' : ''),
       location: '', desc: (anon ? [c.number ? 'Дело: ' + c.number : '', unconf] : [c.number ? 'Дело: ' + c.number + (c.client ? ' — ' + c.client : '') : '', unconf, dl.note || '']).filter(Boolean).join('\n') });
   }));
   if (typeof calFeedEmoji === 'function' && calFeedEmoji()) out.forEach(x => { x.summary = CALF_EMOJI[x.kind] + ' ' + x.summary; });
   return out.sort((a, b) => (a.date + (a.time || '99')).localeCompare(b.date + (b.time || '99')) || a.uid.localeCompare(b.uid));
 }
-// текст ленты; лента длиннее предела сервера (400 000 знаков) обрезается с дальнего конца — cut называет, сколько не вошло
-function calFeedText(items, stampTs) {
+// текст ленты; лента длиннее предела сервера (400 000 знаков): сначала уходит самое старое прошедшее (до today, сборка 402) — old, и только
+// если будущее не помещается само — дальний конец, cut называет, сколько не вошло
+function calFeedText(items, stampTs, today) {
   const stamp = new Date(stampTs || Date.now()).toISOString().replace(/[-:]/g, '').slice(0, 15) + 'Z';
   const tz = typeof tzId === 'function' ? tzId() : '';
   const head = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//CRM Advokata//RU', 'CALSCALE:GREGORIAN', 'METHOD:PUBLISH', 'X-WR-CALNAME:Санегор'].concat(tz ? ['X-WR-TIMEZONE:' + tz].concat(calFeedVtz(tz, tzOffsetMin(tz))) : []), tail = 'END:VCALENDAR';
   let text = head.map(calFeedFold).join('\r\n'), n = 0;
-  for (const it of items) {
+  const evs = items.map(it => {
     const dt = calFeedDt(it.date, it.time, it.min, tz);
-    const ev = ['BEGIN:VEVENT', 'UID:' + calFeedEsc(it.uid), 'DTSTAMP:' + stamp, dt[0], dt[1], 'SUMMARY:' + calFeedEsc(it.summary)]
+    return ['BEGIN:VEVENT', 'UID:' + calFeedEsc(it.uid), 'DTSTAMP:' + stamp, dt[0], dt[1], 'SUMMARY:' + calFeedEsc(it.summary)]
       .concat(it.location ? ['LOCATION:' + calFeedEsc(it.location)] : [], it.desc ? ['DESCRIPTION:' + calFeedEsc(it.desc)] : [], ['TRANSP:' + (it.time ? 'OPAQUE' : 'TRANSPARENT'), 'END:VEVENT'])
       .map(calFeedFold).join('\r\n');
-    if (text.length + ev.length + tail.length + 4 > CALF.max) break;
-    text += '\r\n' + ev; n++;
-  }
-  return { ics: text + '\r\n' + tail, n, cut: items.length - n };
+  });
+  let old = 0, size = text.length + tail.length + 2 + evs.reduce((s, ev) => s + ev.length + 2, 0);
+  while (today && old < items.length && size > CALF.max && items[old].date < today) { size -= evs[old].length + 2; old++; }
+  const parts = [text]; let len = text.length;
+  for (const ev of evs.slice(old)) { if (len + ev.length + tail.length + 4 > CALF.max) break; parts.push(ev); len += ev.length + 2; n++; }
+  return { ics: parts.join('\r\n') + '\r\n' + tail, n, cut: items.length - old - n, old };
 }
 async function calFeedBuild(nowTs) {
   const data = {}; for (const st of ['cases', 'hearings', 'tasks', 'meetings']) data[st] = await getAll(st);
   // «сегодня» — по часам пояса заседаний (next/tz.js): в поездке день устройства может начаться раньше московского
   const today = !nowTs && typeof tzNow === 'function' && typeof localISO === 'function' ? localISO(tzNow()) : typeof todayISO === 'function' && !nowTs ? todayISO() :(() => { const d = new Date(nowTs || Date.now()); return d.getFullYear() + '-' + calFeedP2(d.getMonth() + 1) + '-' + calFeedP2(d.getDate()); })();
-  const items = calFeedModel(data, today, calFeedAnon()); CALF.lastBuild = Date.now();
-  return Object.assign(calFeedText(items, nowTs), { items });
+  const past = calFeedPast(), items = calFeedModel(data, today, calFeedAnon(), past ? { from: calFeedPastFrom(today, past), marks: true } : undefined); CALF.lastBuild = Date.now();
+  return Object.assign(calFeedText(items, nowTs, today), { items });
 }
 // отпечаток: адрес сервера и текст без отметок времени — одинаковая лента повторно не отправляется; смена сервера — отправляется
 async function calFeedHash(ics) {
@@ -7954,7 +7973,7 @@ async function calFeedPublish(force) {
 function calFeedTouch() { if (!calFeedOn() || !calFeedSrvOk()) return; clearTimeout(CALF.timer); CALF.timer = setTimeout(() => calFeedPublish(false).catch(e => logErr('cal:touch', e)), 8000); }
 // каждая запись в базу зовёт srvdbTouch (sync/auto.js) — к нему подключается и лента (так же — напоминания, онлайн-запись)
 if (typeof srvdbTouch === 'function') { const srvdbTouchCal = srvdbTouch; srvdbTouch = function () { srvdbTouchCal(); try { calFeedTouch(); } catch (e) { logErr('cal:hook', e); } }; }
-// при запуске и при возврате к программе (не чаще раза в 30 минут): прошедшие события уходят из ленты, даже если правок не было
+// при запуске и при возврате к программе (не чаще раза в 30 минут): вчерашние события получают пометку, а старше выбранного срока — уходят
 function calFeedStart() {
   calFeedTouch();
   if (typeof document === 'object' && document.addEventListener) document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && Date.now() - CALF.lastBuild > 30 * 60000) calFeedTouch(); });
@@ -8005,6 +8024,12 @@ async function calFeedEmojiToggle(on) {
   const r = await calFeedPublish(true);
   openCalFeedSheet('replace', r.ok ? { text: on ? 'Лента опубликована заново — с эмодзи в названиях.' : 'Лента опубликована заново — без эмодзи.' } : { text: 'Лента не опубликована: ' + r.error, bad: true });
 }
+async function calFeedPastSet(v) {
+  localStorage.setItem(CALF_PAST_KEY, CALF_PAST.some(([k]) => k === v) ? v : '90'); if (typeof bumpSettings === 'function') bumpSettings();
+  if (!calFeedOn()) { openCalFeedSheet('replace'); return; }
+  const r = await calFeedPublish(true), p = calFeedPast();
+  openCalFeedSheet('replace', r.ok ? { text: p ? 'Лента опубликована заново — прошедшее за ' + p + ' дней останется в календаре.' : 'Лента опубликована заново — без прошедших событий.' } : { text: 'Лента не опубликована: ' + r.error, bad: true });
+}
 async function calFeedNow() {
   const b = document.getElementById('cf-now'); if (b) b.disabled = true;
   const r = await calFeedPublish(true);
@@ -8040,11 +8065,13 @@ async function openCalFeedSheet(sub, msg) {
     : `<div class="info-box" id="cf-url">Адрес подписки появится после «Проверить ленту»: программа узнает версию сервера (ссылку отдаёт сервер с версии 187).</div>`;
   openSheet('Лента календаря', `<div class="status-line ${state[0]}" id="cf-state" role="status">${icon(state[0] === 'good' ? 'check' : state[0] ? 'circle-alert' : 'calendar-days')}<span>${esc(state[1])}</span></div>
     ${msg ? `<div class="info-box ${msg.bad ? 'warning' : ''}" id="cf-msg" role="${msg.bad ? 'alert' : 'status'}">${esc(msg.text)}</div>` : ''}
-    <p class="small muted">Программа кладёт на ваш личный сервер ленту предстоящих заседаний, задач, встреч и сроков дел. Календарь телефона или Google Календарь, подписанный на ленту, обновляется сам — без программы. Лента лежит на сервере открытым текстом (база — зашифрована).</p>
+    <p class="small muted">Программа кладёт на ваш личный сервер ленту заседаний, задач, встреч и сроков дел — предстоящих и недавно прошедших. Календарь телефона или Google Календарь, подписанный на ленту, обновляется сам — без программы. Лента лежит на сервере открытым текстом (база — зашифрована).</p>
     <label class="check"><input type="checkbox" id="cf-on"${on ? ' checked' : ''}${srv ? '' : ' disabled'} onchange="calFeedToggle(this.checked)"><span>Публиковать ленту на сервере</span></label>
     <p class="small muted">Включается на каждом устройстве отдельно: ленту обновляет устройство, на котором она включена; правки с других устройств попадают в неё, когда дойдут до него через синхронизацию. Включите на тех, которыми пользуетесь чаще.</p>
     <label class="check"><input type="checkbox" id="cf-anon"${anon ? ' checked' : ''} onchange="calFeedAnonToggle(this.checked)"><span>В ленте — только номера дел</span></label>
     <p class="small muted">«Только номера дел» убирает из ленты имена доверителей и участников встреч, заметки, места встреч и предмет спора; остаются номер дела, суд, зал, время. Включите, если подписываетесь в Google Календаре или ссылка может попасть посторонним.</p>
+    <label class="field" for="cf-past"><span>Прошедшие события в календаре</span><select id="cf-past" onchange="calFeedPastSet(this.value)">${CALF_PAST.map(([k, t]) => `<option value="${k}"${calFeedPast() === Number(k) ? ' selected' : ''}>${t}</option>`).join('')}</select></label>
+    <p class="small muted">Прошедшее не пропадает из календаря, а получает пометку в начале названия: «✓ Проведено», «✓ Выполнено», «Дата прошла»; в описании заседания — его результат${anon ? ' (при «только номера дел» — без результата)' : ''}. Отменённые и удалённые записи уходят. Действует на всех ваших устройствах.</p>
     <label class="check"><input type="checkbox" id="cf-emoji"${calFeedEmoji() ? ' checked' : ''} onchange="calFeedEmojiToggle(this.checked)"><span>Эмодзи в названиях событий</span></label>
     <p class="small muted">⚖️ заседание, 🤝 встреча, ⏰ срок, ✅ задача. Действует на всех ваших устройствах — и для ленты, и для «Google Календаря».</p>
     <div class="form-actions"><button type="button" class="button primary" id="cf-now"${on && srv ? '' : ' disabled'} onclick="calFeedNow()">${icon('send')}Опубликовать сейчас</button><button type="button" class="button" id="cf-check"${srv ? '' : ' disabled'} onclick="calFeedCheckNow()">${icon('refresh-cw')}Проверить ленту</button>${srv ? '' : `<button type="button" class="button" onclick="openSyncSheet()">${icon('refresh-cw')}Синхронизация</button>`}</div>
@@ -33720,9 +33747,10 @@ ${typeof helpFig === 'function' ? helpFig('tgbot') : ''}
 <p><b>Часовой пояс заседаний</b> — поле в листах «Лента календаря» и «Google Календарь» (одна настройка на оба листа, по умолчанию Москва). Это пояс, в котором записано время заседаний в программе, а не пояс, где вы сейчас: в поездке календарь телефона сам покажет местное время. Меняйте его, только если суды ваших дел — в другом поясе (например, Екатеринбург). Пояс уходит на другие устройства вместе с настройками. По этому же поясу программа считает, какой сегодня день: «Сегодня», «Задачи и сроки», «Календарь», дела и остальные разделы показывают один и тот же день, даже если часы устройства стоят на другом поясе.</p>
 <p><b>Эмодзи в названиях событий</b> — галочка в тех же двух листах, по умолчанию выключена: ⚖️ заседание, 🤝 встреча, ⏰ срок, ✅ задача. Действует на всех ваших устройствах.</p>
 <h3>Лента календаря — заседания в календаре телефона</h3>
-<p>Программа кладёт на ваш личный сервер ленту предстоящих заседаний, задач, встреч и сроков дел; календарь телефона, Яндекс или Google Календарь, подписанный на ленту, обновляется сам. Лента лежит на сервере открытым текстом — включается явно: Настройки → «Лента календаря» → «Публиковать ленту на сервере». «Только номера дел» убирает имена доверителей, заметки и места встреч.</p>
+<p>Программа кладёт на ваш личный сервер ленту заседаний, задач, встреч и сроков дел; календарь телефона, Яндекс или Google Календарь, подписанный на ленту, обновляется сам. Лента лежит на сервере открытым текстом — включается явно: Настройки → «Лента календаря» → «Публиковать ленту на сервере». «Только номера дел» убирает имена доверителей, заметки и места встреч.</p>
 <ol><li>«Проверить ленту» — программа узнаёт версию сервера и проверяет ссылку так, как её откроет календарь: вверху должно быть «Лента открывается по ссылке, событий: N».</li>
 <li>Нажмите «Скопировать» у адреса ленты (адрес появляется с сервером версии 187) и добавьте его в календарь: iPhone — «Календарь» → «Календари» → «Добавить» → «Добавить подписной календарь»; Яндекс Календарь — «Подписки» → «Добавить» → «Адрес календаря»; Google Календарь — только в браузере на компьютере, «+» у списка других календарей → добавление по URL.</li></ol>
+<p id="help-calfeed-past"><b>Прошедшее в календаре</b> (с версии 402). Проведённые заседания, выполненные задачи и прошедшие сроки не пропадают из подписного календаря, а получают пометку в начале названия: «✓ Проведено — …», «✓ Выполнено — …», «Дата прошла — …» (заседание или задача без отметки), «Снят — …» (срок закрыт без исполнения). Результат заседания — в описании события. Сколько хранить — «Прошедшие события в календаре»: 90 дней, 30 дней или «не показывать». Отменённые и удалённые записи из календаря уходят. Пометка появляется, когда программа открыта и лента обновилась; сам календарь iPhone перечитывает подписку не сразу.</p>
 <p><b>Виджет на Android.</b> В приложении «Санегор» версии 1.36 и новее: «Настройки» → «Виджет на рабочем столе» → «Добавить виджет» — телефон попросит подтвердить. Или вручную: удерживайте палец на пустом месте рабочего стола → «Виджеты» → «Санегор». В виджете — заседания, встречи, сроки и задачи на неделю с именами доверителей; список листается, нажатие открывает запись (если включён PIN — после его ввода). Изменения, сделанные на другом устройстве, появятся в виджете, когда вы откроете программу на телефоне.</p>
 <p><b>Виджет на iPhone.</b> Своего виджета у программы на iPhone нет — его заменяет виджет «Календаря». Подпишитесь на ленту, как описано выше; затем удерживайте палец на экране «Домой» → «Изменить» → «Добавить виджет» → «Календарь». Чтобы в виджете были имена доверителей, а не номера дел, в листе «Лента календаря» не должно стоять «Только номера дел». Помните: лента лежит на сервере открытым текстом, а виджет на экране «Домой» видит каждый, кому вы показали разблокированный телефон.</p>
 <p>Адрес — как ключ: не пересылайте его и не показывайте на снимках экрана. Отозвать — сменить секретный код сервера. Время в ленте — по часовому поясу заседаний (по умолчанию Москва; меняется в том же листе): в поездке календарь сам переведёт его в местное. Календари обновляют подписку не сразу (Яндекс — от нескольких часов до двух дней).</p>
@@ -39166,7 +39194,7 @@ const ORG_LS_KEEP = new Set(['crm_ya_token', 'crm_ya_client', 'crm_srv_url', 'cr
   'crm_device_id', 'crm_device_name', 'crm_devreg', 'crm_lost_devices', 'crm_next_staff_me', 'crm_storage_persisted',
   'crm_theme', 'crm_theme_day', 'crm_theme_night', 'crm_theme_accent', 'crm_theme_boot', 'crm_fontfam', 'crm_fontsize', 'crm_icons', 'crm_tz', 'crm_nav_dev', 'crm_next_nav', 'crm_next_navlook', 'crm_next_nav_w', 'crm_next_side_w', 'crm_next_side_full', 'crm_next_today_layout', 'crm_calview',
   'crm_settings_upd', 'crm_settings_stamps', 'crm_settings_seen', 'crm_last_write_stamp', 'crm_purged', 'crm_next_migrated', 'crm_mig_roles', 'crm_mig_kinds', 'crm_proc_mig_at', 'crm_refs_blank', 'crm_seen_ver', 'crm_first_done', 'crm_first_steps_hidden', 'crm_next_old_off',
-  'crm_prices', 'crm_checklists', 'crm_lawyer_profile', 'crm_pay_method', 'crm_docroot', 'crm_docpat', 'crm_holidays_ru', 'crm_next_prodcal', 'crm_next_prodcal_at', 'crm_notif', 'crm_notif_lead', 'crm_book', 'crm_ask', 'crm_ics_feed', 'crm_ics_anon', 'crm_ics_emoji',
+  'crm_prices', 'crm_checklists', 'crm_lawyer_profile', 'crm_pay_method', 'crm_docroot', 'crm_docpat', 'crm_holidays_ru', 'crm_next_prodcal', 'crm_next_prodcal_at', 'crm_notif', 'crm_notif_lead', 'crm_book', 'crm_ask', 'crm_ics_feed', 'crm_ics_anon', 'crm_ics_emoji', 'crm_ics_past',
   'crm_devcal_on', 'crm_devcal_cal', 'crm_calimp_src', 'crm_calimp_url', 'crm_calimp_usid', 'crm_calimp_auto', 'crm_calimp_opt', 'crm_inbox', 'crm_inbox_del']);
 // быстрые записи — собственный текст человека: при утрате одного дела остаются, при исключении из фирмы уходят в пакет руководителю
 const ORG_LS_FULL = ['crm_inbox', 'crm_inbox_del'], ORG_LS_DRAFTS = ['crm_next_draft', 'crm_next_drafts'];
