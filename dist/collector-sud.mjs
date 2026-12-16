@@ -24,6 +24,11 @@
 //
 //  Требуется Node.js 18+ (https://nodejs.org, версия LTS). Зависимостей нет.
 //
+//  v3.39: «ДВИЖЕНИЕ ДЕЛА» — по заголовку таблицы, а не по меню вкладок; карточки «ЖАЛОБА № N» первой инстанции → complaint (вышестоящий суд,
+//         дата и итог рассмотрения, возвращение дела); мотивированный акт апелляции и кассации — fullAppeal, fullCass, действия по ходу дела —
+//         не акт; повтор при 503 (O-319, п. 1).
+//         Проверено 16.12.2026 на настоящих карточках: районные, областной и кассационный суды; гражданские, административные, уголовные дела,
+//         дела об административных правонарушениях, материалы.
 //  v3.38: реквизиты сторон — ИНН, КПП, ОГРН/ОГРНИП из таблицы сторон и API Assist в карточке дела (реквизиты сторон, выпуск 1).
 //  v3.34: действие courtfee — реквизиты госпошлины со страницы суда (sudrf.ru, «Государственная пошлина»); кэш 30 дней; после планового сбора реквизиты перечитываются раз в 28 дней (O-276).
 //  v3.33: действие courtinfo — контакты суда (адрес, телефоны, e-mail, часы работы) со страницы суда по ссылке дела; кэш 30 дней (O-178).
@@ -103,7 +108,7 @@ import dns from 'node:dns';
 import tls from 'node:tls';
 import crypto from 'node:crypto';
 
-const COLLECTOR_VER = '3.38';
+const COLLECTOR_VER = '3.39';
 // v3.27 (аудит сборки 188, R6): сетевые послабления (самоподписанные и просроченные сертификаты, устаревший TLS у многих *.sudrf.ru) —
 // ТОЛЬКО у запросов к сайтам судов ГАС «Правосудие» и только через отдельный транспорт (courtDispatcher). Процесс целиком их больше не
 // получает: личный сервер (с кодом), хранилище (с IAM-токеном), Telegram, API Assist, СУДиДЕЛО и загрузка обновлений проверяют сертификаты.
@@ -315,14 +320,29 @@ function buildCardEvent(card, ctx) {
 }
 
 // «ДВИЖЕНИЕ ДЕЛА»: секция карточки → строки {title, date, time, result, basis}
-function parseFlow(html) {
-  const src = String(html || '');
+// v3.39: таблица движения. На карточке ГАС «Правосудие» слова «ДВИЖЕНИЕ ДЕЛА» стоят дважды: в меню вкладок и строкой-названием самой
+// таблицы; между ними — скрипт печати со строкой «<Table …». Сначала — таблица, в которой эти слова — первая строка; затем — таблица
+// сразу после слов: вне меню — любая, после пункта меню — никакая (там вкладка «ДЕЛО»)
+function flowTableRows(html) {
+  const src = String(html || '').replace(/<(script|style)\b[\s\S]*?<\/\1\s*>/gi, ' '), low = src.toLowerCase();
   // v3.30: у материала раздел называется «ДВИЖЕНИЕ МАТЕРИАЛА»
-  const mHead = src.match(/ДВИЖЕНИЕ\s+(?:ДЕЛА|МАТЕРИАЛА)/i);
-  if (!mHead) return [];
-  const mTab = src.slice(mHead.index).match(/<table[\s\S]*?<\/table>/i);
-  if (!mTab) return [];
-  const rows = rowsOf(mTab[0]);
+  const isName = r => r.length === 1 && /^движение\s+(?:дела|материала)/i.test(r[0]);
+  const heads = [...src.matchAll(/ДВИЖЕНИЕ\s+(?:ДЕЛА|МАТЕРИАЛА)/gi)].map(m => m.index);
+  for (const i of heads) {
+    const open = low.lastIndexOf('<table', i), end = low.indexOf('</table', i);
+    if (open < 0 || low.lastIndexOf('</table', i) > open) continue;
+    const rows = rowsOf(src.slice(open, end < 0 ? src.length : end));
+    if (rows.length && isName(rows[0])) return rows.slice(1);
+  }
+  for (const i of heads) {
+    if (Math.max(low.lastIndexOf('<li', i), low.lastIndexOf('<a ', i)) > Math.max(low.lastIndexOf('</li', i), low.lastIndexOf('</a', i))) continue;
+    const mTab = src.slice(i).match(/<table[\s\S]*?<\/table>/i); if (!mTab) continue;
+    const rows = rowsOf(mTab[0]); if (rows.length) return isName(rows[0]) ? rows.slice(1) : rows;
+  }
+  return [];
+}
+function parseFlow(html) {
+  const rows = flowTableRows(html);
   if (!rows.length) return [];
   // Карта колонок по строке заголовков; без неё — эвристика по содержимому
   let iT = 0, iD = -1, iTime = -1, iR = -1, iB = -1, start = 0;
@@ -357,11 +377,23 @@ function parseFlow(html) {
 // хэш считается ТОЛЬКО от даты и названия — появившийся результат/основание
 // обновит существующую запись, а не создаст дубль (механика CRM v190)
 // v3.4: какой судебный акт описывает строка движения — по названию и результату, с учётом инстанции карточки
-function flowActKind(title, result, stage) {
-  const t = `${title || ''} ${result || ''}`.toLowerCase();
-  if (/мотивированн\S* (решени|приговор)|решени\S* в окончательной форме|окончательн\S* форм/.test(t)) return 'fullDecision';
+// v3.39: мотивированный акт апелляции и кассации — своя метка (fullAppeal, fullCass): с меткой fullDecision программа записала бы его дату
+// в поле мотивированного решения первой инстанции; итог заседания вышестоящего суда («РЕШЕНИЕ оставлено БЕЗ ИЗМЕНЕНИЯ») — в основании
+const ACT_STEP_RE = /(?:^|\s)о (?:подготовке|назначении(?! административн| наказани)|переходе|принятии|возбуждении|отложении|приостановлении|возобновлении|истребовании|продлении|передаче|привлечении|восстановлении)|без движени|совещательн|отправк|направлен\S* копи|вручен/;
+function flowActKind(title, result, stage, basis) {
+  const t = `${title || ''} ${result || ''}${/вынесен/i.test(result || '') ? ' ' + (basis || '') : ''}`.toLowerCase();
+  const isApp = /апелляц/i.test(stage || ''), isCass = /кассац/i.test(stage || ''), name = String(title || '').toLowerCase(), own = `${name} ${result || ''}`.toLowerCase();
+  // отмена заочного решения — не дата решения: вид строки узнаёт программа (crmZaochActOf)
+  if (/заочн\S* решени/.test(name) && /отмен/.test(name)) return '';
+  // действия суда по ходу дела (подготовка, назначение, копии, «удалился для постановления приговора») — не итоговый акт. Метка none (как
+  // у строк КАД) — там, где программа без метки приняла бы название строки за акт
+  if (ACT_STEP_RE.test(own)) return ((isApp || isCass) && /вынесен|без движени|принят\S* к |возбужден/.test(name)) || /заочн\S* решени|приговор|вынесен\S* решени/.test(name) ? 'none' : '';
+  // «ВЫНЕСЕНО РЕШЕНИЕ (ОПРЕДЕЛЕНИЕ)» — так областной суд пишет итог апелляции по уголовному делу
+  if ((isApp || isCass) && /вынесено решение \(определение\)/.test(own)) return isApp ? 'appeal' : 'cass';
+  // КоАП: итог дела — постановление
+  if (!isApp && !isCass && /вынесен\S* постановлени\S* о (?:назначении (?:административн|наказани)|прекращении производства)/.test(own)) return 'decision';
+  if (/мотивированн\S* (решени|приговор)|решени\S* в окончательной форме|окончательн\S* форм/.test(t)) return isApp ? 'fullAppeal' : isCass ? 'fullCass' : 'fullDecision';
   if (/вступил\S* в законную силу/.test(t)) return 'inForce';
-  const isApp = /апелляц/i.test(stage || ''), isCass = /кассац/i.test(stage || '');
   if (isCass && /(вынесен\S* (кассационн\S* )?(определени|постановлени)|оставлен\S* без изменени|отменен|изменен|жалоба оставлена)/.test(t)) return 'cass';
   if (isApp && /(вынесен\S* (апелляционн\S* )?(определени|постановлени)|оставлен\S* без изменени|отменен|изменен|жалоба оставлена)/.test(t)) return 'appeal';
   if (!isApp && !isCass && /(вынесен\S* решени|решение вынесен|решение по делу|вынесен\S* приговор|постановлен\S* приговор|вынесен\S* постановлени\S* по делу|производство прекращен|без рассмотрения|заочн\S* решени)/.test(t)) return 'decision';
@@ -378,7 +410,7 @@ function buildFlowEvents(flow, ctx) {
     if (f.basis) raw.basis = f.basis;
     if (f.time) raw.time = f.time;
     if (ctx.stage) raw.st = ctx.stage; // инстанция: лента дела объединяет все инстанции
-    const act = flowActKind(f.title, f.result, ctx.stage); if (act) raw.act = act; // v3.4
+    const act = flowActKind(f.title, f.result, ctx.stage, f.basis); if (act) raw.act = act; // v3.4
     ev.push({
       externalId: `flow:${key}:${h8(dISO + '|' + norm(f.title).toLowerCase())}`,
       title: f.title, date: dISO, eventType: 'caseflow',
@@ -403,10 +435,44 @@ function complaintHeadCols(cells) {
   const col = {}; for (const [k, re] of CMP_COLS) { const i = head.findIndex(h => re.test(h)); if (i >= 0) col[k] = i; }
   return col.date === undefined || (col.by === undefined && col.kind === undefined) ? null : col;
 }
-// строки таблиц жалоб среди всех <tr> страницы: { list, idx } — idx нужен parseCaseCard, чтобы не брать стороны из таблицы жалоб
+// v3.39: карточка жалобы первой инстанции: «ЖАЛОБА № 1*», строки «подпись — значение» и таблица «ДВИЖЕНИЕ ЖАЛОБЫ»
+const CMP_CARD_HEAD = /^(?:жалоба|представление)\s*№\s*\d+/i;
+const CMP_ROLE_MORE = /^(?:осужд|оправдан|защитник|адвокат$|адвокат \(|иное лицо|иные лица|законный представит|государственный обвинитель|частный обвинитель|гражданский (?:истец|ответчик)|административн|лицо, )/i;
+const CMP_CARD_FIELDS = [['kind', /^вид жалобы/i], ['who', /^заявитель/i], ['upCourt', /^вышестоящий суд/i], ['upDate', /^назначено в вышестоящий суд на дату/i],
+  ['upTime', /^назначено в вышестоящий суд на время/i], ['upDecided', /^дата рассмотрения жалобы/i], ['upResult', /^результат обжалования/i], ['fixDue', /срок\S* (?:для )?устранени/i]];
+// из карточки — запись того же вида, что из таблицы жалоб; даты движения жалобы — по словам события. Возвращение ДЕЛА из вышестоящего суда
+// (backDown) — не возврат жалобы (returned); итог обжалования (upResult) — не результат изучения жалобы (result)
+function complaintOfCard(c) {
+  const dOf = v => { const m = String(v || '').match(RE_DATE); return m ? isoOf(m[1]) : ''; };
+  const mv = c.moves.map(r => ({ t: norm(`${r[c.mv.t] || ''} ${c.mv.r >= 0 ? r[c.mv.r] || '' : ''}`).toLowerCase(), d: dOf(r[c.mv.d]) })).filter(m => m.d);
+  const when = re => (mv.find(m => re.test(m.t)) || {}).d || '', last = re => (mv.filter(m => re.test(m.t)).pop() || {}).d || '';
+  const date = when(/регистрац|поступил|поступлени/) || mv.map(m => m.d).sort()[0] || ''; if (!date) return null;
+  const DOWN = /(?:возвращен|возврат)\S* из /, sentUp = last(/направлен\S* .*вышестоящ/), back = last(DOWN), tm = String(c.f.upTime || '').match(RE_TIME);
+  // «Заявитель» — процессуальное положение («ИСТЕЦ», «ОСУЖДЕННЫЙ», «ИСТЕЦ, ОТВЕТЧИК») или имя; инициалы и кавычки — признак имени
+  const who = String(c.f.who || ''), role = !!who && who.length < 80 && !/[А-ЯЁ]\.\s*[А-ЯЁ]\.|["«»]/.test(who) && who.split(/[,;]\s*/).every(x => ROLE_RE.test(x) || CMP_ROLE_MORE.test(x));
+  const ret = mv.find(m => !DOWN.test(m.t) && /возвращ|возврат/.test(m.t) && /жалоб|представлени|заявител/.test(m.t));
+  return { card: true, date, kind: norm(String(c.f.kind || '').replace(/\([^)]*\)/g, ' ')), by: role ? '' : who, status: role ? who : '', result: '',
+    noMotion: when(/без движени/), fixDue: dOf(c.f.fixDue), fixed: '', sentUp, decided: '', returned: ret ? ret.d : '', toStudy: '', withCase: '',
+    upCourt: c.f.upCourt || '', upDate: dOf(c.f.upDate), upTime: tm ? tm[0] : '', upDecided: dOf(c.f.upDecided), upResult: String(c.f.upResult || '').slice(0, 300), backDown: back >= sentUp ? back : '' };
+}
+// строки таблиц жалоб среди всех <tr> страницы: { list, idx, cards } — idx нужен parseCaseCard, чтобы не брать стороны из таблицы жалоб;
+// cards (v3.39) — строки карточек: «Дата рассмотрения жалобы» — не заседание этого суда
 function complaintRows(rows) {
-  const list = [], idx = new Set(); let col = null;
+  const list = [], idx = new Set(), cards = new Set(); let col = null, card = null;
+  const closeCard = () => { const x = card && complaintOfCard(card); if (x) list.push(x); card = null; };
   (rows || []).forEach((cells, ri) => {
+    const own = () => { idx.add(ri); cards.add(ri); };
+    if (cells.length === 1 && CMP_CARD_HEAD.test(cells[0])) { closeCard(); col = null; card = { f: {}, moves: [], mv: { t: 0, d: 1, r: 2, len: 0 } }; own(); return; }
+    if (card) {
+      if (cells.length === 1) { if (/движение (?:жалобы|представления)/i.test(cells[0])) { own(); return; } closeCard(); }
+      else if (cells.length === 2) { const f = CMP_CARD_FIELDS.find(([, re]) => re.test(cells[0])); if (f && card.f[f[0]] === undefined) { card.f[f[0]] = norm(decodeEntities(cells[1])); own(); } return; }
+      else {
+        const h = cells.map(x => x.toLowerCase()), f = re => h.findIndex(x => re.test(x));
+        if (f(/^(?:событие|наименование события)/) >= 0 && f(/^дата(?! размещ)/) >= 0) { card.mv = { t: f(/^(?:событие|наименование события)/), d: f(/^дата(?! размещ)/), r: f(/^результат/), len: cells.length }; own(); return; }
+        if (card.mv.len === cells.length && (RE_DATE.test(cells[card.mv.d] || '') || !cells[card.mv.d])) { card.moves.push(cells); own(); return; }
+        closeCard();
+      }
+    }
     const h = complaintHeadCols(cells); if (h) { col = h; idx.add(ri); return; }
     if (!col) return;
     const dm = String(cells[col.date] || '').match(RE_DATE);
@@ -418,8 +484,11 @@ function complaintRows(rows) {
     list.push({ date: isoOf(dm[1]), kind: g('kind'), by: g('by'), status: g('status'), result: g('result'), noMotion: dOf('noMotion'), fixDue: dOf('fixDue'),
       fixed: dOf('fixed'), sentUp: dOf('sentUp'), decided: dOf('decided'), returned: dOf('returned'), toStudy: dOf('toStudy'), withCase: g('withCase') });
   });
+  closeCard();
+  // v3.39: карточка — отдельная жалоба и тогда, когда в тот же день такую же подало другое лицо той же роли (имён на карточке нет)
+  const nth = {}; for (const x of list) if (x.card) { const k = [x.date, x.kind, x.by, x.status].join('|'); nth[k] = (nth[k] || 0) + 1; x.nth = nth[k]; }
   const seen = new Set();
-  return { list: list.filter(x => { const k = x.date + '|' + x.kind + '|' + x.by; if (seen.has(k)) return false; seen.add(k); return true; }).slice(0, 20), idx };
+  return { list: list.filter(x => { const k = x.date + '|' + x.kind + '|' + x.by + (x.card ? '|' + x.status + '|' + x.nth : ''); if (seen.has(k)) return false; seen.add(k); return true; }).slice(0, 20), idx, cards };
 }
 function parseComplaints(html) { return complaintRows(rowsOf(html)).list; }
 // инстанция жалобы: по виду жалобы («Кассационная жалоба», «Частная жалоба» — апелляция), иначе по инстанции страницы
@@ -440,10 +509,12 @@ function buildComplaintEvents(list, ctx) {
     const inst = cmpInstOf(x, ctx.stage);
     const kind = cmpKindOf(x, inst);
     const tail = cmpTail(x);
-    const title = `Подана ${kind} ${ru(x.date)}${x.by ? ' — ' + x.by : ''}${tail.length ? ' · ' + tail.join(' · ') : ''}`;
+    const title = `Подана ${kind} ${ru(x.date)}${x.by ? ' — ' + x.by : x.card && x.status ? ' — ' + x.status.toLowerCase() : ''}${tail.length ? ' · ' + tail.join(' · ') : ''}`;
     const raw = { st: ctx.stage || '', inst, kind: x.kind || '', by: x.by || '', status: x.status || '', result: x.result || '', noMotion: x.noMotion || '', fixDue: x.fixDue || '',
       fixed: x.fixed || '', sentUp: x.sentUp || '', decided: x.decided || '', returned: x.returned || '', url: ctx.url || '', keyVer: CMP_KEY_VER };
-    ev.push({ externalId: `cmp:${key}:${h8(x.date + '|' + inst + '|' + norm(x.by).toLowerCase() + cmpKindKey(x))}`, title, date: x.date, eventType: 'complaint',
+    // v3.39: сведения карточки — только заполненные; у записи из таблицы raw прежний
+    if (x.card) { raw.card = true; for (const k of CMP_UP_KEYS) if (x[k]) raw[k] = x[k]; }
+    ev.push({ externalId: `cmp:${key}:${h8(x.date + '|' + inst + '|' + norm(x.by || (x.card ? 'роль: ' + x.status : '')).toLowerCase() + cmpKindKey(x) + (x.nth > 1 ? '|' + x.nth : ''))}`, title, date: x.date, eventType: 'complaint',
       courtNo: ctx.courtNo || '', caseUid: ctx.uid || '', judge: '', source: 'Коллектор судов', crmNumber: ctx.number || '', court: ctx.court || '', raw: JSON.stringify(raw) });
   }
   return ev;
@@ -451,6 +522,8 @@ function buildComplaintEvents(list, ctx) {
 
 // v3.23: поколение ключа события жалобы (в raw.keyVer): 2 — ключ с видом жалобы (3.22+); записи без отметки — прежнее поколение
 const CMP_KEY_VER = 2;
+// v3.39: что карточка первой инстанции сообщает о вышестоящем суде
+const CMP_UP_KEYS = ['upCourt', 'upDate', 'upTime', 'upDecided', 'upResult', 'backDown'];
 // v3.22: часть ключа события — нормализованный вид жалобы со страницы («|частная жалоба»); без вида — пусто (ключ 3.21 сохраняется)
 function cmpKindKey(x) {
   const k = norm(String(x && x.kind || '')).toLowerCase();
@@ -464,11 +537,14 @@ function cmpTail(x) {
   const ru = iso => iso ? `${iso.slice(8, 10)}.${iso.slice(5, 7)}.${iso.slice(0, 4)}` : '';
   return [x.noMotion ? 'оставлена без движения ' + ru(x.noMotion) + (x.fixDue ? ', срок устранения до ' + ru(x.fixDue) : '') : (x.fixDue ? 'срок устранения недостатков до ' + ru(x.fixDue) : ''),
     x.fixed ? 'исправленная жалоба ' + ru(x.fixed) : '', x.result || '', x.decided ? 'определение ' + ru(x.decided) : '', x.sentUp ? 'дело направлено в вышестоящий суд ' + ru(x.sentUp) : '',
-    x.returned ? 'возвращена ' + ru(x.returned) : ''].filter(Boolean);
+    x.returned ? 'возвращена ' + ru(x.returned) : '',
+    // v3.39: рассмотрение в вышестоящем суде
+    x.upDecided || x.upResult ? 'рассмотрена' + (x.upDecided ? ' ' + ru(x.upDecided) : '') + (x.upResult ? ': ' + x.upResult : '') : x.upDate ? 'рассмотрение в вышестоящем суде ' + ru(x.upDate) + (x.upTime ? ' в ' + x.upTime : '') : '',
+    x.backDown ? 'дело снова в первой инстанции ' + ru(x.backDown) : ''].filter(Boolean);
 }
 // v3.21: состояние жалобы одной строкой — для слепка (изменилось ли с прошлого сбора)
 function cmpStateOf(raw) {
-  return [raw.noMotion, raw.fixDue, raw.fixed, raw.result, raw.decided, raw.sentUp, raw.returned].map(v => String(v || '')).join('|');
+  return [raw.noMotion, raw.fixDue, raw.fixed, raw.result, raw.decided, raw.sentUp, raw.returned].concat(raw.card ? CMP_UP_KEYS.map(k => raw[k]) : []).map(v => String(v || '')).join('|');
 }
 // v3.21: строка жалобы для дайджеста Telegram — без имени подавшего (только статус заявителя: «истец», «ответчик»)
 function cmpDigestText(e) {
@@ -489,7 +565,10 @@ function mosHearingCols(cells) {
 function parseCasePage(html) {
   const out = { hearings: [], acts: [], judge: '' };
   let mos = null;
-  for (const cells of rowsOf(html)) {
+  const rows = rowsOf(html), cards = complaintRows(rows).cards;
+  for (const [ri, cells] of rows.entries()) {
+    // v3.39: строки карточки жалобы — не заседания и не акты этого суда
+    if (cards.has(ri)) continue;
     const joined = cells.join(' | ');
     // v3.31: таблица заседаний Москвы — строки до первой строки без даты в столбце «Дата и время»
     const mh = mosHearingCols(cells); if (mh) { mos = mh; continue; }
@@ -593,13 +672,16 @@ function diffEvents(prev, events, todayISO) {
   const today = todayISO || new Date().toISOString().slice(0, 10);
   const cur = snapshotOf(events, '').items;
   const byCaseNewFuture = {}, byCaseGoneFuture = {};
+  // v3.39: движение и карточки жалоб прежде не читались — вся история дела пришла бы «изменениями»; новое — не старше 30 дней
+  const since = new Date(Date.parse(today + 'T00:00:00Z') - 30 * 86400000).toISOString().slice(0, 10);
+  const cmpFresh = e => { const r = safeJson(e.x); return !r.card || [e.d, r.noMotion, r.sentUp, r.returned, r.upDate, r.upDecided, r.backDown].some(x => x && x >= since); };
   for (const [id, e] of Object.entries(cur)) {
     const o = old[id];
     if (!o) {
       if (e.k === 'hearing' && e.d >= today) (byCaseNewFuture[e.c] = byCaseNewFuture[e.c] || []).push(e);
       else if (e.k === 'notice') out.acts.push(e);
-      else if (e.k === 'caseflow') { out.newFlow.push(e); if (e.r) out.results.push(e); }
-      else if (e.k === 'complaint') out.complaints.push({ ...e, chg: false });
+      else if (e.k === 'caseflow') { out.newFlow.push(e); if (e.r && e.d >= since) out.results.push(e); }
+      else if (e.k === 'complaint' && cmpFresh(e)) out.complaints.push({ ...e, chg: false });
       continue;
     }
     // v3.21: жалоба с изменившимся состоянием; слепок прежней версии без поля s — изменение не выдумывается
@@ -734,9 +816,12 @@ async function fetchPageSmart(url, timeoutMs, logf) {
     throw e;
   }
 }
-// v3.4: один повтор после паузы при сетевом сбое (таймаут, обрыв) — сайты судов часто отвечают со второго раза
+// v3.39: сервер суда перегружен: код 502–504 или страница с таким текстом и кодом 200 (короткая: в карточке дела этих слов не ищем)
+const courtBusy = p => { if (!p) return false; if ([502, 503, 504].includes(p.status)) return true; if (p.status >= 400 || String(p.text || '').length > 20000) return false;
+  return /(?:ошибка|error|http)\s*:?\s*50[234](?!\d)|50[234]\s+(?:service|bad gateway|gateway)|временно (?:недоступ|не доступ)/i.test(stripTags(visibleHtml(p.text)).slice(0, 2000)); };
+// v3.4: один повтор после паузы при сетевом сбое (таймаут, обрыв) — сайты судов часто отвечают со второго раза; v3.39: и при 503
 async function fetchPageRetry(url, timeoutMs, logf, pauseMs) {
-  try { return await fetchPageSmart(url, timeoutMs, logf); }
+  try { const p = await fetchPageSmart(url, timeoutMs, logf); if (!courtBusy(p)) return p; if (logf) logf('   сайт суда временно не отвечает — повтор'); await sleep(pauseMs || 4000); try { return await fetchPageSmart(url, timeoutMs, logf); } catch (e) { return p; } }
   catch (e) { if (e && e.final) throw e; if (logf) logf(`   повтор через ${Math.round((pauseMs || 4000) / 1000)} с: ${errText(e)}`); await sleep(pauseMs || 4000); return await fetchPageSmart(url, timeoutMs, logf); }
 }
 const hostOf = url => { try { return new URL(url).hostname.toLowerCase(); } catch (e) { return ''; } };
@@ -1008,7 +1093,7 @@ async function collectRun(pack, cfg, logf, deadlineMs) {
         // страницы (карточка дела в программе предложит исправить номер)
         if (pm.byUid || pm.byOther) logf(`· ${c.number} (${l.stage}): номера ${l.courtNo} на странице нет, дело узнано по ${pm.byUid ? 'УИД' : 'номеру ' + pm.byOther}${pm.found.length ? '; на странице номер ' + pm.found.join(', ') : ''} — проверьте номер в деле`);
         const page = parseCasePage(r.text), flow = parseFlow(r.text), cardP = parseCaseCard(r.text), cmpP = parseComplaints(r.text); // v3.11: суд страницы (из title) — в события
-        if (!page.hearings.length && !page.acts.length && !flow.length && AA.mode !== 'primary' && await tryAA('таблицы не распознаны')) return;
+        if (!page.hearings.length && !page.acts.length && !flow.length && !cmpP.length && AA.mode !== 'primary' && await tryAA('таблицы не распознаны')) return;
         apply(page, flow, cardP, parseUid(r.text) || c.uid || '', '', cmpP);
         if (kind === 'sudrf') await extras(r.text, page, cardP, r.url);
       }
@@ -1172,7 +1257,10 @@ async function uidSearch(body) {
     const r = { inst: String(it.inst || '').slice(0, 10), site: hostOf(it.site), q: it.q, state: '', rows: [], open: uidSearchUrl(it.site, it.q, uid) };
     try {
       const ask = async srv => { const url = uidSearchUrl(it.site, it.q, uid, srv), left = US_BUDGET_MS - (Date.now() - started); if (left < 3000) throw new Error('время поиска истекло');
-        const p = await fetchPageSmart(url, Math.min(45000, left)); if (p.status >= 400) throw new Error('сайт не отдал страницу (HTTP ' + p.status + ')'); return { p, m: uidSearchPage(p.text, p.url || url) }; };
+        let p = await fetchPageSmart(url, Math.min(45000, left));
+        // v3.39: перегруженный сервер — ещё до двух попыток в пределах общего времени
+        for (let i = 0; i < 2 && courtBusy(p); i++) { const pause = 2000 + i * 2000; if (US_BUDGET_MS - (Date.now() - started) < pause + 3000) break; await sleep(pause); p = await fetchPageSmart(url, Math.min(45000, US_BUDGET_MS - (Date.now() - started))); }
+        if (courtBusy(p)) throw new Error('сайт суда временно не отвечает (перегружен) — повторите позже'); if (p.status >= 400) throw new Error('сайт не отдал страницу (HTTP ' + p.status + ')'); return { p, m: uidSearchPage(p.text, p.url || url) }; };
       const a = await ask(1); r.state = a.m.state; r.rows = a.m.rows;
       // у части судов картотека на нескольких серверах: номера — в ссылках той же страницы
       if (r.state !== 'found') for (const srv of [...new Set([...String(a.p.text).matchAll(/srv_num=(\d)\b/g)].map(m => m[1]))].filter(x => x !== '1' && x !== '0').slice(0, 2)) { const b = await ask(Number(srv)); if (b.m.state === 'found') { r.state = 'found'; r.rows = b.m.rows; break; } if (b.m.state !== 'none' && r.state === 'none') r.state = b.m.state; }
@@ -1528,6 +1616,14 @@ function runTests() {
     return parseCasePage(P).hearings.map(h => h.date).join() === '14.10.2026,01.10.2026' && !isHearingLabel('Подготовка дела к рассмотрению') && isHearingLabel('Подготовка дела (собеседование)') && isHearingLabel('Беседа');
   })());
   t('v3.27: проверка сертификатов у процесса включена, послабления — только *.sudrf.ru', process.env.NODE_TLS_REJECT_UNAUTHORIZED === undefined && tls.DEFAULT_MIN_VERSION !== 'TLSv1' && !/SECLEVEL=0/.test(String(tls.DEFAULT_CIPHERS)) && tlsRelaxedFor('kovrovsky--wld.sudrf.ru') && tlsRelaxedFor('sudrf.ru') && !tlsRelaxedFor('functions.yandexcloud.net') && !tlsRelaxedFor('storage.yandexcloud.net') && !tlsRelaxedFor('advocate33.github.io') && !tlsRelaxedFor('evil-sudrf.ru') && !tlsRelaxedFor('mos-gorsud.ru') && !tlsRelaxedFor('api.telegram.org'));
+  // ── v3.39: меню вкладок, карточка жалобы, акт апелляции ──
+  const P339 = `<ul class='tabs'><li><a href='#'>ДЕЛО</a></li><li><a href='#'>ДВИЖЕНИЕ ДЕЛА</a></li></ul><script>w.write('<Table id=x>'+t.innerHTML+'</table>');</script><table><tr><th colspan=2>ДЕЛО</th></tr><tr><td>Дата поступления</td><td>01.02.2026</td></tr></table>
+    <table><tr><th colspan=10>ДВИЖЕНИЕ ДЕЛА</th></tr><tr><td>Наименование события</td><td>Дата</td><td>Время</td><td>Место проведения</td><td>Результат события</td><td>Основание для выбранного результата события</td><td>Примечание</td><td>Дата размещения</td></tr><tr><td>Судебное заседание</td><td>08.07.2026</td><td>13:45</td><td>6</td><td>Вынесено решение</td><td>РЕШЕНИЕ оставлено БЕЗ ИЗМЕНЕНИЯ</td><td></td><td>10.07.2026</td></tr></table>
+    <table><tr><th colspan=2>ЖАЛОБА № 1*</th></tr><tr><td>Вид жалобы (представления)</td><td>Апелляционная жалоба (на не вступивший в силу судебный акт)</td></tr><tr><td>Заявитель</td><td>ИСТЕЦ</td></tr><tr><td>Вышестоящий суд</td><td>Примерный областной суд</td></tr><tr><th colspan=2>---=== ДВИЖЕНИЕ ЖАЛОБЫ ===---</th></tr><tr><td colspan=2><table><thead><tr><td>Событие</td><td>Дата</td><td>Результат</td></tr></thead><tr><td>Регистрация жалобы (представления) в суде</td><td>13.04.2026</td><td></td></tr></table></td></tr><tr><td>Дата рассмотрения жалобы</td><td>10.07.2026</td></tr></table>`;
+  const f339 = parseFlow(P339), c339 = parseComplaints(P339);
+  t('v3.39: движение — из своей таблицы, а не после меню вкладок; акт апелляции — по основанию', f339.length === 1 && f339[0].date === '08.07.2026' && flowActKind(f339[0].title, f339[0].result, 'Апелляция', f339[0].basis) === 'appeal');
+  t('v3.39: карточка жалобы; «Дата рассмотрения жалобы» — не заседание', c339.length === 1 && c339[0].date === '2026-04-13' && c339[0].status === 'ИСТЕЦ' && c339[0].upCourt === 'Примерный областной суд' && parseCasePage(P339).hearings.map(h => h.date).join() === '08.07.2026');
+  t('v3.39: мотивированный акт апелляции — не решение первой инстанции', flowActKind('Составлено мотивированное апелляционное определение в окончательной форме', '', 'Апелляция') === 'fullAppeal');
   console.log(`коллектор: ${pass}/${pass + fail}`);
   process.exit(fail ? 1 : 0);
 }
@@ -1782,7 +1878,7 @@ async function collectOne(body) {
     if (pm && !pm.ok) { const found = pm.found; return found.length ? { ok: false, error: `ссылка ведёт на другое дело: на странице номер ${found.join(', ')}, а в деле ${pm.known.join(', ')}${uidIn ? ' (и УИД дела на странице нет)' : ''}`, mismatch: true, found } : { ok: false, error: `страница не распознана: на ней нет номера дела ${courtNo} — получено ${pageBrief(r)}`, unparsed: true }; }
     if (pm && (pm.byUid || pm.byOther)) match = { byUid: pm.byUid, byOther: pm.byOther, found: pm.found, link: courtNo };
     if (!bad) { card = parseCaseCard(r.text); page = parseCasePage(r.text); flow = parseFlow(r.text); cmp = parseComplaints(r.text); }
-    if ((bad || (!page.hearings.length && !page.acts.length && !flow.length)) && kind === 'sudrf' && aaEnabled() && AA.mode !== 'primary') { try { await viaAA(); } catch (e) { if (bad) return { ok: false, error: `сайт суда не отдал страницу (HTTP ${r ? r.status : '—'}); ${errText(e)}` }; } }
+    if ((bad || (!page.hearings.length && !page.acts.length && !flow.length && !cmp.length)) && kind === 'sudrf' && aaEnabled() && AA.mode !== 'primary') { try { await viaAA(); } catch (e) { if (bad) return { ok: false, error: `сайт суда не отдал страницу (HTTP ${r ? r.status : '—'}); ${errText(e)}` }; } }
     else if (bad) return { ok: false, error: `сайт суда не отдал страницу (HTTP ${r ? r.status : '—'})` };
   }
   const full = body.full !== false; // v3.9: по умолчанию — вся история заседаний
