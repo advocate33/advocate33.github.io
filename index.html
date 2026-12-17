@@ -10,8 +10,8 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Санегор">
 <link rel="manifest" id="manifest-placeholder">
-<meta name="build" content="17.12.2026 03:50 · e244263">
-<meta name="build-no" content="415">
+<meta name="build" content="17.12.2026 05:08 · 8138362">
+<meta name="build-no" content="416">
 <meta name="theme-color" content="#172c48">
 <title>Санегор</title>
 <style>
@@ -12665,9 +12665,9 @@ function crmCollectorNetHint(e) {
   return m || 'сбой сети';
 }
 async function crmCollectorPack() {
-  const rows = crmCollectorRows(await getAll('cases'));
-  if (!rows.length) { toast('Нет незавершённых дел и материалов со ссылками на сайт суда', true); return null; }
-  return { format: 'crm-advokat-links', version: 1, exportedAt: new Date().toISOString(), cases: rows };
+  const all = await getAll('cases'), rows = crmCollectorRows(all), weekly = typeof monLateRows === 'function' ? monLateRows(all) : [];
+  if (!rows.length && !weekly.length) { toast('Нет незавершённых дел и материалов со ссылками на сайт суда', true); return null; }
+  return { format: 'crm-advokat-links', version: rows.length ? 1 : 2, exportedAt: new Date().toISOString(), cases: rows, ...(weekly.length ? { weekly } : {}) };
 }
 // сборка 369 (O-289, Су5): номер суда стоит у другого дела перечня (одинаковые номера в разных судах) — коллектор 3.37 различает ключи
 // событий таких дел (|n:…); правило — как у коллектора по перечню (normCaseNo от номера ссылки или дела), чтобы «Карточка по кнопке»
@@ -12675,8 +12675,9 @@ async function crmCollectorPack() {
 async function crmCollectorNoShared(no, number) {
   const nz = x => String(x || '').replace(/[\u2010-\u2015\u2212\u00ad]/g, '-').replace(/№/g, '').replace(/\s/g, '').toLowerCase(), k = nz(no);
   if (!k) return false;
-  const owners = new Set([String(number || '')]);
-  for (const c of crmCollectorRows(await getAll('cases'))) for (const l of c.links) if (nz(l.courtNo || c.courtNo) === k) owners.add(String(c.number || ''));
+  // недельное дело считает и остальные недельные; прочие дела их не видят — как коллектор 3.41
+  const owners = new Set([String(number || '')]), all = await getAll('cases'), late = typeof monLateRows === 'function' ? monLateRows(all) : [];
+  for (const c of crmCollectorRows(all).concat(late.some(x => x.number === String(number || '')) ? late : [])) for (const l of c.links) if (nz(l.courtNo || c.courtNo) === k) owners.add(String(c.number || ''));
   return owners.size > 1;
 }
 // ── сборка 403 (O-319, А2; решение пользователя 14.12.2026): наблюдение за обжалованием после завершения дела ──
@@ -12685,15 +12686,28 @@ async function crmCollectorNoShared(no, number) {
 // работу; «Данные с сайта суда» и другие действия пользователя применяются, как прежде. Жалоба — вопрос «вернуть в работу?» на «Сегодня»
 const MON_WATCH_KEY = 'crm_mon_watch', MON_WATCH_DAYS = 60, MON_WATCH_MAX = 30;
 const monWatchOn = () => localStorage.getItem(MON_WATCH_KEY) !== '0';
+// сборка 416 (решение пользователя 16.12.2026 ~21:45): дальше, до 7 месяцев от завершения, — раз в неделю, ради кассационной жалобы (3 месяца по
+// ГПК и АПК, 6 — по КАС и УПК, и время на её регистрацию). Дела — отдельным полем weekly: коллектор до 3.41 его не читает и лишнего не обходит
+const MON_LATE_MONTHS = 7, MON_LATE_MAX = 30;
 const monIsoDays = (a, b) => { const p = s => { const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(s || '')); return m ? Date.UTC(+m[1], m[2] - 1, +m[3]) : NaN; }; return Math.round((p(b) - p(a)) / 86400000); };
 function monCaseDone(c) { return !!(c && !c._deleted && !c.archived && (c.status === 'Завершено' || c.stage === 'Завершено')); }
+function monWatchable(c) { return !(!monCaseDone(c) || !/^\d{4}-\d{2}-\d{2}/.test(String(c.closedAt || '')) || !/^https?:\/\//i.test(String(c.link || '')) || /kad\.arbitr\.ru/i.test(c.link)); }
 function monWatchCase(c, today) {
-  if (!monCaseDone(c) || !/^\d{4}-\d{2}-\d{2}/.test(String(c.closedAt || '')) || !/^https?:\/\//i.test(String(c.link || '')) || /kad\.arbitr\.ru/i.test(c.link)) return false;
+  if (!monWatchable(c)) return false;
   const d = monIsoDays(c.closedAt, today || crmMonToday()); return d >= 0 && d <= MON_WATCH_DAYS;
 }
 function monWatchIds(all, today) {
   if (!monWatchOn()) return new Set();
   return new Set((all || []).filter(c => monWatchCase(c, today)).sort((a, b) => String(b.closedAt).localeCompare(String(a.closedAt)) || String(a.id).localeCompare(String(b.id))).slice(0, MON_WATCH_MAX).map(c => c.id));
+}
+// завершённые, которых нет в ежедневном наблюдении, — не больше 30 последних
+function monLateRows(all, today) {
+  if (!monWatchOn() || !(all || []).some(monWatchable)) return [];
+  const t = today || crmMonToday(), daily = monWatchIds(all, t);
+  const till = s => { const [y, m, d] = s.slice(0, 10).split('-').map(Number); const last = new Date(Date.UTC(y, m + MON_LATE_MONTHS, 0)).getUTCDate(); return new Date(Date.UTC(y, m - 1 + MON_LATE_MONTHS, Math.min(d, last))).toISOString().slice(0, 10); };
+  return (all || []).filter(c => monWatchable(c) && !daily.has(c.id) && c.closedAt.slice(0, 10) <= t && t <= till(c.closedAt))
+    .sort((a, b) => String(b.closedAt).localeCompare(String(a.closedAt)) || String(a.id).localeCompare(String(b.id))).slice(0, MON_LATE_MAX)
+    .map(c => ({ number: c.number || '', uid: c.caseUid || '', stage: c.stage || '', courtNo: c.courtNo || '', courtNoApp: c.courtNoApp || '', courtNoCass: c.courtNoCass || '', links: monWatchLink(c) }));
 }
 function monWatchLink(c) { return [{ stage: 'Первая инстанция', courtNo: c.courtNo || '', url: c.link, cpid: typeof procCurrentId === 'function' ? procCurrentId(c, 'first') : '' }]; }
 // автоматический разбор завершённое дело не меняет; материалы («|p:<id>») — как прежде. byHand — дело, с которым пользователь работает сам
@@ -12780,7 +12794,7 @@ const MON_PULL_KEY = 'crm_mon_pull_auto';   // '0' — автоматическ�
 const MON_PULL_AT = 'crm_mon_pull_at';      // время последнего удачного получения событий с сервера
 const MON_PULL_NEW = 'crm_mon_pull_new';    // сколько новых событий пришло при последнем получении
 const MON_PULL_ERR = 'crm_mon_pull_err';    // { at, msg } — последняя ошибка автоматического получения
-const MON_LINKS_SIG = 'crm_mon_links_sig';  // отпечаток перечня дел со ссылками, отправленного коллектору
+const MON_LINKS_SIG = 'crm_mon_links_sig', MON_LINKS_WK = 'crm_mon_links_sig_wk';  // отпечаток перечня дел со ссылками, отправленного коллектору
 const MON_LINKS_AT = 'crm_mon_links_at';    // время последней удачной отправки списка дел
 const MON_LINKS_ERR = 'crm_mon_links_err';  // { at, msg } — последняя неудачная отправка (12.10.2026: раньше была видна только в журнале ошибок)
 const MON_SEEN = 'crm_mon_seen';           // сборка 221 (Д-26): отпечатки событий последнего получения — неизменённые повторно не разбираются
@@ -12890,9 +12904,11 @@ async function monLinksPackQuiet(url) {
       c.linkCass ? { stage: 'Кассация', courtNo: c.courtNoCass || '', url: c.linkCass, cpid: cp(c, 'cass') } : null
     ].filter(Boolean).concat(pl(c))
   })).sort((a, b) => String(a.number).localeCompare(String(b.number)));
-  const sig = await crmMonHash(JSON.stringify({ u: String(url || '').trim().replace(/\/+$/, ''), rows }));
+  // сборка 416: завершённые до 7 месяцев — отдельным полем, раз в неделю (коллектор 3.41)
+  const weekly = typeof monLateRows === 'function' ? monLateRows(all).sort((a, b) => String(a.number).localeCompare(String(b.number))) : [];
+  const sig = await crmMonHash(JSON.stringify({ u: String(url || '').trim().replace(/\/+$/, ''), rows, ...(weekly.length ? { weekly } : {}) }));
   // п. 4: пустой перечень — тоже перечень (последнее дело снято с наблюдения); version 2 — коллектор 3.18 принимает пустой список
-  return { pack: { format: 'crm-advokat-links', version: rows.length ? 1 : 2, exportedAt: new Date().toISOString(), cases: rows }, sig, count: rows.length };
+  return { pack: { format: 'crm-advokat-links', version: rows.length ? 1 : 2, exportedAt: new Date().toISOString(), cases: rows, ...(weekly.length ? { weekly } : {}) }, sig, count: rows.length, weekly: weekly.length };
 }
 // force — отправить, даже если перечень не менялся (кнопка). Возвращает { sent, count } или { skipped, why }
 async function monLinksSync(force) {
@@ -12904,11 +12920,13 @@ async function monLinksSync(force) {
   try {
     const p = await monLinksPackQuiet(cfg.url);
     // перечня у коллектора ещё не было и дел со ссылками нет — отправлять нечего; был — пустой перечень снимает дела с наблюдения
-    if (!p.count && !localStorage.getItem(MON_LINKS_SIG)) return { skipped: true, why: 'нет дел со ссылками' };
-    if (!force && localStorage.getItem(MON_LINKS_SIG) === p.sig) return { skipped: true, why: 'перечень не менялся', count: p.count };
+    if (!p.count && !p.weekly && !localStorage.getItem(MON_LINKS_SIG)) return { skipped: true, why: 'нет дел со ссылками' };
+    // коллектор до 3.41 недельные дела не сохранил: когда он обновится, перечень нужен ему снова — повтор раз в сутки, пока не подтвердит
+    const wkWait = p.weekly && Number(localStorage.getItem(MON_LINKS_WK) || 0);
+    if (!force && localStorage.getItem(MON_LINKS_SIG) === p.sig && !(wkWait && Date.now() - wkWait > 20 * 3600000)) return { skipped: true, why: 'перечень не менялся', count: p.count };
     // 12.10.2026: 20 с не хватало — запрос к функции, которую долго не вызывали, дольше (по журналу пользователя — «не ответила за 20 с»)
     const r = await crmCollectorCall({ action: 'linksput', links: p.pack }, 45000);
-    if (r && r.j && r.j.ok) { localStorage.setItem(MON_LINKS_SIG, p.sig); monLinksNote(true); return { sent: true, count: p.count, cleared: !p.count }; }
+    if (r && r.j && r.j.ok) { localStorage.setItem(MON_LINKS_SIG, p.sig); if (p.weekly && !(Number(r.j.weekly) > 0)) localStorage.setItem(MON_LINKS_WK, String(Date.now())); else localStorage.removeItem(MON_LINKS_WK); monLinksNote(true); return { sent: true, count: p.count, cleared: !p.count }; }
     // коллектор 3.17 и старше пустой перечень отвергает (400 «ожидается выгрузка CRM…») — причина и действие называются прямо
     if (!p.count && r && r.j && /ожидается выгрузка CRM/.test(String(r.j.error || ''))) { const msg = 'дел со ссылками не осталось, а коллектор этой версии не принимает пустой перечень и продолжит обходить прежние дела — обновите коллектор до 3.18'; monLinksNote(false, msg); logErr('monitor:links', new Error(msg)); return { skipped: true, why: msg, failed: true }; }
     const why = r && typeof crmCollectorWhy === 'function' ? (crmCollectorWhy(r) || {}).text : ''; const msg = why || (r && (r.err || (r.j && r.j.error))) || 'коллектор не ответил';
@@ -34340,7 +34358,7 @@ ${typeof fsyncGuideHtml === 'function' ? fsyncGuideHtml('') : ''}
 <li>«Заседание с сайта суда не внесено в список» в карточке дела (блок «Данные суда») появляется, когда суд сообщил о заседании, которого в списке нет. Заседание того же дня, у которого время отличается не больше чем на 3 часа (или время не указано), считается тем же — предупреждения нет. «Внести» добавляет заседание; «Не вносить» убирает предупреждение насовсем — событие остаётся в «Судах и мониторинге» с отметкой «Не применены», и внести его можно оттуда.</li>
 <li>Если сбор «частично»: программа называет причину по каждой ссылке — сайт не ответил (повторится сам), страница не распознана (проверьте ссылку), на странице другое дело (ссылка ведёт не туда — исправьте в деле). С коллектора 3.20 дело на странице узнаётся не только по номеру своей инстанции, но и по УИД и по номерам других инстанций: если в поле «№ в суде» по ошибке стоит номер апелляции, страница первой инстанции всё равно читается, а «Данные с сайта суда» исправляют номер (номер первой инстанции, совпадающий с номером апелляции или кассации, заменяется номером со страницы сам; иное расхождение — кнопкой «Заменить на данные сайта»).</li>
 <li>Жалобы (коллектор 3.20): со страницы кассационного суда читается вкладка «Жалобы», со страницы первой инстанции — «Обжалование решений, определений»: дата поступления жалобы, кто подал, статус заявителя, оставление без движения и срок устранения недостатков, результат. Поданная жалоба — событие «жалоба» в «Судах и мониторинге» и в ленте дела; на «Сегодня» появляется строка «Подана … жалоба по делу …» с кнопкой «Разобрано» (после неё событие — «применено»; «×» — скрыть на 7 дней). В пустые поля дела записываются «Жалоба подана» нужной инстанции и «Кто обжалует» (сторона считается для каждой жалобы по имени подавшего: доверитель — «Наша жалоба», противная сторона дела или участник с ролью, противоположной роли доверителя, — «Жалоба оппонента»; представитель, третье лицо, иное лицо или незнакомое имя — сторона не установлена: поле не заполняется, сроки по такой жалобе не ставятся, на «Сегодня» это сказано в строке жалобы; при жалобах обеих сторон поле дела — «Обе стороны»; заполненное вами поле к чужой жалобе не относится). Сроки ставятся по стороне самой жалобы: у жалобы оппонента — контрольный срок возражений, у нашей жалобы без движения — срок устранения недостатков. Сторону можно задать самому в карточке события («Наша жалоба», «Жалоба оппонента», «Не установлена») — программа разберёт жалобу заново; «Разобрать заново» делает то же после исправления данных дела. Строка «Почему так» объясняет, откуда взялась сторона, а при неустановленной — чего не хватает; ниже перечислены все сроки по этой жалобе с состоянием, нажатие открывает паспорт срока. Если сторона той же жалобы изменилась, сроки, поставленные по прежней стороне, снимаются (подтверждённые вами остаются с пометкой «Сторона жалобы изменена» — в паспорте срока «Проверено — оставить срок» или «Снять срок»; вернулась прежняя сторона — пометка снимается сама). Срок, снятый программой, который вы потом правили, подтверждали или отмечали, считается вашим: при возврате стороны он не открывается и его дата не меняется — иная дата с сайта суда показывается предложением «Принять дату суда» / «Оставить мою». «Кто обжалует» пересчитывается по жалобам инстанции — исправление одной жалобы не превращается в две. Частная жалоба (на определение) поля «Жалоба подана», «Кто обжалует» и результат инстанции не заполняет — это не жалоба на решение, срок на подачу апелляции она не закрывает. Если срок устранения недостатков уже подтверждён вами, а на сайте суда появилась другая дата, срок получает пометку «На сайте суда иная дата» — в паспорте срока выберите «Принять дату суда» (принимается последняя дата с сайта) или «Оставить мою»; если сайт потом вернётся к отклонённой вами дате, прежнее предложение снимается без нового предупреждения. Возврат одной из нескольких жалоб результатом всей инстанции не записывается. Если наша жалоба оставлена без движения и на сайте указан срок устранения недостатков, в деле появляется срок «Устранить недостатки … жалобы» — подтвердите его по определению суда. Изменилось состояние жалобы (без движения, результат) — событие снова становится новым и снова показывается на «Сегодня».</li>
-<li id="help-closed-watch"><b>Жалоба по завершённому делу</b> (с версии 403). После отметки «Завершено» программа ещё 60 дней проверяет страницу дела в суде первой инстанции (сайты судов общей юрисдикции; не больше 30 последних завершённых дел, архив не проверяется). Если подана апелляционная или кассационная жалоба, на «Сегодня» появится строка «По завершённому делу … подана … жалоба»: «Вернуть в работу» — дело получит статус «В работе» и стадию «Апелляция» или «Кассация», дата жалобы и сроки запишутся; «×» — дело останется завершённым, и об этой жалобе программа больше не напомнит. Пока дело завершено, программа сама ничего в него не записывает: данные суда ждут в разделе «Суды и мониторинг» и попадут в дело после возврата в работу. Предстоящее заседание по такому делу видно в «Событиях судов». Кнопка «Данные с сайта суда» в карточке дела работает и у завершённого дела. Выключить: «Суды и мониторинг» → «Настройки» → «Следить за обжалованием после завершения дела».</li>
+<li id="help-closed-watch"><b>Жалоба по завершённому делу</b> (с версии 403). После отметки «Завершено» программа ещё 60 дней каждый день проверяет страницу дела в суде первой инстанции (сайты судов общей юрисдикции; не больше 30 последних завершённых дел, архив не проверяется). Затем, до 7 месяцев со дня завершения, — раз в неделю, чтобы не пропустить кассационную жалобу (с версии 416, коллектор 3.41; ещё не больше 30 дел). Если подана апелляционная или кассационная жалоба, на «Сегодня» появится строка «По завершённому делу … подана … жалоба»: «Вернуть в работу» — дело получит статус «В работе» и стадию «Апелляция» или «Кассация», дата жалобы и сроки запишутся; «×» — дело останется завершённым, и об этой жалобе программа больше не напомнит. Пока дело завершено, программа сама ничего в него не записывает: данные суда ждут в разделе «Суды и мониторинг» и попадут в дело после возврата в работу. Предстоящее заседание по такому делу видно в «Событиях судов». Кнопка «Данные с сайта суда» в карточке дела работает и у завершённого дела. Выключить: «Суды и мониторинг» → «Настройки» → «Следить за обжалованием после завершения дела».</li>
 <li id="help-stage-back"><b>Жалоба возвращена — вернуть стадию</b> (с версии 403). Если жалоба возвращена или оставлена без рассмотрения, а дело осталось в стадии «Апелляция» или «Кассация», на «Сегодня» появится вопрос «Вернуть стадию?». Сама программа стадию не понижает; «×» — оставить как есть.</li>
 <li id="help-appeal-mark"><b>Пометка «Обжалуется»</b> (с версии 401). Если в деле записана дата подачи жалобы, а результата ещё нет, под стадиями в карточке дела видно, чья жалоба и от какого числа, а в списке дел у дела стоит значок «Обжалуется». Статус дела не меняется. Когда появится результат или жалобу вернут, пометка исчезнет сама. Если после возврата подана новая жалоба, программа запишет её дату и уберёт прежний результат; прежние сведения останутся в ленте дела. Если дата возврата неизвестна, поля не меняются, а в ленте дела появится просьба их проверить. Жалоба старше 30 дней, которую программа впервые увидела на сайте суда, стадию сама не меняет: дело появится на «Сегодня» в списке «Стадия отстаёт от данных», и стадию поднимаете вы; до этого пометки «Обжалуется» у него нет.</li>
 <li id="help-complaint-card"><b>Карточка жалобы на сайте первой инстанции</b> (с версии 400, коллектор 3.39). Вместо имени подавшего суд пишет его роль: «истец», «ответчик». Программа сравнивает её с полем «Роль доверителя»: та же роль — «Наша жалоба» (когда стороны дела прочитаны с сайта суда, иначе второй ответчик мог быть не записан), противоположная — «Жалоба оппонента». Если роль доверителя не указана, в деле несколько лиц с той же ролью или подал третье лицо, защитник, прокурор — сторона не ставится, её выбираете вы в листе события. Там же видно, в какой суд ушло дело, на какую дату назначено и чем закончилось; вышестоящий суд записывается в пустое поле дела. После «Направлено в вышестоящую инстанцию» программа ищет дело там каждый день (до 45 дней), а не раз в неделю. Одна жалоба, о которой сообщили оба суда, второго срока не даёт.</li>
@@ -36132,7 +36150,7 @@ function openMonitorSettingsSheet(mode) {
     <!-- O-76 (сборка 210): без приложения флажок не отмечен, рядом — установщики; надпись — оба приложения -->
     ${typeof kadAutoStatusText === 'function' ? `<label class="check"><input type="checkbox" id="kad-auto"${kadQuietSupported() && kadAutoState().on ? ' checked' : ''}${kadQuietSupported() ? '' : ' disabled'} onchange="kadAutoSet(this.checked); const s = document.getElementById('kad-auto-state'); if (s) s.textContent = kadAutoStatusText()"><span>Проверять карточки КАД раз в 6 часов, пока программа открыта (приложение для Android или для компьютера)</span></label>
     <p class="small muted" id="kad-auto-state">${esc(kadAutoStatusText())}</p>${kadQuietSupported() ? '' : `<div class="form-actions" id="kad-app-get" style="margin:0 0 8px"><a class="button small-btn" href="https://advocate33.github.io/apps/Sanegor_Setup.exe" target="_blank" rel="noopener">${icon('cloud-download', 'icon-sm')}Приложение для компьютера</a><a class="button small-btn" href="https://advocate33.github.io/apps/Sanegor.apk" target="_blank" rel="noopener">${icon('cloud-download', 'icon-sm')}Приложение для Android</a></div>`}` : ''}
-    <label class="check"><input type="checkbox" id="mon-watch"${monWatchOn() ? ' checked' : ''} onchange="monWatchSet(this.checked); toast(this.checked ? 'Завершённые дела проверяются ещё 60 дней — не подана ли жалоба' : 'Завершённые дела больше не проверяются')"><span>Следить за обжалованием после завершения дела — ещё 60 дней; о жалобе скажет «Сегодня»</span></label>
+    <label class="check"><input type="checkbox" id="mon-watch"${monWatchOn() ? ' checked' : ''} onchange="monWatchSet(this.checked); toast(this.checked ? 'Завершённые дела проверяются ещё 7 месяцев — не подана ли жалоба' : 'Завершённые дела больше не проверяются')"><span>Следить за обжалованием после завершения дела: 60 дней — каждый день, затем до 7 месяцев — раз в неделю; о жалобе скажет «Сегодня»</span></label>
     <div class="section-label">Как применяются данные</div>
     <label class="check"><input type="checkbox" id="mon-auto"${auto ? ' checked' : ''} onchange="localStorage.setItem('crm_mon_auto', this.checked ? '1' : '0'); toast(this.checked ? 'Данные суда применяются автоматически' : 'Автоприменение выключено — события разбираются вручную')"><span>Применять данные суда автоматически: заседания создаются, переносятся и дополняются; дата акта записывается, если поле в деле пустое; пустые реквизиты дела (суд, судья, участники) заполняются из карточки дела на сайте; статус «Приостановлено» ставится и снимается по строкам «производство приостановлено / возобновлено». Спорное — на разбор. Выключено — в дело ничего не пишется, карточку дела можно прочитать кнопкой «Данные с сайта суда».</span></label>
     <div class="info-box">Если события не приходят: проверьте, что «Собрать сейчас» отвечает без ошибки (403 — неверный секрет, 404 — неверный адрес), что у дел указаны ссылки, и что список дел отправлен. Запрос к сайтам судов идёт из Облака, не с вашего устройства.</div>`, mode || true);
