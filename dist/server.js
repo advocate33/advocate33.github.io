@@ -10,6 +10,8 @@
 //  v173: события хранят crmNumber — точная привязка к делу CRM (коллектор v3.6)
 //  v179: запись базы быстрее — независимые операции с хранилищем идут одновременно (при небольшом таймауте функции 178
 //  не успевал: «сервер не ответил»); порядок, от которого зависит сохранность, прежний.
+//  v212: онлайн-запись — «сегодня», прошедшие часы и «не ранее чем через, ч» по поясу программы (tzMin, minLeadHours в настройках страницы;
+//  аудит 392, A14 и A29); без этих полей — по Москве, как раньше.
 //  v211: «Юрфирма», вызов-ответ (O-297): устройство сотрудника кладёт случайный запрос, руководитель подписывает ответ на него — по ответу устройство
 //  знает, что связка не придержана сервером, не полагаясь ни на чьи часы.
 //  v210: «Юрфирма» (O-265, этап Д; прежде — сервер 208) поверх 209 — действие org: связка, манифесты и зашифрованные наборы по подписи
@@ -370,7 +372,7 @@ module.exports.handler = async function (event, context) {
     // v198: «готовность» учитывает файл настроек
     await cfgLoad();
     return reply({
-      ok: true, service: 'CRM Адвоката — личный сервер', module: 'lichny-server', ver: 211,
+      ok: true, service: 'CRM Адвоката — личный сервер', module: 'lichny-server', ver: 212,
       ready: readiness()
     });
   }
@@ -403,7 +405,7 @@ module.exports.handler = async function (event, context) {
     if (body.action === 'cfgput') return reply(await cfgPut(body));
     if (body.action === 'tgfind') return reply(await tgFind());
     if (body.action === 'tgtest') return reply(await tgTest());
-    if (body.action === 'ping')  return reply({ ok: true, ready: readiness(), ver: 211, org: true, aiNoLog: true, pochtaToken: true, cal: true, ask: true, askCats: true, casePage: true, casePageReg: true, casePageGen: true, casePageGuard: true, ical: true, cfg: true, cfgReset: true });
+    if (body.action === 'ping')  return reply({ ok: true, ready: readiness(), ver: 212, org: true, aiNoLog: true, pochtaToken: true, cal: true, ask: true, askCats: true, casePage: true, casePageReg: true, casePageGen: true, casePageGuard: true, ical: true, cfg: true, cfgReset: true });
     if (body.action === 'track') return reply(await trackBarcodes(body.barcodes || []));
     if (body.action === 'ics')   return reply(await publishIcs(body.ics));
     if (body.action === 'calcheck') return reply(await calCheck());
@@ -1682,6 +1684,8 @@ async function bookPublish(body) {
   for (const k of ['consentText', 'notifyFull']) if (!(k in given) && k in ps) settings[k] = ps[k];
   settings.consentText = String(settings.consentText || '').slice(0, 8000); if (!settings.consentText) delete settings.consentText;
   settings.notifyFull = !!settings.notifyFull;
+  // v212: пояс программы и «не ранее чем через, ч»; непонятное значение не сохраняется — страница считает по Москве
+  if (!bookNum(settings.tzMin, -720, 840)) delete settings.tzMin; if (!bookNum(settings.minLeadHours, 0, 72)) delete settings.minLeadHours;
   settings.consentVer = consentVer(bookConsentOf(settings));
   // текст редакции — до страницы, которая на него ссылается; та же редакция уже записана — повторно не пишется
   if (settings.consentVer !== ps.consentVer) { const c = await s3Put(bookConsentKey(pid, settings.consentVer), bookConsentOf(settings), 'text/plain; charset=utf-8'); if (!c.ok) return { ok: false, error: 's3 ' + c.status + ' при записи текста согласия' }; }
@@ -1708,6 +1712,13 @@ async function bookSet(body) {
     return { save: true, reply: { ok: true, item: b } };
   });
 }
+const bookNum = (v, a, b) => typeof v === 'number' && Number.isFinite(v) && v >= a && v <= b;
+// v212: часы страницы: today — сегодняшний день, at — момент окна, min — раньше какого момента окно этого дня не предлагается («не ранее чем
+// через» действует на сегодня, как в программе). Пояс не прислан (прежняя программа) — Москва без «не ранее»
+function bookClock(S, now) {
+  const tz = bookNum(S.tzMin, -720, 840) ? S.tzMin : 180, lead = bookNum(S.minLeadHours, 0, 72) ? S.minLeadHours : 0, today = new Date(now + tz * 60000).toISOString().slice(0, 10);
+  return { today, at: (d, t) => Date.parse(d + 'T' + t + ':00Z') - tz * 60000, min: d => now + (d === today ? lead * 3600e3 : 0) };
+}
 // заявка клиента: окно должно быть опубликовано и не занято; телефон обязателен; защита от роботов — скрытое поле «site»
 async function bookRequest(body, event) {
   needStorage();
@@ -1724,8 +1735,10 @@ async function bookRequest(body, event) {
   // v192: адрес по платформе, а не первый адрес X-Forwarded-For (его присылает клиент)
   const ip = clientIp(event);
   // v192: прошедшие день и время не принимаются (окна — по Москве; запас 2 часа — для адвокатов западнее Москвы)
-  const slotAt = Date.parse(date + 'T' + time + ':00+03:00');
-  if (!Number.isFinite(slotAt) || slotAt < Date.now() - 2 * 3600e3) return { ok: false, error: 'Это время уже прошло — выберите другое' };
+  // v212: программа прислала свой пояс — прошедшее не принимается без запаса; у «не ранее чем через» — 15 минут на заполнение формы
+  const clk = bookClock(S, Date.now()), slotAt = clk.at(date, time), own = bookNum(S.tzMin, -720, 840);
+  if (!Number.isFinite(slotAt) || slotAt < Date.now() - (own ? 0 : 2 * 3600e3)) return { ok: false, error: 'Это время уже прошло — выберите другое' };
+  if (slotAt < clk.min(date) - 15 * 60000 && clk.min(date) > Date.now()) return { ok: false, error: 'До этого времени осталось слишком мало — выберите другое' };
   const id = 'З' + Date.now().toString(36) + crypto.randomBytes(2).toString('hex');
   const item = { id, code: '', publicId: pid, date, time, name, phone, topic, comment, status: 'new', createdAt: Date.now(), updatedAt: Date.now(), ip, consentAt: Date.now(), consentVer: cver };
   // v185: проверка «время свободно» и запись — по одному и тому же прочитанному файлу; файл изменился — перечитать и проверить снова
@@ -1771,7 +1784,7 @@ async function bookPage(q) {
     return html(bookShell(S.title, b ? `<p><b>Заявка ${esc(b.code)}</b>: ${ruDate(b.date)} в ${esc(b.time)} — ${label[b.status] || b.status}.${b.lawyerNote ? '<br>' + esc(b.lawyerNote) : ''}</p>${S.phone ? `<p>Телефон: <a href="tel:${esc(S.phone)}">${esc(S.phone)}</a></p>` : ''}` : '<p>Заявка с таким кодом не найдена.</p>')); }
   const st = await bookingsLoad();
   // v192: «сегодня» — по Москве (было по UTC: с 00:00 до 03:00 показывались вчерашние окна); прошедшие сегодняшние окна не показываются
-  const today = new Date(Date.now() + 3 * 3600e3).toISOString().slice(0, 10), passed = (d, t) => Date.parse(d + 'T' + t + ':00+03:00') < Date.now();
+  const clk = bookClock(S, Date.now()), today = clk.today, passed = (d, t) => clk.at(d, t) < clk.min(d); // v212: по поясу программы
   const days = pub.days.filter(d => d.date >= today).map(d => ({ date: d.date, slots: d.slots.filter(t => !bookTaken(st.items, d.date, t) && !passed(d.date, t)) })).filter(d => d.slots.length);
   const daysHtml = days.length ? days.map(d => { const dt = new Date(d.date + 'T00:00:00'); return `<div class="day"><div class="dh">${ruDate(d.date)} · ${WD[dt.getDay()]}</div><div class="slots">${d.slots.map(t => `<button type="button" class="slot" data-d="${d.date}" data-t="${t}">${t}</button>`).join('')}</div></div>`; }).join('') : '<p>Свободных окон сейчас нет — позвоните или напишите.</p>';
   const cver = CONSENT_VER_RE.test(S.consentVer || '') ? S.consentVer : consentVer(bookConsentOf(S));

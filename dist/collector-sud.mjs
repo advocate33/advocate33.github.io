@@ -24,6 +24,8 @@
 //
 //  Требуется Node.js 18+ (https://nodejs.org, версия LTS). Зависимостей нет.
 //
+//  v3.41: поле weekly перечня — завершённые дела, которые обходятся раз в неделю по таймеру, ради кассационной жалобы (O-319, А2).
+//  v3.40: действие egrul — ЕГРЮЛ / ЕГРИП по ИНН и выписка PDF (egrul.nalog.ru) по запросу программы (O-319, п. 4); день сводки — по Москве.
 //  v3.39: «ДВИЖЕНИЕ ДЕЛА» — по заголовку таблицы, а не по меню вкладок; карточки «ЖАЛОБА № N» первой инстанции → complaint (вышестоящий суд,
 //         дата и итог рассмотрения, возвращение дела); мотивированный акт апелляции и кассации — fullAppeal, fullCass, действия по ходу дела —
 //         не акт; повтор при 503 (O-319, п. 1).
@@ -108,7 +110,7 @@ import dns from 'node:dns';
 import tls from 'node:tls';
 import crypto from 'node:crypto';
 
-const COLLECTOR_VER = '3.39';
+const COLLECTOR_VER = '3.41';
 // v3.27 (аудит сборки 188, R6): сетевые послабления (самоподписанные и просроченные сертификаты, устаревший TLS у многих *.sudrf.ru) —
 // ТОЛЬКО у запросов к сайтам судов ГАС «Правосудие» и только через отдельный транспорт (courtDispatcher). Процесс целиком их больше не
 // получает: личный сервер (с кодом), хранилище (с IAM-токеном), Telegram, API Assist, СУДиДЕЛО и загрузка обновлений проверяют сертификаты.
@@ -654,12 +656,13 @@ function hearListEvent(ids, ctx, today) {
 
 // ── v3.4: слепок прошлого прогона и точные изменения ─────────────────
 // Слепок: { at, items: { externalId: { d: дата, t: заголовок, r: результат, k: тип, c: courtNo, s: состояние жалобы (v3.21, только у complaint) } } }
-function snapshotOf(events, at) {
+function snapshotOf(events, at, src) {
   const items = {};
   for (const e of events) {
     const raw = safeJson(e.raw);
     const it = { d: e.date, t: String(e.title || '').slice(0, 160), r: String(raw.result || '').slice(0, 160), k: e.eventType, c: e.courtNo || '' };
     if (e.eventType === 'complaint') { it.s = cmpStateOf(raw); it.x = String(e.raw || '').slice(0, 4000); }
+    if (src && src.get(e.externalId)) it.u = src.get(e.externalId); // v3.41: ссылка — чтобы известное о деле перешло в недельный слепок
     items[e.externalId] = it;
   }
   return { at: at || new Date().toISOString(), items };
@@ -1007,11 +1010,16 @@ async function collectRun(pack, cfg, logf, deadlineMs) {
   const queue = [...groups.values()];
   // v3.37 (Су5): номер суда, который стоит у разных дел программы (одинаковые номера в разных судах), — ключи их событий различаются
   const noOwners = new Map();
-  for (const c of pack.cases) for (const l of (c.links || [])) { const k = normCaseNo(l.courtNo || c.courtNo || ''); if (k) (noOwners.get(k) || noOwners.set(k, new Set()).get(k)).add(String(c.number || '')); }
+  const own = (map, c) => { for (const l of (c.links || [])) { const k = normCaseNo(l.courtNo || c.courtNo || ''); if (k) (map.get(k) || map.set(k, new Set()).get(k)).add(String(c.number || '')); } };
+  // v3.41: недельное дело обходится не каждый день — считать его у остальных нельзя: их ключи менялись бы от дня к дню
+  for (const c of pack.cases) if (!c.wk) own(noOwners, c);
+  const wkOwners = new Map(); for (const c of pack.weekly || []) own(wkOwners, c); stats.wk = new Set(); stats.src = new Map(); stats.wkTried = new Set(); stats.wkOk = new Set();
   async function one({ c, l, sd: viaSd }) {
-    const dupNo = (noOwners.get(normCaseNo(l.courtNo || c.courtNo || '')) || new Set()).size > 1;
+    const noK = normCaseNo(l.courtNo || c.courtNo || '');
+    const dupNo = (c.wk ? new Set([String(c.number || ''), ...(noOwners.get(noK) || []), ...(wkOwners.get(noK) || [])]) : noOwners.get(noK) || new Set()).size > 1;
     const colKey = id => dupNo && !/^jd\|/.test(id) ? id + '|n:' + h8(String(c.number || '')) : id;
-    const mk = e => { if (e) e.externalId = colKey(String(e.externalId)); return pidMark(e, l.pid, l.cpid); };
+    const mk = e => { if (e) e.externalId = colKey(String(e.externalId)); const m = pidMark(e, l.pid, l.cpid); if (e) { stats.src.set(e.externalId, h8(l.url)); if (c.wk) stats.wk.add(e.externalId); } return m; };
+    if (c.wk) stats.wkTried.add(h8(l.url));
     if (viaSd) { // v3.5: КАД через СУДиДЕЛО
       try {
         const r = await sdCollectLink(sd, c, l, cfg, logf, sdCache);
@@ -1039,6 +1047,7 @@ async function collectRun(pack, cfg, logf, deadlineMs) {
       // v3.37 (Су3): страница прочитана и таблица заседаний на ней узнана (хоть одна строка) — список будущих заседаний ссылки;
       // без узнанной таблицы список не уходит: пустой список снял бы с календаря все даты дела
       if (!empty && page.hearings.length) { const hl = hearListEvent(fut, ctx, today0); mk(hl); byId.set(hl.externalId, hl); }
+      if (c.wk && !empty) stats.wkOk.add(h8(l.url));
       return !empty;
     };
     // v3.28: тексты свежих актов (до ACT_TEXT_PER_CASE на ссылку) и расписание судьи на день ближайшего заседания (до JD_PER_RUN за прогон)
@@ -1624,6 +1633,11 @@ function runTests() {
   t('v3.39: движение — из своей таблицы, а не после меню вкладок; акт апелляции — по основанию', f339.length === 1 && f339[0].date === '08.07.2026' && flowActKind(f339[0].title, f339[0].result, 'Апелляция', f339[0].basis) === 'appeal');
   t('v3.39: карточка жалобы; «Дата рассмотрения жалобы» — не заседание', c339.length === 1 && c339[0].date === '2026-04-13' && c339[0].status === 'ИСТЕЦ' && c339[0].upCourt === 'Примерный областной суд' && parseCasePage(P339).hearings.map(h => h.date).join() === '08.07.2026');
   t('v3.39: мотивированный акт апелляции — не решение первой инстанции', flowActKind('Составлено мотивированное апелляционное определение в окончательной форме', '', 'Апелляция') === 'fullAppeal');
+  t('v3.40: контрольные числа ИНН', innCheck('7707083893') && !innCheck('7707083894') && !innCheck('0000000000') && !innCheck('123'));
+  t('v3.40: день сводки — московский', buildDigest([], { added: 0, updated: 0 }, '2026-12-16T22:30:00.000Z', 'always').includes('17.12.2026'));
+  { const W = Array.from({ length: 30 }, (_, i) => ({ number: 'Д-' + i, links: [{ url: 'https://a--wld.sudrf.ru/x?i=' + i }] })), old = {}, n = {};
+    for (let i = 0; i < 28; i++) { const day = new Date(Date.UTC(2026, 11, 1 + i)).toISOString().slice(0, 10); for (const c of weeklyDue(W, old, day)) { n[c.number] = (n[c.number] || 0) + 1; old[h8(c.links[0].url)] = { ok: day, tried: day }; } }
+    t('v3.41: за четыре недели каждое завершённое дело — ровно четыре раза', Object.keys(n).length === 30 && Object.values(n).every(x => x === 4)); }
   console.log(`коллектор: ${pass}/${pass + fail}`);
   process.exit(fail ? 1 : 0);
 }
@@ -1680,13 +1694,24 @@ function sanitizeLinksPack(pack) {
   return {
     format: 'crm-advokat-links', v: pack.v || pack.version || 1,
     exportedAt: pack.exportedAt || new Date().toISOString(),
-    cases: pack.cases.map(c => ({
+    cases: cleanCases(pack.cases),
+    weekly: cleanCases(Array.isArray(pack.weekly) ? pack.weekly : []).slice(0, 60)
+  };
+}
+function cleanCases(list) {
+  return list.filter(c => c && typeof c === 'object').map(c => ({
       number: String(c.number || ''), uid: String(c.uid || ''), stage: String(c.stage || ''),
       courtNo: String(c.courtNo || ''), courtNoApp: String(c.courtNoApp || ''), courtNoCass: String(c.courtNoCass || ''),
       links: (Array.isArray(c.links) ? c.links : []).map(l => ({
         url: String(l.url || ''), stage: String(l.stage || ''), courtNo: String(l.courtNo || ''), pid: String(l.pid || '').slice(0, 80), cpid: String(l.cpid || '').slice(0, 80), mat: l.mat ? '1' : '' }))
-    })).filter(c => c.links.length)
-  };
+    })).filter(c => c.links.length);
+}
+// v3.41: какие завершённые дела обойти сейчас: удачного обхода не было семь дней. Не удалось — повтор на следующий день; дольше всех ждущие —
+// первыми; за запуск — немного, чтобы не теснить дела в работе. old — { <ссылка>: { ok, tried, items } } из слепка
+function weeklyDue(list, old, dayISO) {
+  const D = x => Date.parse(x + 'T00:00:00Z') / 86400000, w = c => old[h8(c.links[0].url)] || {}, at = c => w(c).tried || w(c).ok || '';
+  return list.filter(c => w(c).tried !== dayISO && !(w(c).ok && D(dayISO) - D(w(c).ok) < 7))
+    .sort((a, b) => at(a).localeCompare(at(b))).slice(0, Math.max(5, Math.ceil(list.length / 7) + 2)).map(c => ({ ...c, wk: true }));
 }
 
 // Разбор события функции: таймер-триггер или HTTP (тело бывает в base64)
@@ -1717,9 +1742,11 @@ const fnResp = (code, obj) => ({ statusCode: code,
   body: JSON.stringify(obj) });
 
 // ── v3.3: Telegram-дайджест ──
+// v3.40 (A30): день сводки — московский: ночной запуск с 00:00 до 03:00 брал вчерашнюю дату UTC
+const mskDay = iso => new Date((iso ? Date.parse(iso) : Date.now()) + 3 * 3600e3).toISOString().slice(0, 10);
 // Текст дайджеста из собранных событий и статуса. Без ФИО: номера дел, суды, даты — то же, что шлёт сама CRM.
 function buildDigest(events, status, nowISO, mode, diff) {
-  const today = (nowISO || new Date().toISOString()).slice(0, 10);
+  const today = mskDay(nowISO);
   const plus = n => { const d = new Date(today + 'T00:00:00Z'); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); };
   const ru = iso => iso ? `${iso.slice(8, 10)}.${iso.slice(5, 7)}` : '';
   const soon = plus(3), recent = plus(-3);
@@ -1778,10 +1805,22 @@ async function cloudCollect(context, reason) {
   let pack = null;
   try { pack = sanitizeLinksPack(JSON.parse(rawLinks)); } catch (e) {}
   if (!pack) return { ok: false, error: 'список дел неверного формата (ожидается выгрузка CRM format=crm-advokat-links)' };
+  // v3.41: слепок читается до сбора: по нему выбираются недельные дела. Не прочитан — недельных не обходим и слепок не перезаписываем
+  let prevState = null, stateBad = false; // v3.4
+  try { const rs = await s3get(STATE_KEY, iam); try { prevState = rs ? JSON.parse(rs) : null; } catch (e) { console.log('слепок испорчен, начинается новый'); } } catch (e) { stateBad = true; console.log('слепок не прочитан: ' + errText(e)); }
+  const dayNow = mskDay(), prevItems = (prevState && prevState.items) || {}, daily = new Set(pack.cases.flatMap(c => c.links.map(l => l.url))), wkOld = {};
+  pack.weekly = pack.weekly.filter(c => !daily.has(c.links[0].url));
+  for (const c of pack.weekly) {
+    const u = h8(c.links[0].url), was = prevState && prevState.weekly && prevState.weekly[u]; if (was) { wkOld[u] = was; continue; }
+    // дело только что перешло из ежедневных: известное о нём — из обычного слепка, иначе прежняя жалоба пришла бы новостью
+    const own = Object.entries(prevItems).filter(([, it]) => it.u === u); if (own.length) wkOld[u] = { ok: mskDay(prevState.at), items: Object.fromEntries(own) };
+  }
+  const due = reason === 'timer' && !stateBad ? weeklyDue(pack.weekly, wkOld, dayNow) : [];
+  pack.cases = pack.cases.concat(due);
   // v3.18: перечень пуст — дел для обхода нет: состояние ok, на сервер ничего не уходит, слепок прежний
   if (!pack.cases.length) {
-    const status = { ok: true, state: 'ok', stateText: 'дел для обхода нет: перечень пуст (все дела сняты с наблюдения)', at: new Date().toISOString(), reason, tookMs: Date.now() - started,
-      collectorVer: COLLECTOR_VER, cases: 0, pages: 0, flowRows: 0, events: 0, sent: 0, added: 0, updated: 0, blocked: 0, kadSkipped: 0, unparsed: 0, failedCount: 0, failed: [], partial: false, changes: 0, changesList: [] };
+    const status = { ok: true, state: 'ok', stateText: pack.weekly.length ? 'сейчас обходить нечего: завершённые дела проверяются раз в неделю' : 'дел для обхода нет: перечень пуст (все дела сняты с наблюдения)', at: new Date().toISOString(), reason, tookMs: Date.now() - started,
+      collectorVer: COLLECTOR_VER, cases: 0, pages: 0, flowRows: 0, events: 0, sent: 0, added: 0, updated: 0, blocked: 0, kadSkipped: 0, unparsed: 0, failedCount: 0, failed: [], partial: false, changes: 0, changesList: [], weekly: pack.weekly.length, weeklyDone: 0 };
     try { await s3put(STATUS_KEY, JSON.stringify(status, null, 1), iam); } catch (e) { console.log('статус не записан в бакет: ' + (e.message || e)); }
     console.log('Сбор: перечень дел пуст — обходить нечего');
     return status;
@@ -1792,8 +1831,15 @@ async function cloudCollect(context, reason) {
   const logf = m => console.log(m);
   logf(`Старт облачного сбора (${reason}, коллектор v${COLLECTOR_VER}): дел ${pack.cases.length}`);
   const { events, stats } = await collectRun(pack, cfg, logf, deadline);
-  let prevState = null; try { const rs = await s3get(STATE_KEY, iam); prevState = rs ? JSON.parse(rs) : null; } catch (e) {} // v3.4
-  const diff = diffEvents(prevState, events, new Date().toISOString().slice(0, 10));
+  // v3.41: у недельных дел свой слепок: иначе каждую неделю известное приходило бы «изменениями». Первый обход — известно всё, кроме жалоб
+  const isWk = e => stats.wk.has(e.externalId), wkNew = {}, wkKeep = {};
+  for (const e of events) if (isWk(e)) { const u = stats.src.get(e.externalId); (wkNew[u] = wkNew[u] || []).push(e); }
+  // страница прочитана без таблицы жалоб (запасной источник) — известные жалобы остаются в слепке
+  const wkCmp = u => Object.fromEntries(Object.entries((wkOld[u] && wkOld[u].items) || {}).filter(([, it]) => it.k === 'complaint'));
+  for (const c of pack.weekly) { const u = h8(c.links[0].url); if (stats.wkOk.has(u)) wkKeep[u] = { ok: dayNow, tried: dayNow, items: { ...wkCmp(u), ...snapshotOf(wkNew[u] || [], '').items } }; else if (stats.wkTried.has(u)) wkKeep[u] = { ...wkOld[u], tried: dayNow }; else if (wkOld[u]) wkKeep[u] = wkOld[u]; }
+  const wkItems = Object.assign({}, ...Object.keys(wkNew).map(u => (wkOld[u] && wkOld[u].items) || snapshotOf(wkNew[u].filter(e => e.eventType !== 'complaint'), '').items));
+  const base = Object.keys(prevItems).length ? prevItems : snapshotOf(events.filter(e => !isWk(e)), '').items; // обычные дела без слепка — как прежде, без «изменений»
+  const diff = diffEvents({ items: { ...base, ...wkItems } }, events, dayNow);
   let res = { sent: 0, added: 0, updated: 0 }, sendErr = '';
   if (events.length) { try { res = await sendEvents(cfg, events); } catch (e) { sendErr = String(e.message || e); } }
   const status = { ok: !sendErr, ...collectState(stats, sendErr), at: new Date().toISOString(), reason, tookMs: Date.now() - started,
@@ -1803,9 +1849,13 @@ async function cloudCollect(context, reason) {
     actTexts: stats.actTexts || 0, actTextErrors: stats.actTextErrors || 0, judgeDays: stats.judgeDays || 0, // v3.29 (мелочь 14)
     failedCount: stats.failed, failed: stats.errors, partial: stats.partial,
     changes: diffCount(diff), changesList: changesText(diff).slice(0, 20), // v3.4
+    weekly: pack.weekly.length, weeklyDone: stats.wkOk.size, // v3.41
     error: sendErr || undefined };
   // v3.16: слепок — только когда события доставлены; иначе недоставленные изменения считались бы уже известными
-  if (!stats.partial && !sendErr) { try { await s3put(STATE_KEY, JSON.stringify(snapshotOf(events, status.at), null, 1), iam); } catch (e) { console.log('слепок не записан в бакет: ' + (e.message || e)); } }
+  // v3.41: сбор неполный — обычная часть прежняя, а пройденные недельные дела отмечаются, иначе их новости пришли бы ещё раз
+  const nextState = stats.partial ? (stats.wkTried.size ? { ...(prevState || { at: status.at, items: {} }) } : null) : snapshotOf(events.filter(e => !isWk(e)), status.at, stats.src);
+  if (nextState) { delete nextState.weekly; if (Object.keys(wkKeep).length) nextState.weekly = wkKeep; }
+  if (nextState && !sendErr && !stateBad) { try { await s3put(STATE_KEY, JSON.stringify(nextState, null, 1), iam); } catch (e) { console.log('слепок не записан в бакет: ' + (e.message || e)); } }
   try { await s3put(STATUS_KEY, JSON.stringify(status, null, 1), iam); }
   catch (e) { console.log('статус не записан в бакет: ' + (e.message || e)); }
   if (sendErr) console.log('✗ Отправка на /bridge не удалась: ' + sendErr);
@@ -2040,6 +2090,65 @@ async function courtFeePoll(context, deadline) {
   } catch (e) { console.log('опрос реквизитов госпошлины не выполнен: ' + errText(e)); }
   return out;
 }
+// v3.40 (O-319, п. 4): ЕГРЮЛ / ЕГРИП — открытый сервис ФНС. Наружу уходит только ИНН; ответ отдаётся программе и нигде не сохраняется.
+// Порядок запросов — как у страницы сервиса: поиск → ожидание → строка с ключом → заказ выписки → ожидание → файл. Поле captchaRequired относится
+// к следующему запросу; отказ с кодом — в ERRORS.captchaSearch / captchaVyp: код с картинки не обходится, программа предлагает открыть сайт.
+const EG_BASE = 'https://egrul.nalog.ru/', EG_PDF_MAX = 2500000, EG_TURN_MS = Math.min(3000, Number(ENV.EG_TURN_MS) || 1000);
+const EG_CAPTCHA = 'ФНС просит ввести код с картинки — повторите позже или откройте сайт ФНС';
+// контрольные числа ИНН (10 цифр — организация, 12 — ИП)
+function innCheck(v) {
+  const s = String(v || ''); if (!/^(\d{10}|\d{12})$/.test(s) || /^0+$/.test(s)) return false;
+  const n = k => k.reduce((a, x, i) => a + x * Number(s[i]), 0) % 11 % 10, A = [2, 4, 10, 3, 5, 9, 4, 6, 8], B = [7, 2, 4, 10, 3, 5, 9, 4, 6, 8], C = [3, 7, 2, 4, 10, 3, 5, 9, 4, 6, 8];
+  return s.length === 10 ? n(A) === Number(s[9]) : n(B) === Number(s[10]) && n(C) === Number(s[11]);
+}
+async function egGet(path, left, opt) {
+  const ms = Math.min(20000, left()); if (ms < 500) throw new Error('сервис ФНС не успел ответить');
+  const ctrl = new AbortController(), timer = setTimeout(() => ctrl.abort(), ms);
+  try {
+    const r = await fetch(EG_BASE + path, { ...(opt || {}), headers: { 'User-Agent': 'Mozilla/5.0 (compatible; collector)', Accept: 'application/json, */*', 'X-Requested-With': 'XMLHttpRequest', Referer: EG_BASE + 'index.html', ...((opt || {}).headers || {}) }, signal: ctrl.signal });
+    return { status: r.status, ok: r.ok, type: r.headers.get('content-type') || '', buf: Buffer.from(await r.arrayBuffer()) };
+  } catch (e) { throw ctrl.signal.aborted ? new Error('сервис ФНС не ответил вовремя') : new Error('нет связи с сервисом ФНС: ' + errText(e)); }
+  finally { clearTimeout(timer); }
+}
+const egErr = j => j && j.ERRORS ? (j.ERRORS.captchaSearch || j.ERRORS.captchaVyp ? EG_CAPTCHA : 'ФНС: ' + String([].concat(...Object.values(j.ERRORS))[0] || 'запрос не принят').slice(0, 160)) : '';
+async function egJson(path, left, opt) {
+  const r = await egGet(path, left, opt), j = jsonOf(r.buf.toString('utf8')), bad = egErr(j); if (bad) throw new Error(bad);
+  if (!r.ok || !j) throw new Error('сервис ФНС ответил не так, как ожидалось (HTTP ' + r.status + ')'); return j;
+}
+const egDate = v => { const m = /^(\d{2})\.(\d{2})\.(\d{4})$/.exec(String(v || '').trim()); return m ? `${m[3]}-${m[2]}-${m[1]}` : ''; };
+const egTxt = (v, n) => String(v == null ? '' : v).replace(/\s+/g, ' ').trim().slice(0, n || 300);
+// строка ответа → запись; end — дата прекращения деятельности, void — дата признания регистрации недействительной
+function egRow(r) {
+  return { type: r.k === 'fl' ? 'ip' : 'org', name: egTxt(r.n), short: egTxt(r.c), inn: egTxt(r.i, 12), ogrn: egTxt(r.o, 15), kpp: egTxt(r.p, 9), reg: egDate(r.r), end: egDate(r.e), void: egDate(r.v), head: egTxt(r.g), region: egTxt(r.rn, 120) };
+}
+async function egrul(body) {
+  const inn = String((body && body.inn) || '').replace(/\D/g, ''), till = Date.now() + 45000, left = () => till - Date.now(), bad = error => ({ ok: false, error, ver: COLLECTOR_VER });
+  if (!innCheck(inn)) return bad('ИНН указан с ошибкой: 10 цифр у организации, 12 — у ИП');
+  let rows;
+  try {
+    const q = await egJson('', left, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' }, body: new URLSearchParams({ vyp3CaptchaToken: '', page: '', query: inn, region: '', PreventChromeAutocomplete: '' }).toString() });
+    if (!q.t) throw new Error('сервис ФНС не принял запрос');
+    let j; do { await sleep(EG_TURN_MS); j = await egJson('search-result/' + encodeURIComponent(q.t) + '?r=' + Date.now(), left); } while (j.status === 'wait');
+    if (!Array.isArray(j.rows) || /err|fail/i.test(String(j.status || ''))) throw new Error('сервис ФНС ответил не так, как ожидалось'); rows = j.rows;
+  } catch (e) { return bad(errText(e)); }
+  // дата прекращения в незнакомом виде или записи не о том, кого спрашивали, — «не разобрано», а не «действует» и не «не найдено»
+  const odd = v => !!String(v == null ? '' : v).trim() && !egDate(v);
+  // ответ — о том, кого спрашивали; у одного ИНН записей может быть несколько (ИП регистрировался заново) — первой действующая, затем новая
+  const on = r => !egDate(r.e) && !egDate(r.v), mine = rows.filter(r => r && String(r.i || '') === inn && r.k === (inn.length === 12 ? 'fl' : 'ul')).sort((a, b) => on(b) - on(a) || egDate(b.r).localeCompare(egDate(a.r)));
+  if ((rows.length && !mine.length) || mine.some(r => odd(r.e) || odd(r.v))) return bad('ответ ФНС не разобран — откройте сайт ФНС');
+  const at = new Date().toISOString(); if (!mine.length) return { ok: true, found: 0, rec: null, at, ver: COLLECTOR_VER };
+  const out = { ok: true, found: mine.length, rec: egRow(mine[0]), at, ver: COLLECTOR_VER }; if (!body.pdf) return out;
+  // сведения уже есть: сбой выписки их не отменяет
+  try {
+    const t = encodeURIComponent(mine[0].t || ''); if (!t) throw new Error('ФНС не дала ссылку на выписку'); await egJson('vyp-request/' + t + '?r=', left);
+    let st; do { await sleep(EG_TURN_MS); st = await egJson('vyp-status/' + t + '?r=' + Date.now(), left); } while (st.status === 'wait');
+    if (st.status !== 'ready') throw new Error('ФНС не подготовила выписку — повторите запрос');
+    const f = await egGet('vyp-download/' + t, left); if (!f.ok || f.buf.subarray(0, 5).toString('latin1') !== '%PDF-') throw new Error('ФНС не отдала файл выписки (HTTP ' + f.status + ')');
+    if (f.buf.length > EG_PDF_MAX) throw new Error('выписка больше 2,5 МБ и через облако не проходит — возьмите её на сайте ФНС');
+    out.pdf = f.buf.toString('base64');
+  } catch (e) { out.pdfError = errText(e); }
+  return out;
+}
 // v3.15: проверка доставки на личный сервер. Возвращает только несекретное: адрес сервера, длину кода, были ли пробелы по краям,
 // совпадает ли код с кодом программы (программа присылает SHA-256 своего кода в body.hash), и ответ сервера на ping.
 async function bridgeCheck(body) {
@@ -2086,7 +2195,7 @@ export async function handler(event, context) {
         if (!clean) return fnResp(400, { ok: false, error: 'ожидается выгрузка CRM (format=crm-advokat-links) с делами и ссылками' });
         const iam = await iamToken(context);
         await s3put(LINKS_KEY, JSON.stringify(clean, null, 1), iam);
-        return fnResp(200, { ok: true, cases: clean.cases.length, savedAt: new Date().toISOString() });
+        return fnResp(200, { ok: true, cases: clean.cases.length, weekly: clean.weekly.length, savedAt: new Date().toISOString() });
       }
       if (d.action === 'collect') return fnResp(200, await cloudCollect(context, 'manual'));
       if (d.action === 'collectone') return fnResp(200, await collectOne(d.body)); // v3.7
@@ -2098,6 +2207,8 @@ export async function handler(event, context) {
       if (d.action === 'courtinfo') return fnResp(200, await courtInfo(d.body, context));
       // v3.34 (O-276): реквизиты госпошлины
       if (d.action === 'courtfee') return fnResp(200, await courtFee(d.body, context));
+      // v3.40 (O-319, п. 4): ЕГРЮЛ / ЕГРИП по ИНН
+      if (d.action === 'egrul') return fnResp(200, await egrul(d.body));
       return fnResp(400, { ok: false, error: 'unknown_action' });
     }
     const began = Date.now(), done = await cloudCollect(context, 'timer');
