@@ -24,6 +24,8 @@
 //
 //  Требуется Node.js 18+ (https://nodejs.org, версия LTS). Зависимостей нет.
 //
+//  v3.43: список не пройден — следующий запуск таймера (до 3 часов) или программа продолжают с непройденных, итоги складываются; сайт, который не отвечает, не съедает время других судов;
+//         время обхода — по остатку времени функции; stale — дела, которые не читаются дольше суток.
 //  v3.42: порядок обхода — с давно не проверенных ссылок; не хватило времени — следующий запуск начинает с непройденных (O-343).
 //  v3.41: поле weekly перечня — завершённые дела, которые обходятся раз в неделю по таймеру, ради кассационной жалобы (O-319, А2).
 //  v3.40: действие egrul — ЕГРЮЛ / ЕГРИП по ИНН и выписка PDF (egrul.nalog.ru) по запросу программы (O-319, п. 4); день сводки — по Москве.
@@ -111,7 +113,7 @@ import dns from 'node:dns';
 import tls from 'node:tls';
 import crypto from 'node:crypto';
 
-const COLLECTOR_VER = '3.42';
+const COLLECTOR_VER = '3.43';
 // v3.27 (аудит сборки 188, R6): сетевые послабления (самоподписанные и просроченные сертификаты, устаревший TLS у многих *.sudrf.ru) —
 // ТОЛЬКО у запросов к сайтам судов ГАС «Правосудие» и только через отдельный транспорт (courtDispatcher). Процесс целиком их больше не
 // получает: личный сервер (с кодом), хранилище (с IAM-токеном), Telegram, API Assist, СУДиДЕЛО и загрузка обновлений проверяют сертификаты.
@@ -989,8 +991,10 @@ async function sendEvents(cfg, events) {
 // ── ядро сбора (общее для компьютера и облачной функции) ─────────────
 // deadlineMs — мягкий бюджет времени: 0 = без лимита; при исчерпании сбор
 // останавливается, отправляется собранное, статус помечается partial.
-const seenKey = (c, l) => h8(String(c.number || '') + '|' + l.url);
+const seenKey = (c, l) => h8(String(c.number || '') + '|' + l.url + (l.pid ? '|' + l.pid : ''));
 const NEAR_DAYS = 3;
+// v3.43: столько неудач подряд у одного сайта — и его остальные ссылки откладываются до следующего запуска
+const DEAD_MAX = 3;
 async function collectRun(pack, cfg, logf, deadlineMs) {
   const delay = Number(cfg.delayMs) || 2500;
   const sinceDays = Number(cfg.sinceDays) || 45;
@@ -1002,7 +1006,8 @@ async function collectRun(pack, cfg, logf, deadlineMs) {
   const groups = new Map();
   const sd = sdCfg(cfg); const sdCache = {}; stats.kadViaSudodelo = 0; stats.kadCreated = 0; // v3.5
   for (const c of pack.cases) for (const l of (c.links || [])) {
-    const kind = hostKind(l.url);
+    if (pack.done && pack.done(c, l)) continue;
+    const kind = hostKind(l.url); if (kind === 'bad' && pack.done) continue;
     if (kind === 'bad') { stats.failed++; stats.errors.push({ number: c.number, stage: l.stage, err: 'некорректная ссылка' }); logf(`✗ ${c.number}: некорректная ссылка (${l.stage})`); continue; }
     if (kind === 'kad') {
       if (!sd) { stats.kadSkipped++; logf(`— ${c.number}: КАД Арбитр пропущен (антибот) — подключите API СУДиДЕЛО (SUDODELO_API_KEY) или «Электронный страж»: ${l.url}`); continue; }
@@ -1013,19 +1018,22 @@ async function collectRun(pack, cfg, logf, deadlineMs) {
   // v3.42: pack.order(c, l) — место ссылки в очереди (меньше — раньше); без него порядок прежний. Сортировка устойчивая
   const rankOf = t => pack.order ? pack.order(t.c, t.l) : '';
   const queue = [...groups.values()].map(list => ({ busy: false, list: list.map(t => ({ ...t, r: rankOf(t) })).sort((a, b) => a.r < b.r ? -1 : a.r > b.r ? 1 : 0) }));
-  stats.tried = new Map(); stats.read = new Set(); stats.left = 0;
+  stats.tried = new Map(); stats.read = new Set(); stats.left = 0; stats.off = 0; stats.offHosts = []; stats.why = new Map();
+  // v3.43: счёт неудач сайта продолжается с прежней части цепочки: молчавший остаётся отложенным
+  stats.dead = {};
+  const setOff = (g, host) => { stats.off += g.list.length; stats.offHosts.push({ host, n: g.list.length }); for (const x of g.list) stats.why.set(seenKey(x.c, x.l), 'сайт суда ' + host + ' не отвечает'); g.list = []; };
+  for (const g of queue) { const host = hostOf(g.list[0].l.url); g.dead = stats.dead[host] = Number(pack.dead && pack.dead[host]) || 0; if (g.dead >= DEAD_MAX) setOff(g, host); }
   // v3.37 (Су5): номер суда, который стоит у разных дел программы (одинаковые номера в разных судах), — ключи их событий различаются
   const noOwners = new Map();
   const own = (map, c) => { for (const l of (c.links || [])) { const k = normCaseNo(l.courtNo || c.courtNo || ''); if (k) (map.get(k) || map.set(k, new Set()).get(k)).add(String(c.number || '')); } };
   // v3.41: недельное дело обходится не каждый день — считать его у остальных нельзя: их ключи менялись бы от дня к дню
   for (const c of pack.cases) if (!c.wk) own(noOwners, c);
   const wkOwners = new Map(); for (const c of pack.weekly || []) own(wkOwners, c); stats.wk = new Set(); stats.src = new Map(); stats.wkTried = new Set(); stats.wkOk = new Set();
-  async function one({ c, l, sd: viaSd }) {
+  async function one({ c, l, sd: viaSd }, quick) {
     const noK = normCaseNo(l.courtNo || c.courtNo || '');
     const dupNo = (c.wk ? new Set([String(c.number || ''), ...(noOwners.get(noK) || []), ...(wkOwners.get(noK) || [])]) : noOwners.get(noK) || new Set()).size > 1;
     const colKey = id => dupNo && !/^jd\|/.test(id) ? id + '|n:' + h8(String(c.number || '')) : id;
     const mk = e => { if (e) e.externalId = colKey(String(e.externalId)); const m = pidMark(e, l.pid, l.cpid); if (e) { stats.src.set(e.externalId, h8(l.url)); if (c.wk) stats.wk.add(e.externalId); } return m; };
-    if (c.wk) stats.wkTried.add(h8(l.url));
     if (viaSd) { // v3.5: КАД через СУДиДЕЛО
       try {
         const r = await sdCollectLink(sd, c, l, cfg, logf, sdCache);
@@ -1048,7 +1056,7 @@ async function collectRun(pack, cfg, logf, deadlineMs) {
       // v3.20: жалобы — событиями complaint
       const cmpEv = buildComplaintEvents(cmpP || [], ctx); for (const e of cmpEv) { mk(e); byId.set(e.externalId, e); } stats.complaints = (stats.complaints || 0) + cmpEv.length;
       const empty = !page.hearings.length && !page.acts.length && !flow.length && !cmpEv.length;
-      if (empty) { stats.unparsed++; logf(`· ${c.number} (${l.stage}${via ? ', ' + via : ''}): таблицы не распознаны — откройте страницу глазами`); }
+      if (empty) { stats.unparsed++; stats.why.set(seenKey(c, l), 'страница открылась, но таблиц дела на ней не видно'); logf(`· ${c.number} (${l.stage}${via ? ', ' + via : ''}): таблицы не распознаны — откройте страницу глазами`); }
       else logf(`✓ ${c.number} (${l.stage}${via ? ', ' + via : ''}): заседаний ${page.hearings.length}, актов ${page.acts.length}, движение ${flow.length}${cmpEv.length ? ', жалоб ' + cmpEv.length : ''}${uidOnPage ? ', УИД ✓' : ''}`);
       // v3.37 (Су3): страница прочитана и таблица заседаний на ней узнана (хоть одна строка) — список будущих заседаний ссылки;
       // без узнанной таблицы список не уходит: пустой список снял бы с календаря все даты дела
@@ -1090,13 +1098,15 @@ async function collectRun(pack, cfg, logf, deadlineMs) {
       try { const m = aaToPage(await aaFetchCase(l.url, cfg.timeoutMs)); stats.apiAssist = (stats.apiAssist || 0) + 1; if (why) logf(`   ${why} — карточка через API Assist`); apply(m.page, m.flow, m.card, m.card.uid || c.uid || '', 'API Assist'); return true; }
       catch (e) { stats.apiAssistErrors = (stats.apiAssistErrors || 0) + 1; logf(`   API Assist: ${errText(e)}`); return false; }
     };
+    let got = false;
     try {
       if (AA.mode === 'primary' && await tryAA('')) return;
-      const r = await fetchPageRetry(l.url, cfg.timeoutMs, logf, Math.max(2000, delay));
-      stats.pages++; let pm = null;
+      // v3.43: сайт уже не ответил в этом запуске — без повтора: одна мёртвая ссылка с повторами занимает больше полутора минут
+      const r = quick ? await fetchPageSmart(l.url, cfg.timeoutMs, logf) : await fetchPageRetry(l.url, cfg.timeoutMs, logf, Math.max(2000, delay));
+      got = true; stats.pages++; let pm = null;
       if (r.status >= 400 || pageBlocked(r.text)) {
         if (AA.mode !== 'primary' && await tryAA(`сайт суда не отдал страницу (HTTP ${r.status})`)) return;
-        stats.blocked++; logf(`⚠ ${c.number} (${l.stage}): сайт суда не отдал страницу (HTTP ${r.status}${pageBlocked(r.text) ? ', похоже на капчу/блокировку' : ''}) — проверьте вручную`);
+        stats.blocked++; stats.why.set(seenKey(c, l), 'сайт суда не отдал страницу (HTTP ' + r.status + (pageBlocked(r.text) ? ', похоже на проверку браузера' : '') + ')'); logf(`⚠ ${c.number} (${l.stage}): сайт суда не отдал страницу (HTTP ${r.status}${pageBlocked(r.text) ? ', похоже на капчу/блокировку' : ''}) — проверьте вручную`);
       } else if (!(pm = pageMatchesCase(r.text, l, c)).ok) { // v3.6: страница не про это дело; v3.20: дело узнаётся и по УИД, и по любому его номеру
         // v3.17: названо, какой номер на странице; номеров дел на странице нет вовсе — это нераспознанная страница, а не «другое дело»
         const found = pm.found;
@@ -1116,22 +1126,41 @@ async function collectRun(pack, cfg, logf, deadlineMs) {
       if (await tryAA(`сайт суда: ${errText(e)}`)) return;
       stats.failed++; stats.errors.push({ number: c.number, stage: l.stage, err: errText(e) });
       logf(`✗ ${c.number} (${l.stage}): ${errText(e)}`);
+      return got || (e && e.final) ? '' : 'net';
     }
   }
+  // v3.43: stopped — время вышло и отсрочка тоже: начатые страницы не дожидаемся, иначе облако оборвёт запуск и не доставится ничего
+  let stopped = false; const flying = new Set();
   async function worker() {
     for (;;) {
+      if (stopped) return;
       let g = null; for (const x of queue) if (!x.busy && x.list.length && (!g || x.list[0].r < g.list[0].r)) g = x;
       if (!g) return;
       if (deadlineMs && Date.now() > deadlineMs) { if (!stats.partial) { stats.partial = true; logf('⏱ Время запуска исчерпано — сбор остановлен, следующий запуск начнёт с непройденных ссылок'); } return; }
-      const task = g.list.shift(); g.busy = true;
-      try { await one(task); stats.tried.set(seenKey(task.c, task.l), new Date().toISOString()); await sleep(delay); } finally { g.busy = false; }
+      const task = g.list.shift(); g.busy = true; flying.add(task);
+      try {
+        const res = await one(task, g.dead > 0); if (stopped) return;
+        stats.tried.set(seenKey(task.c, task.l), new Date().toISOString()); flying.delete(task);
+        if (task.c.wk && ![...flying].some(x => x.c === task.c) && !queue.some(x => x.list.some(y => y.c === task.c))) stats.wkTried.add(h8(task.c.links[0].url));
+        g.dead = stats.dead[hostOf(task.l.url)] = res === 'net' ? (g.dead || 0) + 1 : 0;
+        if (g.dead >= DEAD_MAX && g.list.length) {
+          const host = hostOf(task.l.url); logf(`⏸ ${host}: сайт не отвечает — отложено ссылок: ${g.list.length}`); setOff(g, host);
+        }
+        await sleep(delay);
+      } finally { g.busy = false; flying.delete(task); }
     }
   }
-  await Promise.all(Array.from({ length: Math.min(parallel, queue.length || 1) }, () => worker()));
-  stats.left = queue.reduce((n, x) => n + x.list.length, 0);
+  const work = Promise.all(Array.from({ length: Math.min(parallel, queue.length || 1) }, () => worker()));
+  let hard = null;
+  if (deadlineMs) await Promise.race([work, new Promise(r => { hard = setTimeout(r, Math.max(0, deadlineMs + (Number(cfg.graceMs) || 40000) - Date.now())); })]); else await work;
+  clearTimeout(hard); stopped = true; if (flying.size && !stats.partial) stats.partial = true;
+  stats.left = queue.reduce((n, x) => n + x.list.length, 0) + flying.size;
+  for (const e of stats.errors) for (const c of pack.cases) if (String(c.number) === String(e.number)) for (const l of c.links) if (l.stage === e.stage) stats.why.set(seenKey(c, l), e.err);
   stats.errors = stats.errors.slice(0, 20);
   if (aaEnabled()) logf(`API Assist (${AA.mode}): запросов ${AA.used}, ошибок ${AA.errors}${AA.lastError ? ' (последняя: ' + AA.lastError + ')' : ''}`); // v3.13
-  return { events: [...byId.values()], stats };
+  // v3.43: копия — страница, ответившая уже после остановки, итог запуска не меняет
+  const fix = v => v instanceof Map ? new Map(v) : v instanceof Set ? new Set(v) : Array.isArray(v) ? v.slice() : v;
+  return { events: [...byId.values()], stats: Object.fromEntries(Object.entries(stats).map(([k, v]) => [k, fix(v)])) };
 }
 
 
@@ -1659,7 +1688,7 @@ function fnCfg() {
   return { bridge: String(ENV.BRIDGE_URL || '').trim(), secret: String(ENV.BRIDGE_SECRET || '').trim(), // v3.15: без пробелов и переносов строк
 
     delayMs: Number(ENV.DELAY_MS) || 1500, sinceDays: Number(ENV.SINCE_DAYS) || 45,
-    timeoutMs: Number(ENV.TIMEOUT_MS) || 25000, parallel: Number(ENV.PARALLEL) || 3,
+    timeoutMs: Number(ENV.TIMEOUT_MS) || 25000, parallel: !Number(ENV.PARALLEL) || Number(ENV.PARALLEL) === 3 ? 5 : Number(ENV.PARALLEL),
     sudodeloApiKey: ENV.SUDODELO_API_KEY || '', sudodeloApiUrl: ENV.SUDODELO_API_URL || '', sudodeloAutocreate: ENV.SUDODELO_AUTOCREATE }; // v3.5
 }
 async function iamToken(context) {
@@ -1803,9 +1832,19 @@ async function tgSend(text) {
   if (!j || !j.ok) throw new Error('Telegram: ' + (j && j.description ? j.description : 'HTTP ' + r.status));
 }
 
-async function cloudCollect(context, reason) {
+const fnLeft = context => { try { const n = Number(context.getRemainingTimeInMillis()); return n > 0 ? n : Infinity; } catch (e) { return Infinity; } };
+// v3.43: сбор частями. Начатый не позже CHAIN_MS назад и не законченный сбор продолжается: ссылки, пройденные с его начала, не повторяются.
+// Функция сама себя не вызывает: когда вызвавший отключается, Облако прерывает запуск (проверено 17.12.2026)
+const CHAIN_MS = 3 * 3600000;
+async function chainOf(iam) {
+  try { const x = JSON.parse(await s3get(STATUS_KEY, iam) || 'null'), age = x && x.chain ? Date.now() - Date.parse(x.chain) : NaN; return x && x.ok && !x.noState && age >= 0 && age < CHAIN_MS ? x : null; }
+  catch (e) { console.log('прежний статус не прочитан: ' + errText(e)); return null; }
+}
+async function cloudCollect(context, reason, opt) {
   const started = Date.now();
   const iam = await iamToken(context);
+  // таймер продолжает только сбор, начатый таймером; программа (cont) — любой незаконченный
+  let part = await chainOf(iam); if (part && !(reason === 'timer' ? part.auto : opt && opt.cont)) part = null;
   const rawLinks = await s3get(LINKS_KEY, iam);
   if (!rawLinks) return { ok: false, error: 'нет списка дел: пришлите его действием linksput или положите файл ' + LINKS_KEY + ' в бакет' };
   let pack = null;
@@ -1821,7 +1860,15 @@ async function cloudCollect(context, reason) {
     // дело только что перешло из ежедневных: известное о нём — из обычного слепка, иначе прежняя жалоба пришла бы новостью
     const own = Object.entries(prevItems).filter(([, it]) => it.u === u); if (own.length) wkOld[u] = { ok: mskDay(prevState.at), items: Object.fromEntries(own) };
   }
-  const due = reason === 'timer' && !stateBad ? weeklyDue(pack.weekly, wkOld, dayNow) : [];
+  if (part && !(prevState && prevState.run === part.at)) part = null;
+  if (part && !(part.left > 0)) {
+    const seen0 = prevState.seen || {}, off = new Set((part.offHosts || []).map(x => x.host)), noSd = !sdCfg(fnCfg());
+    const fresh = pack.cases.some(c => c.links.some(l => { const kind = hostKind(l.url); return kind !== 'bad' && !(kind === 'kad' && noSd) && !off.has(hostOf(l.url)) && !seen0[seenKey(c, l)]; }));
+    if (!fresh) { console.log('Список уже пройден: сбор от ' + part.chain); return part; }
+  }
+  const since = part ? part.chain : '', daily0 = pack.cases.length;
+  // недельные дела: вся цепочка обходит столько, сколько отобрал её первый запуск
+  const due = (reason === 'timer' || part && part.auto) && !stateBad ? weeklyDue(pack.weekly, wkOld, dayNow).slice(0, part ? Math.max(0, (Number(part.wkPlan) || 0) - (Number(part.wkTried) || 0)) : 60) : [];
   pack.cases = pack.cases.concat(due);
   // v3.18: перечень пуст — дел для обхода нет: состояние ok, на сервер ничего не уходит, слепок прежний
   if (!pack.cases.length) {
@@ -1833,7 +1880,9 @@ async function cloudCollect(context, reason) {
   }
   const cfg = fnCfg();
   if (!cfg.bridge || !cfg.secret) return { ok: false, error: 'не заданы BRIDGE_URL / BRIDGE_SECRET в переменных функции' };
-  const deadline = started + (Number(ENV.BUDGET_MS) || 480000);
+  // v3.43: сколько осталось у самой функции (таймаут в Облаке бывает и меньше 10 минут) — с запасом на отправку событий и запись состояния
+  const rest = fnLeft(context), deadline = started + Math.min(Number(opt && opt.budgetMs) || Number(ENV.BUDGET_MS) || 480000, Math.max(rest * 0.5, rest - 90000));
+  cfg.graceMs = Math.max(1, Math.min(40000, rest * 0.2));
   const logf = m => console.log(m);
   logf(`Старт облачного сбора (${reason}, коллектор v${COLLECTOR_VER}): дел ${pack.cases.length}`);
   // v3.42: seen — когда ссылку обходили в последний раз. Заседание в ближайшие NEAR_DAYS дня — первыми, но раз в день: иначе при нехватке
@@ -1841,13 +1890,21 @@ async function cloudCollect(context, reason) {
   const seenOld = (prevState && prevState.seen) || {}, near = new Set(), nearTo = new Date(Date.parse(dayNow + 'T00:00:00Z') + NEAR_DAYS * 86400000).toISOString().slice(0, 10);
   for (const it of Object.values(prevItems)) if (it.k === 'hearing' && it.u && it.d >= dayNow && it.d <= nearTo) near.add(it.u);
   pack.order = (c, l) => { const u = h8(l.url), at = c.wk ? (wkOld[u] && wkOld[u].tried) || '' : seenOld[seenKey(c, l)] || ''; return (near.has(u) && (!at || mskDay(at) !== dayNow) ? '0' : '1') + at; };
-  const { events, stats } = await collectRun(pack, cfg, logf, deadline);
+  // v3.43: продолжение — без ссылок, пройденных с начала цепочки: иначе обход шёл бы по кругу
+  if (since) pack.done = (c, l) => (c.wk ? '' : seenOld[seenKey(c, l)] || '') >= since;
+  // прежние части этой же цепочки: их итоги складываются с нынешними — иначе последняя часть выдала бы частичный сбор за полный
+  if (part) pack.dead = part.dead;
+  const { events, stats } = await collectRun(pack, cfg, logf, deadline), P = k => (part && Number(part[k])) || 0, ownFailed = stats.failed;
+  if (part) {
+    for (const [k, f] of [['pages', 'pages'], ['flowRows', 'flowRows'], ['blocked', 'blocked'], ['unparsed', 'unparsed'], ['failed', 'failedCount'], ['linkMismatch', 'linkMismatch'], ['kadViaSudodelo', 'kadViaSudodelo'], ['kadCreated', 'kadCreated'], ['actTexts', 'actTexts'], ['actTextErrors', 'actTextErrors'], ['judgeDays', 'judgeDays']]) stats[k] = (Number(stats[k]) || 0) + P(f);
+    stats.errors = (part.failed || []).concat(stats.errors).slice(0, 20); stats.cases = daily0 + due.length + P('wkTried');
+  }
   // v3.41: у недельных дел свой слепок: иначе каждую неделю известное приходило бы «изменениями». Первый обход — известно всё, кроме жалоб
   const isWk = e => stats.wk.has(e.externalId), wkNew = {}, wkKeep = {};
   for (const e of events) if (isWk(e)) { const u = stats.src.get(e.externalId); (wkNew[u] = wkNew[u] || []).push(e); }
   // страница прочитана без таблицы жалоб (запасной источник) — известные жалобы остаются в слепке
   const wkCmp = u => Object.fromEntries(Object.entries((wkOld[u] && wkOld[u].items) || {}).filter(([, it]) => it.k === 'complaint'));
-  for (const c of pack.weekly) { const u = h8(c.links[0].url); if (stats.wkOk.has(u)) wkKeep[u] = { ok: dayNow, tried: dayNow, items: { ...wkCmp(u), ...snapshotOf(wkNew[u] || [], '').items } }; else if (stats.wkTried.has(u)) wkKeep[u] = { ...wkOld[u], tried: dayNow }; else if (wkOld[u]) wkKeep[u] = wkOld[u]; }
+  for (const c of pack.weekly) { const u = h8(c.links[0].url); if (stats.wkOk.has(u) && !stats.wkTried.has(u)) wkKeep[u] = { ...wkOld[u], items: { ...wkCmp(u), ...snapshotOf(wkNew[u] || [], '').items } }; else if (stats.wkOk.has(u)) wkKeep[u] = { ok: dayNow, tried: dayNow, items: { ...wkCmp(u), ...snapshotOf(wkNew[u] || [], '').items } }; else if (stats.wkTried.has(u)) wkKeep[u] = { ...wkOld[u], tried: dayNow }; else if (wkOld[u]) wkKeep[u] = wkOld[u]; }
   const wkItems = Object.assign({}, ...Object.keys(wkNew).map(u => (wkOld[u] && wkOld[u].items) || snapshotOf(wkNew[u].filter(e => e.eventType !== 'complaint'), '').items));
   const curItems = snapshotOf(events.filter(e => !isWk(e)), '', stats.src).items;
   // v3.42: первый сбор неполный — ссылки, до которых он не дошёл (pending), при первом обходе новостей не дают, как и весь первый сбор
@@ -1857,17 +1914,17 @@ async function cloudCollect(context, reason) {
   // Одна ссылка у двух дел считается прочитанной, когда прочитана у обоих
   const tasks = pack.cases.flatMap(c => c.wk ? [] : c.links.map(l => ({ u: h8(l.url), k: seenKey(c, l) }))), missU = new Set(tasks.filter(x => !stats.read.has(x.k)).map(x => x.u));
   const skipped = it => !!it.u && missU.has(it.u);
-  const diff = diffEvents({ items: { ...Object.fromEntries(Object.entries(base).filter(([id, it]) => !skipped(it) || curItems[id])), ...wkItems } }, events, dayNow);
+  const diff = diffEvents({ items: { ...(Object.keys(prevItems).length ? { '-': { k: '' } } : {}), ...Object.fromEntries(Object.entries(base).filter(([id, it]) => !skipped(it) || curItems[id])), ...wkItems } }, events, dayNow);
   let res = { sent: 0, added: 0, updated: 0 }, sendErr = '';
   if (events.length) { try { res = await sendEvents(cfg, events); } catch (e) { sendErr = String(e.message || e); } }
-  const status = { ok: !sendErr, ...collectState(stats, sendErr), at: new Date().toISOString(), reason, tookMs: Date.now() - started,
+  const status = { ok: !sendErr, ...collectState(stats, sendErr), at: new Date().toISOString(), reason, tookMs: Date.now() - started + P('tookMs'), chain: since || new Date(started).toISOString(), auto: reason === 'timer' || !!(part && part.auto),
     collectorVer: COLLECTOR_VER, cases: stats.cases, pages: stats.pages, flowRows: stats.flowRows,
-    events: events.length, sent: res.sent, added: res.added, updated: res.updated,
+    events: events.length + P('events'), sent: (res.sent || 0) + P('sent'), added: (res.added || 0) + P('added'), updated: (res.updated || 0) + P('updated'),
     blocked: stats.blocked, kadSkipped: stats.kadSkipped, kadViaSudodelo: stats.kadViaSudodelo || 0, kadCreated: stats.kadCreated || 0, linkMismatch: stats.linkMismatch || 0, unparsed: stats.unparsed,
     actTexts: stats.actTexts || 0, actTextErrors: stats.actTextErrors || 0, judgeDays: stats.judgeDays || 0, // v3.29 (мелочь 14)
-    failedCount: stats.failed, failed: stats.errors, partial: stats.partial, left: stats.left, // v3.42: left — непройденных ссылок
-    changes: diffCount(diff), changesList: changesText(diff).slice(0, 20), // v3.4
-    weekly: pack.weekly.length, weeklyDone: stats.wkOk.size, // v3.41
+    failedCount: stats.failed, failed: stats.errors, partial: stats.partial, left: stats.left, off: stats.off, offHosts: stats.offHosts.slice(0, 20), dead: Object.fromEntries(Object.entries(stats.dead).filter(([, n]) => n > 0)), staleCount: 0, stale: [], // v3.42: left — непройденных ссылок; v3.43: off — отложено из-за сайта
+    changes: diffCount(diff) + P('changes'), changesList: ((part && part.changesList) || []).concat(changesText(diff)).slice(0, 20), // v3.4
+    weekly: pack.weekly.length, weeklyDone: stats.wkOk.size + P('weeklyDone'), wkPlan: part ? Number(part.wkPlan) || 0 : due.length, wkTried: stats.wkTried.size + P('wkTried'), // v3.41
     error: sendErr || undefined };
   // v3.16: слепок — только когда события доставлены; иначе недоставленные изменения считались бы уже известными
   // v3.41: сбор неполный — обычная часть прежняя, а пройденные недельные дела отмечаются, иначе их новости пришли бы ещё раз
@@ -1876,14 +1933,25 @@ async function cloudCollect(context, reason) {
   nextState.items = { ...Object.fromEntries(Object.entries(prevItems).filter(([, it]) => it.u ? skipped(it) : stats.partial)), ...nextState.items };
   if (Object.keys(wkKeep).length) nextState.weekly = wkKeep;
   nextState.seen = {}; for (const x of tasks) { const at = stats.tried.get(x.k) || seenOld[x.k]; if (at) nextState.seen[x.k] = at; }
+  // v3.43: wait — с какого времени ссылка не читается и почему; удачное чтение запись снимает. stale — дольше суток
+  const waitOld = (prevState && prevState.wait) || {}, wait = {}, stale = [], noKad = !sdCfg(cfg);
+  for (const c of pack.cases) if (!c.wk) for (const l of c.links) {
+    const k = seenKey(c, l); if (stats.read.has(k) || wait[k] || (noKad && hostKind(l.url) === 'kad')) continue;
+    const was = waitOld[k] || {};
+    // ссылку уже обошёл прежний запуск этой цепочки — его запись остаётся
+    if (pack.done && pack.done(c, l)) { if (!was.at) continue; wait[k] = was; } else wait[k] = { at: was.at || status.at, why: stats.why.get(k) || was.why || 'до ссылки не дошла очередь' };
+    if (Date.parse(status.at) - Date.parse(wait[k].at) >= 24 * 3600000) stale.push({ number: c.number, stage: l.stage, since: wait[k].at, why: wait[k].why });
+  }
+  nextState.run = status.at; nextState.wait = wait; stale.sort((a, b) => a.since < b.since ? -1 : 1); status.staleCount = stale.length; status.stale = stale.slice(0, 60);
   const pend = [...missU].filter(u => !Object.keys(prevItems).length || pendOld.has(u)); if (pend.length) nextState.pending = pend;
-  if (nextState && !sendErr && !stateBad) { try { await s3put(STATE_KEY, JSON.stringify(nextState, null, 1), iam); } catch (e) { console.log('слепок не записан в бакет: ' + (e.message || e)); } }
+  if (stateBad) status.noState = 1;
+  if (nextState && !sendErr && !stateBad) { try { await s3put(STATE_KEY, JSON.stringify(nextState, null, 1), iam); } catch (e) { status.noState = 1; console.log('слепок не записан в бакет: ' + (e.message || e)); } }
   try { await s3put(STATUS_KEY, JSON.stringify(status, null, 1), iam); }
   catch (e) { console.log('статус не записан в бакет: ' + (e.message || e)); }
   if (sendErr) console.log('✗ Отправка на /bridge не удалась: ' + sendErr);
   // v3.3: дайджест в Telegram — если заданы TG_TOKEN и TG_CHAT; TG_DIGEST=always шлёт и пустые сводки
   if (ENV.TG_TOKEN && ENV.TG_CHAT) {
-    try { const text = buildDigest(events, status, status.at, ENV.TG_DIGEST || 'changes', diff); if (text) { await tgSend(text); status.telegram = 'sent'; } else status.telegram = 'skipped'; }
+    try { const text = buildDigest(events, part ? { ...status, added: res.added, updated: res.updated, failedCount: ownFailed } : status, status.at, part ? 'changes' : ENV.TG_DIGEST || 'changes', diff); if (text) { await tgSend(text); status.telegram = 'sent'; } else status.telegram = 'skipped'; }
     catch (e) { status.telegram = 'error: ' + (e.message || e); console.log('✗ ' + status.telegram); }
   }
   return status;
@@ -2194,6 +2262,7 @@ function collectState(stats, sendErr) {
   if (stats.failed) miss.push('ошибок: ' + stats.failed);
   if (stats.blocked) miss.push('сайт суда не пустил: ' + stats.blocked);
   if (stats.unparsed) miss.push('страница не распознана: ' + stats.unparsed);
+  if (stats.off) miss.push('сайт суда не отвечает, отложено ссылок: ' + stats.off);
   if (stats.linkMismatch) miss.push('ссылка на другое дело: ' + stats.linkMismatch);
   if (stats.partial) miss.push(stats.left ? 'не хватило времени на ссылки: ' + stats.left + ' — следующий запуск начнётся с них' : 'сбор остановлен по времени');
   if (sendErr) return { state: 'error', stateText: 'события собраны, но не доставлены на личный сервер: ' + sendErr + (miss.length ? '; кроме того, ' + miss.join('; ') : '') };
@@ -2219,7 +2288,11 @@ export async function handler(event, context) {
         await s3put(LINKS_KEY, JSON.stringify(clean, null, 1), iam);
         return fnResp(200, { ok: true, cases: clean.cases.length, weekly: clean.weekly.length, savedAt: new Date().toISOString() });
       }
-      if (d.action === 'collect') return fnResp(200, await cloudCollect(context, 'manual'));
+      if (d.action === 'collect') {
+        // v3.43: cont — продолжить незаконченный сбор, budgetMs — время этой части: программа просит короткими частями, каждая сохраняется
+        const ms = Number(d.body.budgetMs), done = await cloudCollect(context, 'manual', { cont: !!d.body.cont, budgetMs: ms > 0 ? Math.max(30000, Math.min(480000, ms)) : 0 });
+        return fnResp(200, done);
+      }
       if (d.action === 'collectone') return fnResp(200, await collectOne(d.body)); // v3.7
       if (d.action === 'bridgecheck') return fnResp(200, await bridgeCheck(d.body)); // v3.15
       if (d.action === 'courtsearch') return fnResp(200, await courtSearch(d.body)); // v3.28
