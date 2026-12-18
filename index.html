@@ -10,8 +10,8 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Санегор">
 <link rel="manifest" id="manifest-placeholder">
-<meta name="build" content="18.12.2026 23:45 · d130672">
-<meta name="build-no" content="423">
+<meta name="build" content="19.12.2026 01:00 · 075d3a6">
+<meta name="build-no" content="424">
 <meta name="theme-color" content="#172c48">
 <title>Санегор</title>
 <style>
@@ -37730,6 +37730,25 @@ async function uidAutoApplyAll(cases) {
     for (const url of uidAutoPick(c, rec)) { try { if (await uidApply(c.id, url, true)) n++; } catch (e) { logErr('uid:autoapply', e); } } }
   return n;
 }
+// сборка 424 (проверка на ПК 19.12.2026: дата отправки в деле есть, а стадия не поднялась): дело, где свежая (до 30 дней) дата подачи жалобы или
+// отправки в вышестоящий суд показывает инстанцию выше стадии, поднимается обходом — каким бы путём эта дата ни попала в дело. Стадию, понижённую
+// вручную по этим же данным (stageAutoSkip), не трогает (caseStageAutoCheck)
+async function uidStageSweep() {
+  if (typeof caseStageAutoCheck !== 'function') return 0; const hs = await getAll('hearings'); let n = 0;
+  for (const c0 of await getAll('cases')) {
+    if (!c0 || c0._deleted || (typeof procCaseClosed === 'function' && procCaseClosed(c0))) continue;
+    const ev0 = caseStageAutoCheck(c0, hs);
+    // Codex 19.12.2026 (№ 2): дата не в виде ГГГГ-ММ-ДД или позже сегодняшней стадию не поднимает
+    const d0 = ev0 && /^(?:apf|csf|nzf):(\d{4}-\d{2}-\d{2})$/.exec(ev0.key);
+    if (!d0 || d0[1] > todayISO() || caseStageEvOld(ev0)) continue;
+    const c = await getOne('cases', c0.id); const ev = c && caseStageAutoCheck(c, hs); if (!ev || ev.key !== ev0.key) continue;
+    const upd0 = c._upd || 0, r = caseStageAutoApply(c, ev);
+    STAGE_AUTO.busy = true;
+    try { await stageCasePut(c, r.event, upd0); n++; } catch (e) { logErr('uid:stage', e); } finally { STAGE_AUTO.busy = false; }
+  }
+  if (n && typeof refreshCasesCache === 'function') await refreshCasesCache();
+  return n;
+}
 // сборка 423: дата «дело направлено в вышестоящий суд» из событий, применённых прежней сборкой, — в дело (по ней поднимется стадия)
 async function uidSentSweep() {
   if (typeof crmComplaintInfo !== 'function' || typeof CMP_SENT_FIELD !== 'object') return 0; let n = 0;
@@ -37760,9 +37779,12 @@ function uidDue(cases, store, now, urgent) {
   const hot = c => !!(urgent && urgent.has(c.id) && uidPlan(c).items.some(x => urgent.get(c.id).has(x.inst)));
   const closed = c => typeof procCaseClosed === 'function' ? procCaseClosed(c) : !!c.archived;
   // Codex 18.12.2026 (№ 7): вопрос по одной инстанции не останавливает повтор другой, не ответившей
-  const waits = c => { const o = new Set(uidOpenFound(c, store[c.id]).map(x => x.inst)); return o.size && !((store[c.id] || {}).fail || []).some(i => !o.has(i)); };
+  // сборка 424 (проверка на ПК 19.12.2026): находка прежней сборки без УИД записана быть не может — такое дело ищется заново сразу
+  // Codex 19.12.2026 (№ 1): заново сразу — один раз (пометка re), дальше — обычный срок повтора
+  const stale = c => { const r = store[c.id]; return !!r && !r.re && uidOpenFound(c, r).some(x => !x.uid); };
+  const waits = c => { const f = uidOpenFound(c, store[c.id]); if (stale(c)) return false; const o = new Set(f.map(x => x.inst)); return o.size && !((store[c.id] || {}).fail || []).some(i => !o.has(i)); };
   return (cases || []).filter(c => c && !c._deleted && !closed(c) && uidPlan(c).items.length && !waits(c))
-    .filter(c => { const r = store[c.id]; return !r || !r.at || now - r.at > ((r.fail || []).length ? (hot(c) ? 1 / 24 : 6 / 24) : hot(c) ? 20 / 24 : r.ok ? 7 : 1) * UID_DAY; })
+    .filter(c => { const r = store[c.id]; return !r || !r.at || stale(c) || now - r.at > ((r.fail || []).length ? (hot(c) ? 1 / 24 : 6 / 24) : hot(c) ? 20 / 24 : r.ok ? 7 : 1) * UID_DAY; })
     .sort((a, b) => Number(hot(b)) - Number(hot(a)) || ((store[a.id] || {}).at || 0) - ((store[b.id] || {}).at || 0)).slice(0, UID_PER_RUN);
 }
 async function uidAutoRun() {
@@ -37777,6 +37799,7 @@ async function uidAutoRun() {
   // дела, которых больше нет, из памяти поиска убираются
   { const s = uidStore(), live = new Set(cases.filter(c => c && !c._deleted).map(c => c.id)); let cut = 0; for (const k of Object.keys(s)) if (!live.has(k)) { delete s[k]; cut++; } if (cut) localStorage.setItem(UID_KEY, JSON.stringify(s)); }
   for (const c of due) {
+    if (uidOpenFound(c, uidStore()[c.id]).some(x => !x.uid)) uidStoreSet(c.id, { re: 1 });
     let r = null; try { r = await uidAsk(c); } catch (e) { logErr('uid:auto', e); }
     if (r && r.old) { localStorage.setItem(UID_OLD, String(Date.now())); return 0; }
     if (!r || !r.ok) uidStoreSet(c.id, { at: Date.now(), ok: false, fail: uidPlan(c).items.map(x => x.inst) });
@@ -37786,7 +37809,7 @@ async function uidAutoRun() {
   return hits;
 }
 function uidTodayRefresh() { if (typeof UI === 'object' && UI.ready && UI.screen === 'today' && !sheetIsOpen()) nav('today'); }
-function uidAutoStart() { const go = () => uidSentSweep().catch(e => logErr('uid:sent', e)).then(() => uidAutoRun()).catch(e => logErr('uid:auto', e)); setTimeout(go, 60000); setInterval(go, 3600000); }
+function uidAutoStart() { const go = () => uidSentSweep().catch(e => logErr('uid:sent', e)).then(() => uidStageSweep()).catch(e => logErr('uid:stage', e)).then(() => uidAutoRun()).catch(e => logErr('uid:auto', e)); setTimeout(go, 60000); setInterval(go, 3600000); }
 
 // ▼▼▼ ui/barcode.js
 // ═══ ui/barcode.js — трек-номер по фотографии штрихкода (O-292, п. 4; сборка 367; поручение 08.12.2026) ═══
