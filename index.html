@@ -10,8 +10,8 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Санегор">
 <link rel="manifest" id="manifest-placeholder">
-<meta name="build" content="19.12.2026 01:00 · 075d3a6">
-<meta name="build-no" content="424">
+<meta name="build" content="19.12.2026 11:56 · 9e7d75e">
+<meta name="build-no" content="425">
 <meta name="theme-color" content="#172c48">
 <title>Санегор</title>
 <style>
@@ -4898,6 +4898,33 @@ function nxKoapShort(article) {
   const s = String(article || '').toLowerCase().replace(/(?:ч|част[а-яё]*)\.?\s*[\d.]+/g, ' ');
   return [...s.matchAll(/(?:^|[^\d.]|(?:^|\D)\.)5\.(\d{1,2})(?!\d)/g)].some(m => { const n = Number(m[1]); return (n >= 1 && n <= 25) || (n >= 45 && n <= 52) || n === 56 || n === 58 || n === 69; });
 }
+// сборка 425 (O-359, проверка на ПК 19.12.2026): апелляционное производство по частной жалобе, рассмотренной до решения, закрыло срок
+// апелляционной жалобы на само решение. Акт вышестоящего суда относится к обжалуемому акту, только если вынесен не раньше него.
+// Дата итогового акта, который проверяет инстанция ('ap' или 'cs'); '' — в деле её нет. КоАП: дата вручения копии — не дата акта
+// Прогон на копии живой базы 19.12.2026: в «дате решения» стояла дата кассационного акта — мотивированное решение не бывает раньше объявления,
+// поэтому из двух дат берётся более ранняя; дата, совпавшая с датой кассационного акта, недостоверна — она не берётся ('')
+function nxDecDate(c) {
+  const code = caseCodeOf(c.kind), cs = [nxIso(c.csDecisionDate), nxIso(c.csDecisionFullDate)], ok = d => (d && !cs.includes(d) ? d : '');
+  if (code === 'КоАП') return ok(nxIso(c.koapDate)); if (code === 'УПК') return ok(nxIso(c.crimVerdictDate)) || ok(nxIso(c.i1DecisionDate));
+  const d = nxIso(c.i1DecisionDate), f = nxIso(c.i1DecisionFullDate); return d && f && f < d ? ok(f) : ok(d);
+}
+function nxLowerAct(c, inst) {
+  c = c || {};
+  // одна мотивированная дата — вместо даты объявления, только когда той нет вовсе
+  const dec = nxDecDate(c) || (['КоАП', 'УПК'].includes(caseCodeOf(c.kind)) || c.i1DecisionDate ? '' : nxIso(c.i1DecisionFullDate));
+  if (inst === 'ap') return dec;
+  const ap = nxIso(c.apDecisionDate) || nxIso(c.apDecisionFullDate);
+  return ap && !nxActEarly(c, 'ap', ap) && nxOutcome(c.apResult) !== 'back' ? ap : dec;
+}
+// дата акта раньше обжалуемого — вернуть дату этого обжалуемого акта, иначе ''. Дата жалобы здесь не довод: в ней бывает и дата частной жалобы
+function nxActEarly(c, inst, date) { const d = nxIso(date), low = nxLowerAct(c, inst); return d && low && d < low ? low : ''; }
+// производство вышестоящей инстанции в деле — не по жалобе на итоговый акт: его акт раньше обжалуемого, или ссылка записана пользователем как
+// производство, поступившее раньше этого акта (uidPriv, ui/uidsearch.js)
+function nxUpPriv(c, inst) {
+  if (!c) return false; const ap = inst === 'ap', d = ap ? nxIso(c.apDecisionDate) || nxIso(c.apDecisionFullDate) : nxIso(c.csDecisionDate) || nxIso(c.csDecisionFullDate);
+  if (d && nxLowerAct(c, inst)) return !!nxActEarly(c, inst, d);
+  const link = c[ap ? 'linkApp' : 'linkCass']; return !!link && Array.isArray(c.uidPriv) && c.uidPriv.includes(link);
+}
 function nextActInputs(c) {
   c = c || {};
   const code = caseCodeOf(c.kind);
@@ -4923,7 +4950,8 @@ function nextActInputs(c) {
   const cs = { adopt: nxIso(c.csDecisionDate), full: nxIso(c.csDecisionFullDate), filed: nxIso(c.csFilingDate), remand: c.csResult === NX_REMAND, out: nxOutcome(c.csResult),
     vs: nxOutcome(c.cs2Result) === 'back' ? '' : nxIso(c.cs2DecisionDate), vsRemand: c.cs2Result === NX_REMAND }; cs.base = cs.adopt || cs.full;
   // акт по существу: дата есть и жалоба не возвращена (не оставлена без рассмотрения)
-  ap.merits = !!ap.base && ap.out !== 'back'; cs.merits = !!cs.base && cs.out !== 'back';
+  // сборка 425: и вынесен не раньше акта, который проверяет
+  ap.merits = !!ap.base && ap.out !== 'back' && !nxActEarly(c, 'ap', ap.base); cs.merits = !!cs.base && cs.out !== 'back' && !nxActEarly(c, 'cs', cs.base);
   return { code, simple, mag, dec, ap, cs, ...(code === 'КоАП' && nxKoapNotJudge(c) ? { koapOrg: 1 } : {}) };
 }
 // КоАП: постановление вынес не судья (орган указан в карточке); не указан или указан суд — нет
@@ -5132,7 +5160,18 @@ const nxFromAct = dl => dl.src === 'Судебный акт';
 const NX_FILED = { decision: ['apFilingDate', 'apBy', 'appeal', 'апелляционная жалоба'], appeal: ['csFilingDate', 'csBy', 'cass', 'кассационная жалоба'], cass: ['cs2FilingDate', 'cs2By', 'cass2', 'кассационная жалоба в Верховный Суд'] };
 // сборка 221 (мелочь A4-6): «заявление о выдаче копии» — напоминание (control), закон такого срока не знает. Мелочь A4-8 (КоАП) не
 // принята: по решению v157 жалобу на постановление может подать и потерпевший — срок защитника не исполняется сам
+// сборка 425 (Codex 19.12.2026, № 1): жалоба подана раньше объявления акта — она на прежний акт (дело после возврата) и срока от нового не
+// исполняет. Сравнение — только с датой объявления: жалобу подают и до изготовления мотивированного акта
+function nxFiledEarly(c, act) {
+  const f = act === 'decision' ? nxIso(caseCodeOf(c.kind) === 'КоАП' ? c.koapAppealDate : c.apFilingDate) : act === 'appeal' ? nxIso(c.csFilingDate) : '';
+  if (!f) return ''; const said = act === 'appeal' ? nxIso(c.apDecisionDate) : nxIso(caseCodeOf(c.kind) === 'КоАП' ? c.koapDate : c.crimVerdictDate || c.i1DecisionDate);
+  if (said) { const low = act === 'appeal' ? said : nxDecDate(c); return low && f < low ? f : ''; }
+  // известна только мотивированная дата: жалоба прежняя, если и акт по ней вынесен раньше обжалуемого
+  const inst = act === 'appeal' ? 'cs' : 'ap', low = nxLowerAct(c, inst), up = act === 'appeal' ? c.csDecisionDate || c.csDecisionFullDate : c.apDecisionDate || c.apDecisionFullDate;
+  return low && f < low && nxActEarly(c, inst, up) ? f : '';
+}
 function nxFiledOf(c, act) {
+  if (nxFiledEarly(c, act)) return null;
   const f = (act === 'decision' && caseCodeOf(c.kind) === 'КоАП') ? ['koapAppealDate', '', 'appeal', 'жалоба на постановление'] : NX_FILED[act];
   const date = nxIso(c[f[0]]); if (!date) return null;
   const by = f[1] ? String(c[f[1]] || '') : '';
@@ -5167,21 +5206,22 @@ function nxHearEv(c, hs, rank) {
 }
 function nxInAppeal(c, hs) {
   if (!c || NX_BACK.includes(String(c.apResult || ''))) return null;
-  const f = nxIso(c.apFilingDate);
-  if (f) return { why: 'подана апелляционная жалоба ' + fmtDate(f), date: f };
-  if (c.courtNoApp) return { why: 'дело в суде апелляционной инстанции (№ ' + c.courtNoApp + ')' };
-  if (c.linkApp) return { why: 'дело в суде апелляционной инстанции (ссылка на дело в форме)' };
-  if (NX_UP_STAGES.includes(c.stage)) return { why: 'стадия дела «' + c.stage + '»' };
+  // сборка 425: производство по частной жалобе или прежнему рассмотрению — не обжалование решения
+  const f = nxIso(c.apFilingDate), priv = nxUpPriv(c, 'ap');
+  if (f && !(priv && f < nxLowerAct(c, 'ap'))) return { why: 'подана апелляционная жалоба ' + fmtDate(f), date: f };
+  if (c.courtNoApp && !priv) return { why: 'дело в суде апелляционной инстанции (№ ' + c.courtNoApp + ')' };
+  if (c.linkApp && !priv) return { why: 'дело в суде апелляционной инстанции (ссылка на дело в форме)' };
+  if (NX_UP_STAGES.includes(c.stage) && !(priv && c.stage === 'Апелляция')) return { why: 'стадия дела «' + c.stage + '»' };
   return nxHearEv(c, hs, 2);
 }
 // сборка 247 (O-130): дело в кассации — те же признаки для срока кассационной жалобы на апелляционный акт
 function nxInCass(c, hs) {
   if (!c || NX_BACK.includes(String(c.csResult || ''))) return null;
-  const f = nxIso(c.csFilingDate);
-  if (f) return { why: 'подана кассационная жалоба ' + fmtDate(f), date: f };
-  if (c.courtNoCass) return { why: 'дело в суде кассационной инстанции (№ ' + c.courtNoCass + ')' };
-  if (c.linkCass) return { why: 'дело в суде кассационной инстанции (ссылка на дело в форме)' };
-  if (c.stage === 'Кассация' || c.stage === 'Надзор') return { why: 'стадия дела «' + c.stage + '»' };
+  const f = nxIso(c.csFilingDate), priv = nxUpPriv(c, 'cs');
+  if (f && !(priv && f < nxLowerAct(c, 'cs'))) return { why: 'подана кассационная жалоба ' + fmtDate(f), date: f };
+  if (c.courtNoCass && !priv) return { why: 'дело в суде кассационной инстанции (№ ' + c.courtNoCass + ')' };
+  if (c.linkCass && !priv) return { why: 'дело в суде кассационной инстанции (ссылка на дело в форме)' };
+  if ((c.stage === 'Кассация' && !priv) || c.stage === 'Надзор') return { why: 'стадия дела «' + c.stage + '»' };
   return nxHearEv(c, hs, 3);
 }
 // конец пометки — точка, за которой пробел или конец строки (в датах точка стоит перед цифрой)
@@ -5198,6 +5238,9 @@ const NX_CLOSED_RE = /^Закрыт: .*?\.(?:\s+|$)/;
 // изменения» листа не отменяет (прежде лист закрывался как «заменённый» без замены — R7); отменённый кассацией с направлением на новое
 // рассмотрение акт — закрывает.
 const NX_REPL = { 'act:decision:writ': 'act:appeal:writ', 'act:decision:costs': 'act:appeal:costs', 'act:appeal:costs': 'act:cass:costs' };
+// сборка 425: акт вышестоящего суда раньше основания самого срока (не КоАП, не заочное решение, не срок осуждённого — там основание — вручение;
+// у листа и расходов от решения основание — вступление в силу, оно позже и обычной апелляции: для них — только даты актов, nxActEarly)
+function nxBeforeBase(inp, dl, base) { return !!base && !!dl.baseDate && base < dl.baseDate && inp.code !== 'КоАП' && !inp.dec.z && !['act:decision:appealc', 'act:decision:writ', 'act:decision:costs'].includes(dl.autoKey); }
 function nxSupersedeOf(obj, inp, key) {
   const lab = act => nxActLabel(obj.kind, act);
   if (key === 'act:decision:writ' || key === 'act:decision:costs') {
@@ -5233,7 +5276,11 @@ function nxAppealFlow(obj, today, hs, auto) {
     dl.note = ('Возвращён в работу: ' + why + (dl.date && dl.date < today ? ' — срок прошёл ' + fmtDate(dl.date) + ', проверьте' : '') + '. ' + String(dl.note || '').replace(NX_CLOSED_RE, '')).trim();
     r.reopened.push(dl.title + ' — ' + why); r.reopenedDl.push(dl); };
   // почему закрытие «заменён» больше не держится (R6): основание убрано, жалоба возвращена или кассация акт не отменяла
+  const earlyWhy = (act, base) => nxActLabel(obj.kind, act) + ' от ' + fmtDate(base) + ' — раньше обжалуемого акта, к этому сроку не относится';
   const whyBack = key => {
+    // сборка 425: акт вышестоящего суда вынесен раньше обжалуемого
+    if (DEC.includes(key) && inp.ap.out !== 'back' && nxActEarly(obj, 'ap', inp.ap.base)) return earlyWhy('appeal', inp.ap.base);
+    if (!DEC.includes(key) && inp.cs.out !== 'back' && nxActEarly(obj, 'cs', inp.cs.base)) return earlyWhy('cass', inp.cs.base);
     if (DEC.includes(key)) return !inp.ap.base ? 'апелляционного определения в деле больше нет' : inp.ap.out === 'back' ? 'апелляционная жалоба — «' + obj.apResult + '», решение в силе с первоначальной даты' : 'апелляционный акт по существу не принят';
     if (!inp.cs.base) return 'кассационного определения в деле больше нет';
     if (inp.cs.out === 'back') return 'кассационная жалоба — «' + obj.csResult + '», ' + nxActLabel(obj.kind, 'appeal') + ' в силе';
@@ -5262,14 +5309,17 @@ function nxAppealFlow(obj, today, hs, auto) {
     if (auto === true && (!DEC.includes(dl.autoKey) || inp.ap.merits || imm(dl.autoKey) || (dl.done ? dl.closedWhy !== 'closed' || !NX_BACK.includes(String(obj.apResult || '')) : dl.confirmedAt || !ap))) continue;
     const up = UP[dl.autoKey];
     if (up) {
-      const heard = up.merits ? 'есть ' + nxActLabel(obj.kind, up.lab) + ' от ' + fmtDate(up.base) : '', late = !heard && up.inst && dl.date && dl.date < today ? up.inst.why : '';
+      // сборка 425: акт вышестоящего суда раньше основания самого срока его не закрывает (у КоАП, заочного решения и срока осуждённого
+      // основание — вручение копии, оно бывает и позже чужой жалобы; там сравнивается только дата акта — nextActInputs)
+      const before = nxBeforeBase(inp, dl, up.base);
+      const heard = up.merits && !before ? 'есть ' + nxActLabel(obj.kind, up.lab) + ' от ' + fmtDate(up.base) : '', late = !heard && up.inst && dl.date && dl.date < today ? up.inst.why : '';
       const free = !dl.done && !dl.baseGone && !dl.ruleGone;
       if (free && heard && dl.upAuto !== up.heard) upClose(dl, up.heard, up.base, 'Закрыт: жалоба рассмотрена вышестоящим судом, ' + heard + '.', heard);
       else if (free && late && dl.upAuto !== up.inKind) upClose(dl, up.inKind, today, 'Закрыт: срок истёк ' + fmtDate(dl.date) + ', ' + late + ' — если своя жалоба ещё нужна, то только с ходатайством о восстановлении срока; верните срок в работу.', 'срок истёк, ' + late);
-      else if (dl.done && (dl.closedWhy === up.heard || dl.closedWhy === up.inKind) && !heard && !late) { delete dl.upAuto; reopen(dl, 'вышестоящий суд жалобу не рассматривал и признаков обжалования в деле больше нет'); }
+      else if (dl.done && (dl.closedWhy === up.heard || dl.closedWhy === up.inKind) && !heard && !late) { delete dl.upAuto; reopen(dl, up.base && (before || nxActEarly(obj, up.lab === 'cass' ? 'cs' : 'ap', up.base)) ? earlyWhy(up.lab, up.base) : 'вышестоящий суд жалобу не рассматривал и признаков обжалования в деле больше нет'); }
       continue;
     }
-    const sup = nxSupersedeOf(obj, inp, dl.autoKey);
+    const sup = nxBeforeBase(inp, dl, DEC.includes(dl.autoKey) ? inp.ap.base : inp.cs.base) ? null : nxSupersedeOf(obj, inp, dl.autoKey);
     // акт следующей инстанции есть — срок прежнего закрыт (заменён или отменён вместе с актом)
     if (!dl.done && sup) { close(dl, sup.why, DEC.includes(dl.autoKey) ? inp.ap.base : inp.cs.base, 'superseded', sup.repl); continue; }
     // сборка 209 (R6, R7): закрытие программой «заменён», основание которого исчезло, снимается; закрытое пользователем (closedWhy снят) не трогается
@@ -5316,6 +5366,26 @@ function nxFlowRun(c, hs, auto, nowISO) {
   const f = nxAppealFlow(c, nxIso(nowISO) || todayISO(), hs, auto);
   return f.closed.concat(f.confirmed).map(x => 'закрыт срок: ' + x).concat(f.reopened.map(x => 'срок снова в работе: ' + x), f.noted);
 }
+// сборка 425: срок, который ещё идёт, закрыт актом вышестоящего суда, вынесенным раньше обжалуемого, — снова в работе, кто бы этот акт ни записал
+// Второй случай — дело после возврата: кассационный акт остался в полях дела, а апелляция вынесла новый — сроки от нового закрывались
+// прежней кассацией. Сроки, закрытые поданной жалобой (closed), не трогаются
+async function nxEarlySweep() {
+  const hsAll = await getAll('hearings'); let n = 0;
+  // идёт ли срок — по записанной дате или по пересчёту от нынешнего основания (Codex 19.12.2026, № 2: после возврата дата ещё от прежнего акта)
+  const live = c => {
+    const t = todayISO(), e = i => nxActEarly(c, i, i === 'ap' ? c.apDecisionDate || c.apDecisionFullDate : c.csDecisionDate || c.csDecisionFullDate), inp = nextActInputs(c), late = d => ['apHeard', 'csHeard', 'superseded'].includes(d.closedWhy) && nxBeforeBase(inp, d, /^act:decision:/.test(d.autoKey || '') ? inp.ap.base : /^act:appeal:/.test(d.autoKey || '') ? inp.cs.base : ''), why = [...(e('ap') || e('cs') ? ['apHeard', 'csHeard', 'superseded'] : []), ...(nxFiledEarly(c, 'decision') || nxFiledEarly(c, 'appeal') ? ['filed'] : [])];
+    const ds = (c.deadlines || []).filter(d => d && d.done && (why.includes(d.closedWhy) || late(d))); if (!ds.length) return [];
+    const rule = {}; for (const act of ['decision', 'appeal']) nextActRules(c, act).forEach(n => { rule[n.autoKey] = n.date; });
+    return ds.filter(d => String(d.date || '') >= t || ((!d.calcDate || d.calcDate === d.date) && String(rule[d.autoKey] || '') >= t));
+  };
+  for (const c of await getAll('cases')) {
+    if (!c || c._deleted || !Array.isArray(c.deadlines) || (typeof procCaseClosed === 'function' && procCaseClosed(c)) || !live(c).length) continue;
+    const back = rec => { const was = live(rec); if (!was.length) return []; nextActDeadlinesApply(rec, JSON.parse(JSON.stringify(rec)), undefined, hsAll); return was.filter(d => !d.done).map(d => d.title); };
+    if (!back(JSON.parse(JSON.stringify(c))).length) continue;
+    try { if (await recUpdate('cases', c.id, rec => { const t = back(rec); if (!t.length) return false; addCaseHistoryEvent(rec, 'deadline', '', 'Сроки снова в работе: ' + t.join(', ') + ' — акт вышестоящего суда или жалоба в деле раньше обжалуемого акта', 'auto'); return true; })) n++; } catch (e) { logErr('next:early', e); }
+  }
+  return n;
+}
 async function nxFlowSweep() {
   const hsAll = await getAll('hearings'), hsOf = typeof stageHearingsBy === 'function' ? stageHearingsBy(hsAll) : () => hsAll; let n = 0;
   for (const c of await getAll('cases')) {
@@ -5325,6 +5395,7 @@ async function nxFlowSweep() {
     const ok = await put('cases', { id: c.id }, { mutate: rec => { if (!rec || rec._deleted || rec.archived || rec.status === 'Завершено') return false; msgs = nxFlowRun(rec, hs, true); return msgs.length ? undefined : false; } });
     if (ok && msgs.length) { n++; addCaseHistoryEvent(c, 'deadline', '', msgs.join('; '), 'auto'); }
   }
+  n += await nxEarlySweep();
   if (n && typeof refreshCasesCache === 'function') await refreshCasesCache();
   return n;
 }
@@ -5375,6 +5446,12 @@ function nextActDeadlinesApply(obj, prev, nowISO, hs) {
         filedBack.push(dl); dl.done = false; delete dl.doneAt; delete dl.closedWhy; dl.note = ('Возвращён в работу: ' + was.label + (filed ? ' — не наша' : ' в деле больше не значится') + '. ' + String(dl.note || '').replace(/^Исполнен: [^.]*? подана \d{2}\.\d{2}\.\d{4}\.?\s*/, '')).trim();
         rearmed.push(`${dl.title} — до ${fmtDate(dl.date)}`);
       }); }
+    // сборка 425: закрытый прежней сборкой по жалобе, поданной раньше самого акта, — снова в работе; ниже пересчитывается от нынешнего основания
+    { const early = nxFiledEarly(obj, act); if (early && nxHasBase(ni, act)) obj.deadlines.forEach(dl => {
+      if (!dl || !dl.done || dl.closedWhy !== 'filed' || !(act === 'decision' ? ['act:decision:appeal', 'act:decision:appealc'] : ['act:appeal:cass']).includes(dl.autoKey)) return;
+      filedBack.push(dl); dl.done = false; delete dl.doneAt; delete dl.closedWhy; dl.note = ('Возвращён в работу: жалоба от ' + fmtDate(early) + ' подана раньше обжалуемого акта. ' + String(dl.note || '').replace(/^Исполнен: [^.]*? подана \d{2}\.\d{2}\.\d{4}\.?\s*/, '')).trim();
+      rearmed.push(dl.title);
+    }); }
     if (filed) obj.deadlines.forEach(dl => {
       if (!dl || dl.done || !dl.autoKey) return;
       if ((dl.autoKey === filed.key || (act === 'decision' && dl.autoKey === 'act:decision:appealc')) && filed.ours) { dl.done = true; dl.doneAt = filed.date; dl.closedWhy = 'filed'; dl.note = ('Исполнен: ' + filed.label + ' подана ' + fmtDate(filed.date) + '. ' + (dl.note || '')).trim(); filedDone.push(dl.title); }
@@ -5975,7 +6052,11 @@ function caseStageEvidence(c, hearings) {
     if (lowIsDistrict && /областн|краев|верховн\S* суд\S* республик|московский городской|санкт-петербургский городской|севастопольский городской|автономн/.test(n)) return 'Апелляция';
     return '';
   };
-  const at = st => mine.filter(h => h.stage === st || byCourt(h.court) === st || (!h.stage && h.court && !same(h.court, c.court) && same(h.court, st === 'Апелляция' ? (c.apCourt || c.courtApp) : c.courtCass)))
+  // сборка 425 (O-359): заседание, номер и ссылка производства, которое раньше обжалуемого акта (частная жалоба, прежнее рассмотрение), стадию не
+  // показывают (next/acts.js)
+  const low = { 'Апелляция': typeof nxLowerAct === 'function' ? nxLowerAct(c, 'ap') : '', 'Кассация': typeof nxLowerAct === 'function' ? nxLowerAct(c, 'cs') : '' };
+  const priv = inst => typeof nxUpPriv === 'function' && nxUpPriv(c, inst), privAp = priv('ap'), privCs = priv('cs');
+  const at = st => mine.filter(h => !(h.date && low[st] && nxActEarly(c, st === 'Апелляция' ? 'ap' : 'cs', h.date))).filter(h => h.stage === st || byCourt(h.court) === st || (!h.stage && h.court && !same(h.court, c.court) && same(h.court, st === 'Апелляция' ? (c.apCourt || c.courtApp) : c.courtCass)))
     .sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')))[0];
   const dt = d => (typeof fmtDate === 'function' ? fmtDate(d) : d);
   // 15.10.2026 (предложение 1 по v155, решение пользователя «Реализуй все»): дата подачи жалобы — тоже данные инстанции (поле формы или
@@ -5989,12 +6070,12 @@ function caseStageEvidence(c, hearings) {
   if (c.nzNo || c.linkNadzor) return { stage: 'Надзор', why: c.nzNo ? 'номер надзорного производства ' + c.nzNo : 'ссылка на надзорное производство', key: 'nz:' + (c.nzNo || c.linkNadzor) };
   if (filed('nzFilingDate', 'nzResult')) return { stage: 'Надзор', why: 'надзорная жалоба подана ' + dt(c.nzFilingDate) + sentWhy('nzFilingDate', 'nzSentUp'), key: 'nzf:' + late('nzFilingDate', 'nzSentUp') };
   if (c.courtNoVs || c.linkVs) return { stage: 'Кассация', why: c.courtNoVs ? 'номер дела в Верховном Суде ' + c.courtNoVs : 'ссылка на дело в Верховном Суде', key: 'vs:' + (c.courtNoVs || c.linkVs) };
-  if (c.courtNoCass || c.linkCass) return { stage: 'Кассация', why: c.courtNoCass ? 'номер дела в кассации ' + c.courtNoCass : 'ссылка на дело в кассации', key: 'cs:' + (c.courtNoCass || c.linkCass) };
+  if (!privCs && (c.courtNoCass || c.linkCass)) return { stage: 'Кассация', why: c.courtNoCass ? 'номер дела в кассации ' + c.courtNoCass : 'ссылка на дело в кассации', key: 'cs:' + (c.courtNoCass || c.linkCass) };
   const hc = at('Кассация'); if (hc) return { stage: 'Кассация', why: 'заседание ' + dt(hc.date) + ' в суде кассационной инстанции' + (hc.court ? ' (' + hc.court + ')' : ''), key: 'hc:' + hc.id };
-  if (filed('csFilingDate', 'csResult')) return { stage: 'Кассация', why: 'кассационная жалоба подана ' + dt(c.csFilingDate) + sentWhy('csFilingDate', 'csSentUp'), key: 'csf:' + late('csFilingDate', 'csSentUp') };
-  if (c.courtNoApp || c.linkApp) return { stage: 'Апелляция', why: c.courtNoApp ? 'номер дела в апелляции ' + c.courtNoApp : 'ссылка на дело в апелляции', key: 'ap:' + (c.courtNoApp || c.linkApp) };
+  if (filed('csFilingDate', 'csResult') && !(privCs && c.csFilingDate < low['Кассация'])) return { stage: 'Кассация', why: 'кассационная жалоба подана ' + dt(c.csFilingDate) + sentWhy('csFilingDate', 'csSentUp'), key: 'csf:' + late('csFilingDate', 'csSentUp') };
+  if (!privAp && (c.courtNoApp || c.linkApp)) return { stage: 'Апелляция', why: c.courtNoApp ? 'номер дела в апелляции ' + c.courtNoApp : 'ссылка на дело в апелляции', key: 'ap:' + (c.courtNoApp || c.linkApp) };
   const ha = at('Апелляция'); if (ha) return { stage: 'Апелляция', why: 'заседание ' + dt(ha.date) + ' в суде апелляционной инстанции' + (ha.court ? ' (' + ha.court + ')' : ''), key: 'ha:' + ha.id };
-  if (filed('apFilingDate', 'apResult')) return { stage: 'Апелляция', why: 'апелляционная жалоба подана ' + dt(c.apFilingDate) + sentWhy('apFilingDate', 'apSentUp'), key: 'apf:' + late('apFilingDate', 'apSentUp') };
+  if (filed('apFilingDate', 'apResult') && !(privAp && c.apFilingDate < low['Апелляция'])) return { stage: 'Апелляция', why: 'апелляционная жалоба подана ' + dt(c.apFilingDate) + sentWhy('apFilingDate', 'apSentUp'), key: 'apf:' + late('apFilingDate', 'apSentUp') };
   return null;
 }
 // сборка 401 (O-319, А1): пометка «Обжалуется» — не хранится, а выводится из даты подачи и пустого результата высшей инстанции, где жалоба
@@ -6047,13 +6128,17 @@ async function stageCasePut(c, event, readUpd) {
   if (typeof putMany === 'function') return putMany([['cases', c], ['caseEvents', event]], { expect: { store: 'cases', id: c.id, upd: readUpd || 0, ack: null } });
   await put('cases', c); await put('caseEvents', event);
 }
+// сборка 425 (проверка на ПК 19.12.2026): в деле была только дата жалобы, а запись добавила номер, ссылку или заседание той же инстанции — это новые
+// данные: дело уже в вышестоящем суде; и наоборот — давняя дата сменилась свежей
+const STAGE_EV_DATE = /^(apf|csf|nzf):/;
+const stageEvAdded = (evOld, evNow) => !!evOld && evOld.key !== evNow.key && (STAGE_EV_DATE.test(evOld.key) || STAGE_EV_DATE.test(evNow.key));
 // форма дела: поднять, если эта правка добавила данные более высокой инстанции; пользователь сам выбрал стадию ниже данных — запомнить
 function caseStageAutoForm(prev, obj, hearings) {
   const evNew = caseStageEvidence(obj, hearings); if (!evNew) return null;
   const userSet = prev ? (obj.stage || '') !== (prev.stage || '') : false;
   if (userSet) { if (STAGE_RANK[evNew.stage] > stageRankOf(obj.stage)) obj.stageAutoSkip = evNew.key; return null; }
   const evOld = prev ? caseStageEvidence(prev, hearings) : null;
-  if (evOld && STAGE_RANK[evOld.stage] >= STAGE_RANK[evNew.stage]) return null; // данные были и раньше — это список «отстаёт», а не правка
+  if (evOld && STAGE_RANK[evOld.stage] >= STAGE_RANK[evNew.stage] && !(stageEvAdded(evOld, evNew) && !STAGE_EV_DATE.test(evNew.key))) return null; // данные были и раньше — это список «отстаёт», а не правка
   const ev = caseStageAutoCheck(obj, hearings); return ev ? caseStageAutoApply(obj, ev) : null;
 }
 // запись заседания или дела в другом месте (мониторинг, «Данные с сайта суда», форма заседания): добавила данные — стадия поднимается сама
@@ -6073,7 +6158,7 @@ async function stageAutoAfterWrite(store, obj, prev) {
     const evNow = caseStageAutoCheck(c, hs); if (!evNow) return;
     if (store === 'cases' && caseStageEvOld(evNow)) return;
     // данные добавила именно эта запись: для дела — их не было в прежней версии; для заседания — это оно и оно новое или сменило суд/инстанцию
-    if (store === 'cases') { const evOld = prev ? caseStageEvidence(prev, hs) : null; if (evOld && STAGE_RANK[evOld.stage] >= STAGE_RANK[evNow.stage] && !(evOld.key !== evNow.key && (caseStageEvOld(evOld) || /^(apf|csf|nzf):/.test(evNow.key)))) return; }
+    if (store === 'cases') { const evOld = prev ? caseStageEvidence(prev, hs) : null; if (evOld && STAGE_RANK[evOld.stage] >= STAGE_RANK[evNow.stage] && !stageEvAdded(evOld, evNow)) return; }
     else { if (evNow.key !== 'ha:' + obj.id && evNow.key !== 'hc:' + obj.id) return; if (prev && prev.stage === obj.stage && prev.court === obj.court && !prev._deleted) return; }
     const upd0 = c._upd || 0, r = caseStageAutoApply(c, evNow);
     STAGE_AUTO.busy = true;
@@ -12045,6 +12130,7 @@ async function crmMonAutoApply(rows, opts) {
         if (own.kind === 'ask') return false;
         // v172 (аудит сборки 171, R2): у рассмотрения — отметка, какое событие записало дату (fieldsBy)
         if (own.kind !== 'current') { toProc = typeof procActToProceeding === 'function' ? procActToProceeding(rc, own.id, f[0], e.date, f[1], Date.now(), e.id) : ''; return toProc === 'set' ? undefined : false; }
+        if (crmActEarlyWhy(rc, f[0], e.date)) return false; // сборка 425: акт не по жалобе на решение — остаётся только событием
         if (rc[f[0]]) { filled = rc[f[0]]; return false; } // заполнено: совпадает — учтено; иначе конфликт, остаётся предложение
         const prev = JSON.parse(JSON.stringify(rc));
         rc[f[0]] = e.date; addCaseHistoryEvent(rc, f[0], '', e.date, 'monitor');
@@ -12797,6 +12883,11 @@ function crmResultMap(text, inst) {
   if (/рассматрива|в производстве|назначен/.test(t)) return 'Рассматривается';
   return '';
 }
+// сборка 425 (O-359): акт вышестоящего суда раньше обжалуемого (частная жалоба, прежнее рассмотрение) в поля инстанции не пишется: причина словами или ''
+function crmActEarlyWhy(c, field, date) {
+  const inst = field === 'apDecisionDate' ? 'ap' : field === 'csDecisionDate' ? 'cs' : '', low = inst && typeof nxActEarly === 'function' ? nxActEarly(c, inst, date) : '';
+  return low ? 'раньше обжалуемого акта от ' + fmtDate(low) + ': производство по другой (например, частной) жалобе или прежнее рассмотрение' : '';
+}
 function crmCaseApplyCard(c, card, sfx) { // v241: sfx '' — первая инстанция, 'App' — апелляция, 'Cass' — кассация
   sfx = sfx || ''; const done = [], diff = [], ask = []; const lbl = sfx === 'App' ? ' (апелляция)' : sfx === 'Cass' ? ' (кассация)' : '';
   // v156: копия дела до правки — для пересчёта сроков по дате акта (nextActDeadlines), если карточка её записала
@@ -12821,6 +12912,7 @@ function crmCaseApplyCard(c, card, sfx) { // v241: sfx '' — первая ин�
     if (rk && !mapped) diff.push(rk[4] + ' — на сайте «' + siteText + '», в список формы не укладывается');
     // сборка 401 (А4): карточка прежнего производства — возврат раньше даты подачи новой жалобы к ней не относится
     else if (rk && CMP_BACK_RESULTS.includes(mapped) && card.decided && c[rk[2] + 'FilingDate'] && card.decided < c[rk[2] + 'FilingDate']) diff.push(rk[4] + ' — на сайте «' + siteText + '» от ' + fmtDate(card.decided) + ', раньше новой жалобы от ' + fmtDate(c[rk[2] + 'FilingDate']) + '; не записан');
+    else if (rk && !(c[rk[0]] === card.decided && c[rk[1]]) && crmActEarlyWhy(c, rk[0], card.decided)) diff.push(rk[4] + ' — на сайте «' + siteText + '» от ' + fmtDate(card.decided) + ', ' + crmActEarlyWhy(c, rk[0], card.decided) + '; не записан');
     else if (rk) {
       if (!c[rk[1]]) { c[rk[1]] = mapped; done.push(rk[4] + ': ' + mapped + ' (на сайте «' + siteText + '»)'); }
       else if (c[rk[1]] !== mapped) diff.push(rk[4] + ' — в деле «' + c[rk[1]] + '», на сайте «' + siteText + '»');
@@ -12885,7 +12977,7 @@ function crmFlowActOffers(cases, events) {
       continue;
     }
     if (own.kind === 'ask') { out.push({ e, c, act, field: f[0], label: f[1], current: '', ask: own.cands || [] }); continue; }
-    if (c[f[0]] === e.date) continue;
+    if (c[f[0]] === e.date || crmActEarlyWhy(c, f[0], e.date)) continue;
     // v170 (А3.2): id текущего рассмотрения, которому адресовано предложение, — запись сверит его внутри транзакции
     out.push({ e, c, act, field: f[0], label: f[1], current: c[f[0]] || '', curId: own.id || '' });
   }
@@ -12916,6 +13008,7 @@ function crmFlowActState(cases, e) {
   else cur = c[f[0]] || '';
   const where = own.kind === 'current' ? 'в деле' : 'в рассмотрении «' + procLab(own.id) + '»';
   if (cur === e.date) return { kind: 'same', text: lab + ': ' + dt + ' — ' + where + ' уже стоит та же дата', field: f[0], label: lab };
+  if (own.kind === 'current' && crmActEarlyWhy(c, f[0], e.date)) return { kind: 'early', text: lab + ': ' + dt + ' — в поле дела не записывается: ' + crmActEarlyWhy(c, f[0], e.date), field: f[0], label: lab };
   return { kind: 'offer', text: lab + ': ' + dt + ' — ' + where + (cur ? ' сейчас ' + fmtDate(cur) + ', событие предлагает ' + dt : ' поле пустое'), field: f[0], label: lab, current: cur };
 }
 // procKey — рассмотрение, выбранное пользователем для неоднозначного акта (id текущего или прежнего)
@@ -12938,6 +13031,7 @@ async function crmFlowActApply(eventId, procKey, expect, force) {
     procTo = o.procId || '';
     if (want && typeof procEventOwner === 'function') { const own2 = crmMonOwner(c, e, FLOW_ACT_SLOT[o.act]); if (own2.id !== want) { fail = staleMsg; return false; } if (own2.kind !== 'current') procTo = own2.id; }
     if (procTo) { r = typeof procActToProceeding === 'function' ? procActToProceeding(c, procTo, o.field, e.date, o.label, Date.now()) : ''; if (r !== 'set') { fail = r === 'other' ? 'в прежнем рассмотрении уже записана другая дата' : 'рассмотрение не найдено'; return false; } return undefined; }
+    if (crmActEarlyWhy(c, o.field, e.date)) { fail = 'акт ' + crmActEarlyWhy(c, o.field, e.date); return false; }
     const prev = JSON.parse(JSON.stringify(c));
     c[o.field] = e.date;
     // v234; сборка 332 (O-49): срок устранения из определения — записью журнала с источником «данные суда»
@@ -34059,6 +34153,8 @@ function procRebindApply(c, hs, ev, targetId, expectFrom, now, reason, manual, o
     // (у текущего — метка правки поля, её ставит procTxRun после записи: pend; у рассмотрения из списка — fieldsBy)
     let wrote = false;
     if (p) { const r = procActToProceeding(c, p.id, f[0], ev.date, f[1], now, ev.id); if (r === 'set') { wrote = true; items.push(f[1] + ' ' + fmtDate(ev.date) + ' — записана в «' + labT + '»'); } }
+    // сборка 425 (O-359): акт раньше обжалуемого в поля инстанции не пишется
+    else if (!c[f[0]] && typeof crmActEarlyWhy === 'function' && crmActEarlyWhy(c, f[0], ev.date)) items.push(f[1] + ' ' + fmtDate(ev.date) + ' — не записана: ' + crmActEarlyWhy(c, f[0], ev.date));
     else if (!c[f[0]]) { wrote = true; const prev = JSON.parse(JSON.stringify(c)); c[f[0]] = ev.date; procEv(c, f[0], '', ev.date, 'proceeding'); const m = typeof nextActDeadlines === 'function' ? nextActDeadlines(c, prev) : []; items.push(f[1] + ' ' + fmtDate(ev.date) + ' — записана в «' + labT + '»' + (m && m.length ? '; сроки: ' + m.join(' | ') : '')); }
     if (wrote) ev.actWrote = p ? { f: f[0], v: ev.date, to: targetId, at: now } : { f: f[0], v: ev.date, to: targetId, at: 0, pend: 1 };
     else delete ev.actWrote;
@@ -35614,7 +35710,7 @@ ${typeof fsyncGuideHtml === 'function' ? fsyncGuideHtml('') : ''}
 <h3 id="help-lost">Утерянное устройство</h3>
 <p><b>Утерянное устройство.</b> «Настройки» → «Защита входа» → «Утерянное устройство»: список устройств, которые работали с этой базой (появляются после обмена с сервером или через облако), и когда каждое было на связи. «Пометить утерянным» — отметка уходит обменом; помеченное устройство при следующем обмене стирает у себя базу, настройки, пароли и ключи и открывается пустым. «Данные стёрты» программа пишет, только когда очищены все её базы — основная, локальная (ключ устройства и пароли) и база синхронизации через файл, даже если браузер не умеет перечислять базы; если браузер отказал, на экране «Стирание не завершено» с кнопкой «Повторить», а отметка остаётся — стирание повторится при следующем запуске. Стирание срабатывает, только когда программа на том устройстве запущена и получила отметку. На сервере и на других устройствах данные остаются. Пока устройство не вышло на связь, отметку можно снять. Сразу после отметки смените код сервера и пароль шифрования — тогда утерянное устройство не получит данные, даже если не выйдет в сеть. Там же — «Журнал входов на этом устройстве»: каждый ввод PIN-кода (верный и неверный) и вход по отпечатку, последние 50. Стирание убирает и настройки прежнего адреса /next/ и демонстрации; если хоть один ключ программы не удалился, вместо «Данные стёрты» — «Стирание не завершено» и «Повторить».</p>` },
   { id: 'monitor', title: 'Мониторинг судов', html: `
-<p><b>Дело в апелляции и кассации</b> (карточка дела → «Сайты судов» → «Найти в апелляции и кассации»): программа ищет дело по УИД на сайтах областного и кассационного судов. Нашлось — кнопка «Записать в дело» ставит ссылку и номер, дальше за делом следит мониторинг; «Не это дело» — больше не предлагать. Раз в неделю программа ищет сама, а дело, которое суд первой инстанции отправил в вышестоящий суд, — каждый день. <b>Найденное сама программа записывает в дело</b> (с версии 423): ссылку и номер, стадию «Апелляция» или «Кассация», и закрывает то, что от апелляции теряет смысл. На «Сегодня» — строка «Дело записано в апелляции: № …» с кнопкой «Отменить». Спрашивает, только если нашлось несколько дел или в деле записан другой номер. Сайт суда не ответил — поиск повторится через час, а не через неделю; в листе видно, какой суд что ответил. Не ищется: арбитраж, Мосгорсуд, апелляция на акты мировых судей; если сайт суда просит код с картинки, программа даст ссылку.</p>
+<p><b>Дело в апелляции и кассации</b> (карточка дела → «Сайты судов» → «Найти в апелляции и кассации»): программа ищет дело по УИД на сайтах областного и кассационного судов. Нашлось — кнопка «Записать в дело» ставит ссылку и номер, дальше за делом следит мониторинг; «Не это дело» — больше не предлагать. Раз в неделю программа ищет сама, а дело, которое суд первой инстанции отправил в вышестоящий суд, — каждый день. <b>Найденное сама программа записывает в дело</b> (с версии 423): ссылку и номер, стадию «Апелляция» или «Кассация», и закрывает то, что от апелляции теряет смысл. На «Сегодня» — строка «Дело записано в апелляции: № …» с кнопкой «Отменить». Само записывается только производство по жалобе на итоговый акт: в деле есть дата подачи жалобы, а производство поступило не раньше неё и не раньше обжалуемого акта (с версии 425). Иначе — например, частная жалоба, рассмотренная до решения, — программа спрашивает на «Сегодня» и в листе называет причину; спрашивает и тогда, когда нашлось несколько дел или в деле записан другой номер. Если прежняя версия записала такое производство ошибочно, программа сама уберёт его из дела, вернёт стадию и сроки в работу и сообщит строкой «Исправлено» на «Сегодня». Сайт суда не ответил — поиск повторится через час, а не через неделю; в листе видно, какой суд что ответил. Не ищется: арбитраж, Мосгорсуд, апелляция на акты мировых судей; если сайт суда просит код с картинки, программа даст ссылку.</p>
 <p><b>Данные для подачи в суд</b> (карточка дела → «Сайты судов» → «Данные для подачи»): всё, что спрашивают формы ГАС «Правосудие» и «Моего Арбитра», — по отдельным графам: фамилия, имя, отчество, индекс, серия и номер паспорта. Нажатие на строку копирует её — остаётся вставить в форму на сайте. Чего не хватает, сказано над списком.</p>
 <p><b>Поиск по сайтам судов</b> («Суды и мониторинг» → «Поиск по сайтам судов», в карточке обращения — «Проверить по сайтам судов»): фамилия участника и суды (суды ваших дел и суды региона из справочника, до 8 за раз) — коллектор открывает поиск гражданских дел первой инстанции на сайтах ГАС «Правосудие» и возвращает найденные дела: номер (ссылкой на карточку на сайте суда), дату и кратко. Полезно перед приёмом поручения — проверить доверителя, противную сторону, конфликт интересов. Нужен коллектор 3.28 и новее; запросы идут с вашей облачной функции. Сайты судов меняют страницы — если поиск ничего не находит там, где дела точно есть, сообщите автору.</p>
 <p><b>Тексты актов и расписание судьи</b> (коллектор 3.28 и личный сервер 200). Когда на сайте суда опубликован судебный акт (за последние 14 дней), коллектор кладёт его текст в событие: в листе события — «Текст акта с сайта суда» и «Сохранить в документы дела» (файл .docx в документы дела). Перед ближайшим заседанием (сегодня и два дня вперёд) коллектор читает список дел, назначенных к слушанию, и в форме заседания появляется «Расписание судьи в этот день»: другие дела того же судьи по времени и залу, ваше дело выделено — видно, насколько может задержаться начало.</p>
@@ -37091,8 +37187,13 @@ async function caseCardReplace(i) {
 // изменение: такое поле идёт «на разбор» (ask) и не перезаписывается. Участники объединяются по имени, свежие главнее. Правит fresh.
 function caseCardMergeFields(before, c, fresh) {
   const kept = [], ask = [], same = (a, b) => JSON.stringify(a === undefined ? null : a) === JSON.stringify(b === undefined ? null : b);
+  // сборка 425 (Codex 19.12.2026, № 4): ссылку инстанции за время запроса убрали или сменили («Отменить» на «Сегодня», форма дела) — судья, суд,
+  // результат и даты с прежней страницы в дело не переносятся; сроки — пересчётом по тому, что перенесено
+  const fresh0 = JSON.parse(JSON.stringify(fresh)), lost = [['linkApp', 'App', 'ap'], ['linkCass', 'Cass', 'cs']].filter(([f]) => before[f] && !same(before[f], fresh[f]));
+  const skip = new Set(lost.flatMap(([f, sfx, p]) => [f, 'judge' + sfx, 'court' + sfx, 'courtNo' + sfx, p + 'Result', p + 'DecisionDate', p + 'DecisionFullDate', 'deadlines', '_delDl']));
   for (const k of Object.keys(c)) { if (k === 'participants' || c[k] === undefined || k.startsWith('_')) continue;
     if (same(before[k], c[k])) continue;
+    if (skip.has(k)) { kept.push(k); continue; }
     // сборка 221 (Д-25): в базе уже то же значение, что на сайте (его записало автоприменение в этом же запросе), — не расхождение;
     // поля-объекты (сроки, рассмотрения) не предлагаются к замене — в деле остаются свежие
     if (!same(fresh[k], before[k]) && same(fresh[k], c[k])) continue;
@@ -37114,6 +37215,7 @@ function caseCardMergeFields(before, c, fresh) {
       if (!f0 || f0 === p || RQ.some(f => !same(f0[f], b0[f]))) continue;
       for (const f of RQ) if (!same(b0[f], p[f])) { if (p[f] === undefined) delete f0[f]; else f0[f] = JSON.parse(JSON.stringify(p[f])); }
     } }
+  if (lost.length && typeof nextActDeadlinesApply === 'function') nextActDeadlinesApply(fresh, fresh0);
   return { fresh, kept, ask };
 }
 async function caseFetchCard(caseId, opts) {
@@ -37610,8 +37712,33 @@ function uidStoreSet(id, patch) { const s = uidStore(); s[id] = { ...(s[id] || {
 function uidOpenFound(c, rec) { const no = new Set([...((rec && rec.no) || []), ...((c && Array.isArray(c.uidNo)) ? c.uidNo : [])]); return ((rec && rec.found) || []).filter(x => x && UID_INST[x.inst] && x.url && !no.has(x.url) && !(c && c[UID_INST[x.inst].link])); }
 // Codex 18.12.2026 (№ 1, 2): записывать без вопроса — только найденное по нынешнему УИД дела и не встречавшееся в прежних рассмотрениях
 const uidNorm = s => { const p = uidParse(s); return p ? p.uid : ''; };
+// сборка 425 (O-359, проверка на ПК 19.12.2026: программа сама записала как апелляцию производство по частной жалобе, рассмотренной до решения, и
+// закрыла срок апелляционной жалобы): без вопроса записывается только производство по жалобе на итоговый акт — дата подачи этой жалобы в деле
+// есть, производство поступило не раньше неё и не раньше обжалуемого акта. Иначе — вопрос на «Сегодня».
+// Дата поступления со страницы поиска — ДД.ММ.ГГГГ
+const uidIso = v => { const t = String(v || '').trim(), m = /^(\d{2})\.(\d{2})\.(\d{4})/.exec(t); return m ? m[3] + '-' + m[2] + '-' + m[1] : /^\d{4}-\d{2}-\d{2}/.test(t) ? t.slice(0, 10) : ''; };
+const uidDt = v => (typeof fmtDate === 'function' ? fmtDate(v) : v);
+const uidFiled = (c, inst) => uidIso(inst === 'ap' ? (c.kind === 'КоАП' && c.koapAppealDate) || c.apFilingDate : c.csFilingDate);
+const uidLow = (c, inst) => (typeof nxLowerAct === 'function' ? nxLowerAct(c, inst) : '');
+// поля инстанции, которые заполняет карточка дела с сайта суда
+const UID_CARD = { ap: { res: 'apResult', date: 'apDecisionDate', full: 'apDecisionFullDate', judge: 'judgeApp', court: 'courtApp', act: 'act:appeal:', cmp: 'апелляционной' }, cs: { res: 'csResult', date: 'csDecisionDate', full: 'csDecisionFullDate', judge: 'judgeCass', court: 'courtCass', act: 'act:cass:', cmp: 'кассационной' } };
+const UID_BACK = ['Жалоба возвращена', 'Оставлена без рассмотрения'];
+// производство поступило раньше обжалуемого акта
+function uidEarly(c, x) { const d = uidIso(x && x.date), low = uidLow(c, x.inst); return !!d && !!low && d < low; }
+// почему найденное не записывается само; '' — записывается
+function uidWhyNot(c, x) {
+  const d = uidIso(x.date), low = uidLow(c, x.inst), filed = uidFiled(c, x.inst), k = UID_CARD[x.inst];
+  if (uidEarly(c, x)) return 'поступило ' + uidDt(d) + ', раньше обжалуемого акта от ' + uidDt(low) + ' — возможно, частная жалоба';
+  if (!filed) return 'в деле нет даты подачи ' + k.cmp + ' жалобы';
+  if (UID_BACK.includes(c[k.res])) return 'жалоба в деле отмечена возвращённой или оставленной без рассмотрения';
+  if (low && filed < low) return 'дата жалобы в деле раньше обжалуемого акта';
+  // Codex 19.12.2026, № 8: без даты обжалуемого акта не видно, на что жалоба
+  if (!low) return 'в деле нет даты обжалуемого акта';
+  if (!d) return 'дата поступления на сайте суда не указана';
+  return d < filed ? 'поступило ' + uidDt(d) + ', раньше жалобы от ' + uidDt(filed) : '';
+}
 function uidAutoOk(c, x) {
-  if (!c || !x || !x.uid || x.uid !== uidNorm(c.caseUid)) return false;
+  if (!c || !x || !x.uid || x.uid !== uidNorm(c.caseUid) || uidWhyNot(c, x)) return false;
   const arch = JSON.stringify(Array.isArray(c.proceedings) ? c.proceedings : []);
   return !arch.includes(x.url) && !(x.no && arch.includes(x.no));
 }
@@ -37621,8 +37748,11 @@ function uidTodayItems(cases, today) {
   const s = uidStore(), out = [], now = Date.now();
   for (const c of cases || []) { const rec = c && s[c.id]; if (!rec || c._deleted || (typeof procCaseClosed === 'function' && procCaseClosed(c))) continue;
     for (const a of uidAppliedLive(c, rec, now)) out.push({ key: 'ua:' + c.id + ':' + a.url, kind: 'uid', pr: 2, date: today, caseId: c.id, title: 'Дело записано ' + UID_INST[a.inst].where + ': № ' + a.no, sub: [c.number, typeof caseClientShort === 'function' ? caseClientShort(c) : c.client].filter(Boolean).join(' · '), when: 'Найдено по УИД ' + new Date(a.at).toLocaleDateString('ru-RU'), badges: [['Записано само', 'accent']], open: `openCaseSheet('${jsq(c.id)}')`, act: { fn: `uidUndo('${jsq(c.id)}', '${jsq(a.url)}')`, label: 'Отменить', icon: 'rotate-ccw' } });
-    const f = uidOpenFound(c, rec); if (!f.length) continue;
-    out.push({ key: 'us:' + c.id + ':' + f[0].no, kind: 'uid', pr: 2, date: today, title: 'Похоже, дело уже ' + [...new Set(f.map(x => UID_INST[x.inst].where))].join(' и ') + ': № ' + f[0].no, sub: [c.number, c.client].filter(Boolean).join(' · '), when: 'Проверить', open: `openUidSearch('${jsq(c.id)}')`, badges: [] }); }
+    // сборка 425: записанное прежней сборкой не по жалобе на итоговый акт — убрано (uidRepair); вопрос о находке — после «Понятно»
+    const fx = (rec.applied || []).filter(a => a && a.fixed && !a.seen && UID_INST[a.inst] && now - a.fixed < 30 * UID_DAY);
+    for (const a of fx) out.push({ key: 'uf:' + c.id + ':' + a.url, kind: 'uid', pr: 1, date: today, caseId: c.id, title: UID_INST[a.inst].title + ' № ' + a.no + ' убрана из дела: записана ошибочно', sub: [c.number, a.why, a.left && a.left.length ? 'проверьте: ' + a.left.join(', ') : ''].filter(Boolean).join(' · '), when: 'Исправлено ' + new Date(a.fixed).toLocaleDateString('ru-RU') + ' — проверьте сроки', badges: [['Исправлено', 'accent']], open: `openCaseSheet('${jsq(c.id)}')`, act: { fn: `uidFixSeen('${jsq(c.id)}', '${jsq(a.url)}')`, label: 'Понятно', icon: 'check' } });
+    const f = uidOpenFound(c, rec); if (!f.length || fx.length) continue;
+    out.push({ key: 'us:' + c.id + ':' + f[0].no, kind: 'uid', pr: 2, date: today, title: (f.every(x => uidEarly(c, x)) ? 'Найдено производство ' : 'Похоже, дело уже ') + [...new Set(f.map(x => UID_INST[x.inst].where))].join(' и ') + ': № ' + f[0].no, sub: [c.number, c.client, uidWhyNot(c, f[0])].filter(Boolean).join(' · '), when: 'Проверить', open: `openUidSearch('${jsq(c.id)}')`, badges: [] }); }
   return out;
 }
 // один запрос к коллектору по делу; возвращает { ok, results } или { ok:false, error, old }
@@ -37644,12 +37774,12 @@ async function openUidSearch(caseId, res) {
   const c = await getOne('cases', caseId); if (!c) { toast('Дело не найдено', true); return; }
   const p = uidPlan(c), rec = uidStore()[c.id] || {}, found = uidOpenFound(c, rec), info = {};
   for (const x of (res && res.results) || []) for (const y of x.rows || []) info[String(y.url).replace(/^http:/, 'https:')] = y.info || '';
-  const row = x => `<div class="info-box uid-hit"><div><b>${esc(UID_INST[x.inst].title)}: № ${esc(x.no)}</b>${x.date ? ' · поступило ' + esc(x.date) : ''}</div>${info[x.url] ? `<p class="small muted">${esc(info[x.url])}</p>` : ''}
+  const row = x => `<div class="info-box uid-hit"><div><b>${esc(UID_INST[x.inst].title)}: № ${esc(x.no)}</b>${x.date ? ' · поступило ' + esc(x.date) : ''}</div>${info[x.url] ? `<p class="small muted">${esc(info[x.url])}</p>` : ''}${uidWhyNot(c, x) ? `<p class="small muted uid-why">Само не записано: ${esc(uidWhyNot(c, x))}.</p>` : ''}
     <div class="actions"><button type="button" class="button primary small-btn" onclick="uidApply('${jsq(c.id)}', '${jsq(x.url)}')">${icon('check')}Записать в дело</button><a class="button small-btn" href="${esc(safeExternalUrl(x.url))}" target="_blank" rel="noopener noreferrer">Открыть на сайте суда</a><button type="button" class="button small-btn" onclick="uidSkip('${jsq(c.id)}', '${jsq(x.url)}')">Не это дело</button></div></div>`;
   const line = x => { const t = (UID_INST[x.inst] || {}).title || '', where = t + ' (' + esc(x.site || '') + '): '; return x.state === 'none' ? where + 'дела нет.' : x.state === 'captcha' ? where + `сайт просит код с картинки — <a class="contact" href="${esc(safeExternalUrl(x.open || ''))}" target="_blank" rel="noopener noreferrer">откройте поиск сами</a>.` : x.state === 'found' ? '' : where + 'ответ не получен' + (x.err ? ' — ' + esc(x.err) : '') + '.'; };
   // сборка 423: без нового поиска — как ответили суды в прошлый раз
   const states = ((res && res.results) || (!res && rec.st) || []).map(line).filter(Boolean), cfg = crmCollectorSrvCfg();
-  openSheet('Дело в апелляции и кассации', `<p class="small muted">Дело ${esc(c.number || 'без номера')}${c.client ? ' · ' + esc(c.client) : ''}. Программа ищет его по УИД на сайтах областного и кассационного судов. Найденное сама программа записывает в дело, если в инстанции одно такое дело; здесь — по вашей кнопке.</p>
+  openSheet('Дело в апелляции и кассации', `<p class="small muted">Дело ${esc(c.number || 'без номера')}${c.client ? ' · ' + esc(c.client) : ''}. Программа ищет его по УИД на сайтах областного и кассационного судов. Найденное сама программа записывает в дело, если в инстанции одно такое дело и оно поступило после жалобы, записанной в деле; здесь — по вашей кнопке.</p>
     ${found.map(row).join('')}
     ${res && res.error ? `<div class="info-box warning" id="uid-err">Поиск не выполнен: ${esc(String(res.error).replace(/[.\s]+$/, ''))}.</div>` : ''}
     ${states.length ? `<div class="info-box" id="uid-states">${states.map(x => `<div>${x}</div>`).join('')}</div>` : ''}
@@ -37679,44 +37809,121 @@ async function uidApply(caseId, url, auto) {
       if (rec[f.link]) { why = 'ссылка на эту инстанцию в деле уже есть'; return false; }
       if (auto && (!uidAutoOk(rec, hit) || (Array.isArray(rec.uidNo) && rec.uidNo.includes(url)) || (typeof procCaseClosed === 'function' && procCaseClosed(rec)))) { why = 'УИД или рассмотрение дела изменились'; return false; }
       if (no && hit.no && !same(no, hit.no)) { why = 'в деле записан другой номер (' + no + '), а найден ' + hit.no + ' — сверьте и исправьте в форме дела'; return false; }
-      was = no; stage0 = rec.stage || ''; rec[f.link] = url; if (!no) rec[f.no] = hit.no; return true;
+      was = no; stage0 = rec.stage || ''; rec[f.link] = url; if (!no) rec[f.no] = hit.no;
+      // сборка 425: записано пользователем производство, поступившее раньше обжалуемого акта, — стадию и сроки этого акта оно не меняет (nxUpPriv)
+      if (uidEarly(rec, hit)) rec.uidPriv = [...new Set([...(Array.isArray(rec.uidPriv) ? rec.uidPriv : []), url])].slice(-30);
+      return true;
     });
     if (!r) { if (auto) uidStoreSet(caseId, { autoWhy: why || 'дело не найдено' }); else toast('Не записано: ' + (why || 'дело не найдено'), true); return false; }
     const c = await getOne('cases', caseId); addCaseHistoryEvent(c, f.link, '', url, 'monitor'); if (!was && hit.no) addCaseHistoryEvent(c, f.no, '', hit.no, 'monitor');
   } catch (e) { logErr('uid:apply', e); if (!auto) toast('Не удалось записать: ' + ((e && e.message) || e), true); return false; }
-  if (auto) { const rec = uidStore()[caseId] || {}; uidStoreSet(caseId, { applied: [...(rec.applied || []).filter(a => a && a.url !== url), { inst: hit.inst, url, no: hit.no, noSet: !was && !!hit.no, stage0, at: Date.now() }].slice(-6) }); }
+  if (auto) { const rec = uidStore()[caseId] || {}; uidStoreSet(caseId, { applied: [...(rec.applied || []).filter(a => a && a.url !== url), { inst: hit.inst, url, no: hit.no, date: hit.date || '', chk: 1, noSet: !was && !!hit.no, stage0, at: Date.now() }].slice(-6) }); }
   await refreshCasesCache(); if (!auto) toast(f.title + ': записано в дело № ' + hit.no);
   // суд, судья и заседания — с той же страницы, как после сохранения ссылки в форме
   if (typeof caseFetchCard === 'function') setTimeout(() => caseFetchCard(caseId, { silent: true }).catch(e => logErr('uid:card', e)), 800);
   if (typeof monLinksSync === 'function') monLinksSync(false).catch(e => logErr('uid:links', e));
   if (!auto) await openCaseSheet(caseId); return true;
 }
+// сборка 425: вернуть дело в состояние до записи находки — одна функция для «Отменить» и для исправления (uidRepair). Убирается только записанное
+// программой: ссылка, номер, а по журналу дела (jr — caseEvents) — судья, суд, результат и дата акта, если последним их записал сайт суда после
+// этой записи и значение с тех пор то же; сроки, поставленные от этой даты, — с надгробием, кроме подтверждённых и изменённых; стадия — если
+// её не меняли вручную; сроки, закрытые этой записью, — снова в работе. Ответ: { prev, back, left, dropped } — прежняя стадия, что проверить
+function uidRevert(rec, a, jr, hs) {
+  const f = UID_INST[a.inst], k = UID_CARD[a.inst], prev = JSON.parse(JSON.stringify(rec)), at = Number(a.at) || Date.now(), left = [], dropped = []; let back = '';
+  const recs = (jr || []).filter(j => j && !j._deleted).slice().sort((x, y) => Number(y.ts || 0) - Number(x.ts || 0));
+  const has = (j, n) => !!(j.fields && typeof j.fields === 'object' && Object.prototype.hasOwnProperty.call(j.fields, n)), last = n => recs.find(j => has(j, n) || j.field === n);
+  const mine = n => { const j = last(n); return !!j && Number(j.ts) >= at - 2000 && j.source === 'monitor' && String(has(j, n) ? j.fields[n] : j.to) === String(rec[n]); };
+  // номер, который после записи правил пользователь, — его, даже если значение то же
+  const noHand = recs.some(j => (j.field === f.no || has(j, f.no)) && Number(j.ts) >= at && !['auto', 'monitor'].includes(j.source));
+  rec[f.link] = ''; if (a.noSet && String(rec[f.no] || '') === a.no) { if (noHand) left.push('номер дела'); else rec[f.no] = ''; }
+  const early = typeof nxActEarly === 'function' && !!nxActEarly(prev, a.inst, prev[k.date] || prev[k.full]);
+  for (const n of [k.judge, k.court, k.res, k.date, k.full]) { if (!rec[n]) continue; if (mine(n)) rec[n] = ''; else if (early && (n === k.res || n === k.date || n === k.full)) left.push(n === k.res ? 'результат инстанции' : 'дата акта инстанции'); }
+  // срок, который пользователь правил в форме (название, заметка), не удаляется — без даты акта он помечается «Основание удалено»
+  const edited = dl => recs.some(j => j.field === 'deadline' && j.source === 'form' && String(j.to || '').startsWith('Срок изменён: ' + dl.title + ' — ') && Number(j.ts) >= Number(dl.createdAt || 0));
+  const gone = [k.date, k.full].filter(n => prev[n] && !rec[n]).map(n => prev[n]);
+  if (gone.length) for (const dl of (Array.isArray(rec.deadlines) ? rec.deadlines : []).slice()) {
+    if (!dl || !String(dl.autoKey || '').startsWith(k.act) || dl.src !== 'Судебный акт' || !gone.includes(dl.baseDate) || Number(dl.createdAt || 0) < at - 2000 || dl.confirmedAt || (dl.calcDate && dl.calcDate !== dl.date) || (dl.done && !dl.closedWhy)) continue;
+    if (edited(dl)) { left.push('срок «' + dl.title + '»'); continue; }
+    if (dl.id) rec._delDl = Object.assign({}, rec._delDl, { [dl.id]: typeof delStampAfter === 'function' ? delStampAfter(dl, (rec._delDl || {})[dl.id], Date.now()) : Date.now() });
+    rec.deadlines.splice(rec.deadlines.indexOf(dl), 1); dropped.push(dl.title);
+  }
+  const sj = last('stage'), byUser = !!sj && Number(sj.ts) >= at && !['auto', 'monitor'].includes(sj.source);
+  // Codex 18.12.2026 (№ 4): стадия — по тому, что осталось в деле (например, апелляция при отмене кассации), а не просто прежняя
+  if (a.stage0 && rec.stage === f.title && !byUser && stageRankOf(a.stage0) < stageRankOf(rec.stage)) {
+    // сборка 425: давняя дата жалобы этой же инстанции не заслоняет данные ниже (номер апелляции при отмене кассации)
+    let ev = caseStageEvidence(rec, hs); if (ev && caseStageEvOld(ev)) ev = caseStageEvidence(Object.assign({}, rec, a.inst === 'cs' ? { csFilingDate: '' } : { apFilingDate: '' }), hs);
+    const keep = ev && ev.key !== rec.stageAutoSkip && !caseStageEvOld(ev) && stageRankOf(ev.stage) > stageRankOf(a.stage0) ? ev.stage : a.stage0;
+    if (keep !== rec.stage) { back = rec.stage; rec.stage = keep; }
+    // № 6: сроки, которые ход обжалования закрыл после этой записи, — снова в работе
+    const since = localISO(new Date(at));
+    for (const dl of Array.isArray(rec.deadlines) ? rec.deadlines : []) if (dl && dl.done && dl.upAuto && String(dl.doneAt || '') >= since && stageRankOf(keep) < 2) { dl.done = false; delete dl.upAuto; delete dl.closedWhy; delete dl.doneAt; dl.note = ('Возвращён в работу: запись ' + f.title.toLowerCase() + ' отменена. ' + String(dl.note || '')).trim(); }
+    if (!gone.length && typeof nxFlowRun === 'function') nxFlowRun(rec, hs);
+  }
+  // дата акта убрана или раньше обжалуемого — закрытые по ней сроки возвращает ход обжалования (next/acts.js)
+  if ((gone.length || early) && typeof nextActDeadlinesApply === 'function') nextActDeadlinesApply(rec, prev, undefined, hs);
+  return { prev, back, left: [...new Set(left)], dropped };
+}
+// журнал дела — внутри той же записи
+function uidRevertLog(rec, a, x, source, why) {
+  const f = UID_INST[a.inst], on = p => (Array.isArray(p.deadlines) ? p.deadlines : []).filter(d => d && !d.done).map(d => d.id), was = new Set(on(x.prev)), open = (Array.isArray(rec.deadlines) ? rec.deadlines : []).filter(d => d && !d.done && !was.has(d.id)).map(d => d.title);
+  addCaseHistoryEvent(rec, f.link, a.url, '', source); if (x.back) addCaseHistoryEvent(rec, 'stage', x.back, rec.stage, source);
+  addCaseHistoryEvent(rec, 'deadline', '', [f.title + ' № ' + a.no + ' убрана из дела: ' + why, open.length ? 'сроки снова в работе: ' + open.join(', ') : '', x.dropped.length ? 'убраны сроки от чужого акта: ' + x.dropped.join(', ') : '', x.left.length ? 'проверьте: ' + x.left.join(', ') : ''].filter(Boolean).join('; '), source, typeof fsrcExtra === 'function' ? fsrcExtra(x.prev, rec) : undefined);
+}
+function uidFixSeen(caseId, url) { uidStoreSet(caseId, { applied: ((uidStore()[caseId] || {}).applied || []).map(x => x && x.url === url ? { ...x, seen: 1 } : x) }); if (typeof UI === 'object' && UI.screen === 'today' && !sheetIsOpen()) nav('today'); }
+// записанное сборками 423 и 424 (без отметки chk), которое по правилу сборки 425 записано быть не могло: причина или ''
+function uidWrongWhy(c, a, hit) {
+  const k = UID_CARD[a.inst], low = uidLow(c, a.inst), act = uidIso(c[k.date] || c[k.full]), filed = uidFiled(c, a.inst);
+  // прогон на копии живой базы 19.12.2026: жалоба этой инстанции в деле и акт вынесен не раньше неё — запись верна, какой бы ни стояла дата решения;
+  // стирается только запись без жалобы или с актом раньше самой жалобы
+  if (filed) return act && act < filed ? 'акт от ' + uidDt(act) + ' вынесен раньше жалобы от ' + uidDt(filed) + ' — производство не по ней' : '';
+  // даты решения нет или она недостоверна (совпала с датой кассации) — судить не по чему, запись остаётся
+  if (!low && (act || c.i1DecisionDate || c.koapDate || c.crimVerdictDate)) return '';
+  if (act) return act >= low ? '' : 'акт от ' + uidDt(act) + ' вынесен раньше обжалуемого от ' + uidDt(low) + ' — производство не по жалобе на него';
+  return uidWhyNot(Object.assign({}, c, { [k.res]: '' }), { inst: a.inst, date: (hit && hit.date) || a.date || '' });
+}
+// Codex 19.12.2026, № 7: ссылку уже убирали (исправление на другом устройстве, пользователь) и записали снова — это решение пользователя
+function uidReentered(jr, a) {
+  const ev = (jr || []).filter(j => j && !j._deleted && j.field === UID_INST[a.inst].link && Number(j.ts) >= Number(a.at || 0)).sort((x, y) => Number(x.ts) - Number(y.ts)), i = ev.findIndex(j => j.from === a.url && j.to !== a.url);
+  return i >= 0 && ev.slice(i + 1).some(j => j.to === a.url);
+}
+// исправление — один раз на каждую такую запись (chk); находка остаётся вопросом на «Сегодня»
+async function uidRepair() {
+  const s = uidStore(); let n = 0, hs = null;
+  for (const id of Object.keys(s)) for (const a of (s[id] && s[id].applied) || []) {
+    if (!a || a.undone || a.chk || !UID_INST[a.inst]) continue;
+    const c = await getOne('cases', id), f = UID_INST[a.inst], hit = (s[id].found || []).find(x => x && x.url === a.url); if (!c || c._deleted || (typeof procCaseClosed === 'function' && procCaseClosed(c))) continue;
+    const mark = x => { const rec = uidStore()[id] || {}; return (rec.applied || []).map(y => y && y.url === a.url ? { ...y, chk: 1, ...x } : y); };
+    let why = c[f.link] === a.url ? uidWrongWhy(c, a, hit) : ''; if (!why) { uidStoreSet(id, { applied: mark({}) }); continue; }
+    let x = null;
+    try {
+      hs = hs || await getAll('hearings'); const jr = await getCaseLinks('caseEvents', c);
+      if (uidReentered(jr, a)) { uidStoreSet(id, { applied: mark({}) }); continue; }
+      const r = await recUpdate('cases', id, rec => { if (rec[f.link] !== a.url) return false; why = uidWrongWhy(rec, a, hit); if (!why) return false; x = uidRevert(rec, a, jr, hs); uidRevertLog(rec, a, x, 'auto', why); return true; });
+      if (!r) continue;
+    } catch (e) { logErr('uid:repair', e); continue; }
+    const now = Date.now(), found = (uidStore()[id] || {}).found || [];
+    uidStoreSet(id, { applied: mark({ undone: now, fixed: now, why, left: x.left }), found: found.some(y => y && y.url === a.url) ? found : [...found, { inst: a.inst, no: a.no, date: a.date || '', url: a.url, uid: uidNorm(c.caseUid) }].slice(-20) }); n++;
+  }
+  if (n) { if (typeof refreshCasesCache === 'function') await refreshCasesCache(); if (typeof monLinksSync === 'function') monLinksSync(false).catch(e => logErr('uid:links', e)); uidTodayRefresh(); }
+  return n;
+}
 // «Отменить» на «Сегодня»: ссылка и номер, записанные самой программой, убираются (если их с тех пор не меняли), стадия возвращается прежняя,
 // найденное больше не записывается и не предлагается
 async function uidUndo(caseId, url) {
   const rec0 = uidStore()[caseId] || {}, a = (rec0.applied || []).find(x => x && x.url === url && !x.undone), f = a && UID_INST[a.inst]; if (!f) { toast('Отменять нечего', true); return false; }
-  const hs = await getAll('hearings'); let back = '';
+  const hs = await getAll('hearings'), c0 = await getOne('cases', caseId); let back = '';
   try {
+    const jr = c0 && typeof getCaseLinks === 'function' ? await getCaseLinks('caseEvents', c0) : [];
     const r = await recUpdate('cases', caseId, rec => {
       if (rec[f.link] !== url) return false;
-      rec[f.link] = ''; if (a.noSet && String(rec[f.no] || '') === a.no) rec[f.no] = '';
       rec.uidNo = [...new Set([...(Array.isArray(rec.uidNo) ? rec.uidNo : []), url])].slice(-30);
-      // Codex 18.12.2026 (№ 4): стадия — по тому, что осталось в деле (например, апелляция при отмене кассации), а не просто прежняя
-      if (a.stage0 && rec.stage === f.title && stageRankOf(a.stage0) < stageRankOf(rec.stage)) {
-        const ev = caseStageEvidence(rec, hs), keep = ev && !caseStageEvOld(ev) && stageRankOf(ev.stage) > stageRankOf(a.stage0) ? ev.stage : a.stage0;
-        if (keep !== rec.stage) { back = rec.stage; rec.stage = keep; }
-        // № 6: сроки, которые ход обжалования закрыл после этой записи, — снова в работе
-        const since = localISO(new Date(Number(a.at) || Date.now()));
-        for (const dl of Array.isArray(rec.deadlines) ? rec.deadlines : []) if (dl && dl.done && dl.upAuto && String(dl.doneAt || '') >= since && stageRankOf(keep) < 2) { dl.done = false; delete dl.upAuto; delete dl.closedWhy; delete dl.doneAt; dl.note = ('Возвращён в работу: запись ' + f.title.toLowerCase() + ' отменена. ' + String(dl.note || '')).trim(); }
-        if (typeof nxFlowRun === 'function') nxFlowRun(rec, hs);
-      }
-      return true;
+      const x = uidRevert(rec, a, jr, hs); back = x.back; uidRevertLog(rec, a, x, 'card', 'отменено вами'); return true;
     });
     if (!r) { toast('Ссылка в деле уже изменена — отменять нечего', true); return false; }
-    const c = await getOne('cases', caseId); addCaseHistoryEvent(c, f.link, url, '', 'card'); if (back) addCaseHistoryEvent(c, 'stage', back, c.stage, 'card');
   } catch (e) { logErr('uid:undo', e); toast('Не удалось отменить: ' + ((e && e.message) || e), true); return false; }
   uidStoreSet(caseId, { applied: (rec0.applied || []).map(x => x && x.url === url ? { ...x, undone: Date.now() } : x), no: [...new Set([...(rec0.no || []), url])].slice(-30) });
   await refreshCasesCache(); const c9 = await getOne('cases', caseId); toast('Отменено: ' + f.title.toLowerCase() + ' № ' + a.no + ' в дело не записана' + (back ? ', стадия — «' + (c9 && c9.stage) + '»' : ''));
+  if (typeof monLinksSync === 'function') monLinksSync(false).catch(e => logErr('uid:links', e));
   if (typeof UI === 'object' && UI.screen === 'today' && !sheetIsOpen()) nav('today'); return true;
 }
 // что записать без вопроса: по каждой инстанции — ровно одно найденное дело (несколько — решает пользователь)
@@ -37733,14 +37940,22 @@ async function uidAutoApplyAll(cases) {
 // сборка 424 (проверка на ПК 19.12.2026: дата отправки в деле есть, а стадия не поднялась): дело, где свежая (до 30 дней) дата подачи жалобы или
 // отправки в вышестоящий суд показывает инстанцию выше стадии, поднимается обходом — каким бы путём эта дата ни попала в дело. Стадию, понижённую
 // вручную по этим же данным (stageAutoSkip), не трогает (caseStageAutoCheck)
+// дата подачи или отправки, по которой ключ данных стадии (caseStageEvidence) считается свежим; '' — нет или не подходит
+function uidStageDate(c, key) {
+  const m = /^(?:apf|csf|nzf):(\d{4}-\d{2}-\d{2})$/.exec(key); if (m) return m[1];
+  const u = { 'ap:': ['ap', 'apSentUp', 'apResult'], 'cs:': ['cs', 'csSentUp', 'csResult'], 'nz:': ['nz', 'nzSentUp', 'nzResult'] }[String(key).slice(0, 3)]; if (!u || UID_BACK.includes(c[u[2]])) return '';
+  const d = uidIso(caseStageLate({ _d: u[0] === 'nz' ? c.nzFilingDate : uidFiled(c, u[0]), _s: c[u[1]] }, '_d', '_s')), low = u[0] === 'nz' ? '' : uidLow(c, u[0]); return d && !(low && d < low) ? d : '';
+}
 async function uidStageSweep() {
   if (typeof caseStageAutoCheck !== 'function') return 0; const hs = await getAll('hearings'); let n = 0;
   for (const c0 of await getAll('cases')) {
     if (!c0 || c0._deleted || (typeof procCaseClosed === 'function' && procCaseClosed(c0))) continue;
     const ev0 = caseStageAutoCheck(c0, hs);
     // Codex 19.12.2026 (№ 2): дата не в виде ГГГГ-ММ-ДД или позже сегодняшней стадию не поднимает
-    const d0 = ev0 && /^(?:apf|csf|nzf):(\d{4}-\d{2}-\d{2})$/.exec(ev0.key);
-    if (!d0 || d0[1] > todayISO() || caseStageEvOld(ev0)) continue;
+    // сборка 425 (проверка на ПК 19.12.2026): номер или ссылка той же инстанции при свежей дате подачи или отправки — тоже; дата раньше
+    // обжалуемого акта — нет
+    const d0 = ev0 && uidStageDate(c0, ev0.key);
+    if (!d0 || d0 > todayISO() || caseStageEvOld({ key: 'apf:' + d0 })) continue;
     const c = await getOne('cases', c0.id); const ev = c && caseStageAutoCheck(c, hs); if (!ev || ev.key !== ev0.key) continue;
     const upd0 = c._upd || 0, r = caseStageAutoApply(c, ev);
     STAGE_AUTO.busy = true;
@@ -37809,7 +38024,7 @@ async function uidAutoRun() {
   return hits;
 }
 function uidTodayRefresh() { if (typeof UI === 'object' && UI.ready && UI.screen === 'today' && !sheetIsOpen()) nav('today'); }
-function uidAutoStart() { const go = () => uidSentSweep().catch(e => logErr('uid:sent', e)).then(() => uidStageSweep()).catch(e => logErr('uid:stage', e)).then(() => uidAutoRun()).catch(e => logErr('uid:auto', e)); setTimeout(go, 60000); setInterval(go, 3600000); }
+function uidAutoStart() { const go = () => uidRepair().catch(e => logErr('uid:repair', e)).then(() => uidSentSweep()).catch(e => logErr('uid:sent', e)).then(() => uidStageSweep()).catch(e => logErr('uid:stage', e)).then(() => uidAutoRun()).catch(e => logErr('uid:auto', e)); setTimeout(go, 60000); setInterval(go, 3600000); }
 
 // ▼▼▼ ui/barcode.js
 // ═══ ui/barcode.js — трек-номер по фотографии штрихкода (O-292, п. 4; сборка 367; поручение 08.12.2026) ═══
