@@ -24,6 +24,7 @@
 //
 //  Требуется Node.js 18+ (https://nodejs.org, версия LTS). Зависимостей нет.
 //
+//  v3.44: поиск по УИД — и в суде первой инстанции (новый номер после возврата дела или отмены заочного решения).
 //  v3.43: список не пройден — следующий запуск таймера (до 3 часов) или программа продолжают с непройденных, итоги складываются; сайт, который не отвечает, не съедает время других судов;
 //         время обхода — по остатку времени функции; stale — дела, которые не читаются дольше суток.
 //  v3.42: порядок обхода — с давно не проверенных ссылок; не хватило времени — следующий запуск начинает с непройденных (O-343).
@@ -113,7 +114,7 @@ import dns from 'node:dns';
 import tls from 'node:tls';
 import crypto from 'node:crypto';
 
-const COLLECTOR_VER = '3.43';
+const COLLECTOR_VER = '3.44';
 // v3.27 (аудит сборки 188, R6): сетевые послабления (самоподписанные и просроченные сертификаты, устаревший TLS у многих *.sudrf.ru) —
 // ТОЛЬКО у запросов к сайтам судов ГАС «Правосудие» и только через отдельный транспорт (courtDispatcher). Процесс целиком их больше не
 // получает: личный сервер (с кодом), хранилище (с IAM-токеном), Telegram, API Assist, СУДиДЕЛО и загрузка обновлений проверяют сертификаты.
@@ -1272,12 +1273,14 @@ async function courtSearch(body) {
 }
 
 // v3.36 (O-292): дело в вышестоящем суде по УИД. Картотека — по коду: номер раздела сайта (delo_id) и таблица
-const US_TABLES = { g2: [5, 'g2_case'], g33: [2800001, 'g33_case'], u2: [4, 'u2_case'], u33: [2450001, 'u33_case'], p2: [42, 'p2_case'], p33: [43, 'p33_case'], adm1: [1502001, 'adm1_case'], adm2: [1513001, 'adm2_case'], adm33: [2550001, 'adm33_case'] };
+const US_TABLES = { g2: [5, 'g2_case'], g33: [2800001, 'g33_case'], u2: [4, 'u2_case'], u33: [2450001, 'u33_case'], p2: [42, 'p2_case'], p33: [43, 'p33_case'], adm1: [1502001, 'adm1_case'], adm2: [1513001, 'adm2_case'], adm33: [2550001, 'adm33_case'],
+  // v3.44 (O-368): первая инстанция; третье значение — new в адресе
+  g1: [1540005, 'g1_case', 0], p1: [41, 'p1_case', 0], u1: [1540006, 'u1_case', 0], adm: [1500001, 'adm_case', 0] };
 const US_UID = /^\d{2}[A-Z]{2}\d{4}-\d{2}-\d{4}-\d{6}-\d{2}$/;
 const US_MAX = 6, US_BUDGET_MS = 110000;
 function uidSearchUrl(site, q, uid, srv) {
   const t = US_TABLES[q]; let o = ''; try { o = new URL(site).origin; } catch (e) { return ''; }
-  return t ? `${o}/modules.php?name=sud_delo&srv_num=${srv || 1}&name_op=r&delo_id=${t[0]}&case_type=0&new=${t[0]}&delo_table=${t[1]}&${t[1]}__JUDICIAL_UIDSS=${uid}` : '';
+  return t ? `${o}/modules.php?name=sud_delo&srv_num=${srv || 1}&name_op=r&delo_id=${t[0]}&case_type=0&new=${t.length > 2 ? t[2] : t[0]}&delo_table=${t[1]}&${t[1]}__JUDICIAL_UIDSS=${uid}` : '';
 }
 // found — строки с делами; none — сайт сам ответил «не обнаружено»; captcha — просит проверочный код; иначе страница не распознана
 function uidSearchPage(html, url) {
