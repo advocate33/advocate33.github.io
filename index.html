@@ -10,8 +10,8 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Санегор">
 <link rel="manifest" id="manifest-placeholder">
-<meta name="build" content="19.12.2026 21:08 · 5493345">
-<meta name="build-no" content="429">
+<meta name="build" content="19.12.2026 22:39 · 9fe53da">
+<meta name="build-no" content="430">
 <meta name="theme-color" content="#172c48">
 <title>Санегор</title>
 <style>
@@ -16848,6 +16848,7 @@ const YC = {
   gws: 'https://serverless-apigateway.api.cloud.yandex.net/apigateways/v1/apigateways',
   triggers: 'https://serverless-triggers.api.cloud.yandex.net/triggers/v1/triggers',
   op: 'https://operation.api.cloud.yandex.net/operations/',
+  billing: 'https://billing.api.cloud.yandex.net/billing/v1/billingAccounts',
   oauthLink: 'https://oauth.yandex.ru/authorize?response_type=token&client_id=1a6990aa636648e9b2ef855fa7bec2fb' // публичный клиент Яндекс Облака (как у yc CLI)
 };
 // v194: мастер работает и в приложении для Android 1.27+ — мост AndroidApp.ycHttp(reqId, method, url, token, body) отвечает
@@ -16954,7 +16955,12 @@ async function ycDeleteKey(keyId, iam) {
 }
 const ycRand = n => Array.from(crypto.getRandomValues(new Uint8Array(n))).map(b => 'abcdefghjkmnpqrstuvwxyz23456789'[b % 31]).join('');
 const b64u8 = u8 => { let s = ''; for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000)); return btoa(s); };
-async function ycList(url, key, token) { const j = await ycApi('GET', url, token); return j[key] || []; }
+// сборка 430: списки Облако отдаёт страницами — прежний сервер мог оказаться на второй
+async function ycList(url, key, token) {
+  const out = []; let pt = '';
+  for (let i = 0; i < 30; i++) { const j = await ycApi('GET', url + (pt ? (url.includes('?') ? '&' : '?') + 'pageToken=' + encodeURIComponent(pt) : ''), token); out.push(...(j[key] || [])); pt = j.nextPageToken || ''; if (!pt) break; }
+  return out;
+}
 async function ycDeploy(o, log) {
   log = log || (() => {});
   const res = {};
@@ -16989,7 +16995,7 @@ async function ycDeploy(o, log) {
   const verOf = async (fn, what) => {
     if (!fn) return null;
     try { return await ycApi('GET', YC.versions + ':byTag?functionId=' + encodeURIComponent(fn.id) + '&tag=' + encodeURIComponent('$latest'), iam); }
-    catch (e) { if (e.status === 404) return null; throw new Error(what + ': не удалось прочитать действующую версию (' + e.message + ') — мастер остановлен до изменений, чтобы не заменить код сервера, ключи и настройки'); }
+    catch (e) { if (e.status === 404) return null; if (e.status === 401) throw e; throw new Error(what + ': не удалось прочитать действующую версию (' + e.message + ') — мастер остановлен до изменений, чтобы не заменить код сервера, ключи и настройки'); }
   };
   log('Проверяю, есть ли уже сервер в каталоге…');
   const bridge0 = await fnFind('crm-bridge'), prevB = await verOf(bridge0, 'функция crm-bridge');
@@ -17114,17 +17120,30 @@ const YC_APP_URL = YC_SITE + '/apps/Sanegor_Setup.exe';
 const YC_APK_URL = YC_SITE + '/apps/Sanegor.apk';
 const ycOnAndroid = () => typeof navigator === 'object' && /Android/i.test(navigator.userAgent || '');
 let YC_SESS = { iam: null, clouds: [], folders: [], log: [], fail: '', res: null };
+// сборка 430 (O-358; вопросы пользователя 19.12.2026 «Как человеку выбрать облако? Он не программист», «если не привязана карта… не получается
+// ничего создать»): вход в Облако помнится в памяти до закрытия программы (IAM-токен живёт 12 часов, берём с запасом 11), на диск не пишется
+const YC_IAM_MS = 11 * 3600000, YC_BILLING_URL = 'https://console.yandex.cloud/billing';
+// _ycSeq — какой лист и какой запрос сейчас на экране (запоздалый ответ прежнего отбрасывается); _ycLogin — последний начатый вход
+let _ycSeq = 0, _ycLogin = 0;
+const ycForget = () => { YC_SESS.iam = null; YC_SESS.tok = null; YC_SESS.at = 0; };
+const ycFresh = () => !!(YC_SESS.iam && YC_SESS.tok && YC_SESS.at && Date.now() - YC_SESS.at < YC_IAM_MS);
 function ycStepsHtml() {
   const L = YC_SESS.log; if (!L.length) return '';
   return `<ol class="push-stages" aria-label="Ход развёртывания">${L.map((t, i) => { const last = i === L.length - 1, st = last ? (YC_SESS.fail ? 'fail' : YC_SESS.res ? 'done' : 'active') : 'done';
     return `<li class="ps-${st}">${icon(st === 'done' ? 'check' : st === 'fail' ? 'circle-alert' : 'refresh-cw', 'icon-sm')}<span>${esc(t)}${st === 'fail' ? `<br><span class="small">${esc(YC_SESS.fail)}</span>` : ''}</span></li>`; }).join('')}</ol>`;
 }
 function openYcSetupSheet(sub) {
+  _ycSeq++;
   const connected = !!(SRV.url && SRV.secret);
   const status = `<div class="status-line ${connected ? 'good' : ''}" id="cloud-state" role="status">${icon(connected ? 'check' : 'hard-drive')}<span>${connected ? 'Сервер подключён: ' + esc(SRV.url) : 'Сервер не подключён'}</span></div>`;
   // v193 (поручение пользователя 24.10.2026): подробная инструкция со схемами (где кнопки в консоли и в программе) — раздел «Синхронизация и свой сервер»
   const helpBtn = `<div class="form-actions" style="margin:0 0 8px"><button type="button" class="button small-btn" id="cloud-help" onclick="openHelpSection('sync')">${icon('circle-help', 'icon-sm')}Инструкция со схемами: консоль, ИИ-помощник, что вставлять</button></div>`;
-  const need = `${helpBtn}<div class="section-label">Что понадобится</div><ol class="steps-list">
+  // сборка 430: где мастер сам проверяет облако и карту (есть мост), готовить их заранее не требуется
+  const need = ycSupported() ? `${helpBtn}<div class="section-label">Что понадобится</div><ol class="steps-list">
+      <li>Аккаунт Яндекса и банковская карта: без неё Яндекс не даёт создать сервер, обойти это нельзя. При обычной работе расходы — в пределах бесплатных лимитов, за хранение — рубли в месяц.</li>
+      <li>Заранее ничего готовить не нужно: после входа мастер сам проверит, есть ли облако и привязана ли карта, и покажет нужную страницу Яндекса.</li>
+      <li>Пароль шифрования базы — придумайте заранее (не короче 12 знаков) и запишите на бумаге. Он нигде не хранится и не восстанавливается.</li></ol>`
+    : `${helpBtn}<div class="section-label">Что понадобится</div><ol class="steps-list">
       <li>Аккаунт Яндекса и банковская карта: без платёжного аккаунта функции Облака не запускаются. При обычной работе расходы — в пределах бесплатных лимитов, за хранение — рубли в месяц.</li>
       <li>Облако: откройте console.yandex.cloud и войдите аккаунтом Яндекса — облако создастся само. Слева «Биллинг» → «Создать аккаунт» → «Физическое лицо» → привяжите карту → дождитесь статуса «Активен».</li>
       <li>Пароль шифрования базы — придумайте заранее (не короче 12 знаков) и запишите на бумаге. Он нигде не хранится и не восстанавливается.</li></ol>`;
@@ -17153,9 +17172,9 @@ function openYcSetupSheet(sub) {
     <section id="yc-s1"><div class="section-label step-label">Шаг 1 из 3. Яндекс Облако</div>
     <p class="small muted">Всё создаётся в <b>вашем</b> Яндекс Облаке; автор программы к нему доступа не имеет. Нужно 15–30 минут.</p>
     ${need}
-    <div class="form-actions"><a class="button" id="yc-console" href="${YC_CONSOLE}" target="_blank" rel="noopener noreferrer">${icon('landmark')}Открыть консоль Облака</a><button type="button" class="button primary" id="yc-next" onclick="ycStep(2)">${icon('chevron-right')}Облако есть, карта привязана — дальше</button></div></section>
+    <div class="form-actions"><a class="button" id="yc-console" href="${YC_CONSOLE}" target="_blank" rel="noopener noreferrer">${icon('landmark')}Открыть консоль Облака</a><button type="button" class="button${ycFresh() ? '' : ' primary'}" id="yc-next" onclick="ycStep(2)">${icon('chevron-right')}${ycFresh() ? 'Войти другим логином' : 'Дальше'}</button>${ycFresh() ? `<button type="button" class="button primary" id="yc-resume" onclick="ycResume()">${icon('shield-check')}Продолжить — вход уже выполнен</button>` : ''}</div></section>
     <section id="yc-s2" hidden><div class="section-label step-label">Шаг 2 из 3. Ключ доступа к Облаку</div>
-    <p class="small muted">${ycLoginOk() ? 'Доступ к Облаку нужен один раз, чтобы мастер создал сервер.' : 'Ключ нужен один раз, чтобы мастер создал сервер. Проще всего попросить ИИ-помощника консоли: он создаст ключ сам, вы только подтверждаете.'}</p>
+    <div id="yc-login"><p class="small muted">${ycLoginOk() ? 'Доступ к Облаку нужен один раз, чтобы мастер создал сервер.' : 'Ключ нужен один раз, чтобы мастер создал сервер. Проще всего попросить ИИ-помощника консоли: он создаст ключ сам, вы только подтверждаете.'}</p>
     ${ycYaLoginHtml()}
     <details class="help-text"${ycLoginOk() ? '' : ' open'} id="cloud-ai-way"><summary><b>Способ 1 — ИИ-помощник консоли Облака создаёт ключ</b>${ycLoginOk() ? '' : ' (рекомендуем)'}</summary>
       ${ycAiStepsHtml('key')}</details>
@@ -17177,13 +17196,14 @@ function openYcSetupSheet(sub) {
     <div class="form-grid"><label class="field wide"><span>Ответ ИИ-помощника целиком, содержимое файла ключа, IAM-токен или строка y0_</span><textarea id="cloud-oauth" rows="4" autocomplete="off" spellcheck="false" placeholder="{ &quot;id&quot;: …, &quot;service_account_id&quot;: …, &quot;private_key&quot;: … }  или  t1.…  или  y0_…"></textarea></label></div>
     <div class="form-grid" id="cloud-key-ids" hidden>${fInput('cloud-key-id', 'Идентификатор ключа (id)', '', 'autocomplete="off" spellcheck="false" placeholder="aje…"')}${fInput('cloud-sa-id', 'Идентификатор сервисного аккаунта', '', 'autocomplete="off" spellcheck="false" placeholder="aje…"')}</div>
     <p class="small muted">Вставленное используется только сейчас и нигде не сохраняется.</p>
-    <div class="form-actions"><button type="button" class="button" onclick="ycStep(1)">Назад</button><button type="button" class="button primary" id="cloud-connect" onclick="ycConnect()">${icon('shield-check')}Подключиться к Облаку</button></div>
+    <div class="form-actions"><button type="button" class="button" onclick="ycStep(1)">Назад</button><button type="button" class="button primary" id="cloud-connect" onclick="ycConnect()">${icon('shield-check')}Подключиться к Облаку</button></div></div>
     <div id="cloud-where" aria-live="polite"></div></section>
     <section id="yc-s3" hidden><div class="section-label step-label">Шаг 3 из 3. Пароль</div>
-    <div class="status-line good" role="status">${icon('check')}<span>Облако подключено</span></div>
+    <div class="status-line good" role="status">${icon('check')}<span id="yc-s3-state">Облако подключено</span></div>
+    <div id="cloud-which"></div>
     <div class="form-grid">${fInput('cloud-pass', 'Пароль шифрования базы', '', 'type="password" autocomplete="new-password"')}${fInput('cloud-pass2', 'Повторите пароль', '', 'type="password" autocomplete="new-password"')}</div>
     <p class="small muted" id="cloud-pass-note">Пароль — не короче 12 знаков. Впишите его — и мастер сам включит обмен: отправит базу этого устройства на сервер зашифрованной и включит автообмен. Пароль знаете только вы, он нигде не хранится, кроме ваших устройств, и не восстанавливается — запишите его на бумаге. Если сервер уже работал — впишите тот же пароль, которым шифруется база. Оставите пустым — обмен включите потом в «Синхронизации».</p>
-    <details class="help-text" id="cloud-more"><summary>Дополнительно: каталог, имя бакета, суды, напоминания. Менять не обязательно</summary>
+    <details class="help-text" id="cloud-more"><summary>Дополнительно: имя бакета, суды, напоминания. Менять не обязательно</summary>
     <div id="cloud-place"></div>
     <div class="form-grid">${wide(fInput('cloud-bucket', 'Имя бакета (латиница, цифры, дефис)', bucketSuggest, 'autocomplete="off" spellcheck="false"'))}</div>
     <p class="small muted" id="cloud-cal-note">Лента календаря отдаётся по адресу самого сервера (с версии 187) — отдельный шлюз не нужен.</p>
@@ -17201,6 +17221,8 @@ function openYcSetupSheet(sub) {
 }
 function ycStep(n) {
   fErr('');
+  // сборка 430: причину «не хватает карты» человек видит одну, без полей входа; любой переход на шаг поля возвращает
+  const lg = document.getElementById('yc-login'); if (lg) lg.hidden = false;
   for (const k of [1, 2, 3]) { const el = document.getElementById('yc-s' + k); if (el) el.hidden = k !== n; }
   const cur = document.getElementById('yc-s' + n); if (cur && cur.scrollIntoView) { cur.style.scrollMarginTop = '110px'; cur.scrollIntoView({ block: 'start' }); }
 }
@@ -17318,18 +17340,25 @@ function ycYaLoginHtml() {
 }
 async function ycYandexLogin() {
   const b = document.getElementById('cloud-yalogin'), st = document.getElementById('cloud-yalogin-state');
-  if (!ycLoginOk()) return;
+  if (!ycLoginOk() || ycBusy()) return;
+  const my = ++_ycLogin, view = _ycSeq;
   if (b) b.disabled = true;
   const say = t => { if (st) { st.hidden = false; st.textContent = t; } };
-  say('Скачиваю программу Яндекса и открываю вход в браузере. Войдите логином Яндекса и вернитесь сюда — окно браузера можно закрыть.');
+  // сборка 430 (O-358, п. 1): ход загрузки приложение не сообщает — показываем, сколько уже идёт, чтобы ожидание не выглядело зависанием
+  const t0 = Date.now(), wait = 'Скачиваю программу Яндекса (около 140 МБ) и открываю вход в браузере. Войдите логином Яндекса и вернитесь сюда — окно браузера можно закрыть.';
+  say(wait);
+  const tick = typeof setInterval === 'function' ? setInterval(() => { const m = Math.floor((Date.now() - t0) / 60000); if (m) say(wait + ' Идёт ' + m + ' мин. На медленном интернете загрузка занимает до 10 минут — программу не закрывайте.'); }, 10000) : 0;
   try {
-    const tok = String(await desktopApp().ycLogin() || '').trim();
+    const tok = String(await desktopApp().ycLogin() || '').trim(); if (tick) clearInterval(tick);
+    if (my !== _ycLogin) return;
+    // вход длится минуты: мастер за это время могли закрыть или открыть заново — вход не пропадает
+    if (view !== _ycSeq || (b && b.isConnected === false)) { YC_SESS.iam = tok; YC_SESS.tok = tok; YC_SESS.at = Date.now(); if (document.getElementById('yc-s1')) await ycResume(); else toast('Вход в Яндекс выполнен. Откройте мастер сервера и нажмите «Продолжить»'); return; }
     const f = document.getElementById('cloud-oauth'); if (f) f.value = tok;
     say('Вход выполнен — подключаюсь к Облаку…');
     await ycConnect();
-    say('Вход выполнен.');
+    say(YC_SESS.iam ? 'Вход выполнен. Программа помнит его, пока открыта.' : 'Вход не принят — сообщение ниже.');
   } catch (e) { logErr('yc:login', e); say('Не получилось: ' + String((e && e.message) || e) + '. Нажмите «Войти через Яндекс» ещё раз или возьмите ключ способом ниже.'); }
-  finally { if (b) b.disabled = false; }
+  finally { if (tick) clearInterval(tick); if (b) b.disabled = false; }
 }
 async function ycConnect() {
   // v190 (урок 187): сообщение прежнего нажатия снимается при каждом новом — иначе над «Развернуть» остаётся устаревшая ошибка
@@ -17341,30 +17370,150 @@ async function ycConnect() {
     // объяснение — рядом с полями (под «Подключиться»), а не в общем блоке у «Развернуть»
     else { if (where) where.innerHTML = '<div class="info-box warning" role="alert">Вставлен только закрытый ключ. Впишите выше «Идентификатор ключа» и «Идентификатор сервисного аккаунта» (их показывает помощник или консоль: сервисный аккаунт → ключи) — или вставьте файл ключа целиком.</div>'; return; } }
   if (!tok) { fErr('Вставьте ключ сервисного аккаунта, IAM-токен или строку доступа — см. способы выше'); return; }
+  if (ycBusy()) return;
+  const my = ++_ycLogin, seq = ++_ycSeq, old = () => my !== _ycLogin || seq !== _ycSeq;
   const b = document.getElementById('cloud-connect'); if (b) b.disabled = true;
   where.innerHTML = '<p class="small muted">Подключаюсь…</p>';
   try {
-    YC_SESS.iam = await ycAccess(tok); YC_SESS.tok = tok;
-    YC_SESS.clouds = await ycList(YC.clouds, 'clouds', YC_SESS.iam);
-    if (!YC_SESS.clouds.length) { where.innerHTML = '<div class="info-box warning">В аккаунте нет облаков. Откройте console.yandex.cloud — облако создаётся при первом входе.</div>'; return; }
-    YC_SESS.folders = await ycList(YC.folders + '?cloudId=' + YC_SESS.clouds[0].id, 'folders', YC_SESS.iam);
-    const place = document.getElementById('cloud-place') || where; where.innerHTML = ''; place.innerHTML = `<div class="form-grid">
-      <div class="field"><label for="cloud-cloud">Облако</label><select id="cloud-cloud" onchange="ycFolders(this.value)">${YC_SESS.clouds.map(c => `<option value="${esc(c.id)}">${esc(c.name)}</option>`).join('')}</select></div>
-      <div class="field"><label for="cloud-folder">Каталог</label><select id="cloud-folder">${ycFolderOptions()}</select></div></div>
-      <p class="small muted">Лучше отдельный каталог «crm»: в нём будет только сервер программы.</p>`;
-    const go = document.getElementById('cloud-go'); if (go) go.disabled = false;
-    ycStep(3); const more = document.getElementById('cloud-more'); if (more && YC_SESS.clouds.length > 1) more.open = true;
-  } catch (e) { logErr('yc:connect', e); where.innerHTML = `<div class="info-box warning">Не удалось подключиться: ${esc(e.message)}. Проверьте, что вставлено целиком: ключ — весь файл, токен — вся строка; IAM-токен действует 12 часов, строка y0_ — до конца года выдачи; при сомнении получите новый ключ (способ 1 или 2).</div>`; }
+    ycForget(); const iam = await ycAccess(tok); if (old()) return;
+    YC_SESS.iam = iam; YC_SESS.tok = tok; YC_SESS.at = Date.now();
+    await ycAfterLogin();
+  } catch (e) { logErr('yc:connect', e); if (my !== _ycLogin) return; if (e && e.status === 401) ycForget(); where.innerHTML = `<div class="info-box warning">Не удалось подключиться: ${esc(e.message)}. Проверьте, что вставлено целиком: ключ — весь файл, токен — вся строка; IAM-токен действует 12 часов, строка y0_ — до конца года выдачи; при сомнении получите новый ключ (способ 1 или 2).</div>`; }
   finally { if (b) b.disabled = false; }
 }
-function ycFolderOptions() { return YC_SESS.folders.map(f => `<option value="${esc(f.id)}"${f.name === 'crm' ? ' selected' : ''}>${esc(f.name)}</option>`).join('') + `<option value=""${YC_SESS.folders.some(f => f.name === 'crm') ? '' : ' selected'}>＋ новый каталог «crm»</option>`; }
-async function ycFolders(cloudId) {
-  try { YC_SESS.folders = await ycList(YC.folders + '?cloudId=' + encodeURIComponent(cloudId), 'folders', YC_SESS.iam); } catch (e) { logErr('yc:folders', e); YC_SESS.folders = []; }
-  const sel = document.getElementById('cloud-folder'); if (sel) sel.innerHTML = ycFolderOptions();
+function ycFolderOptions() { return YC_SESS.folders.map(f => `<option value="${esc(f.id)}"${(YC_SESS.found ? f.id === YC_SESS.found : f.name === 'crm') ? ' selected' : ''}>${esc(f.name)}</option>`).join('') + `<option value=""${YC_SESS.found || YC_SESS.folders.some(f => f.name === 'crm') ? '' : ' selected'}>＋ новый каталог «crm»</option>`; }
+// ── сборка 430 (O-358): после входа мастер сам находит облако, прежний сервер и проверяет карту ──
+// Платёжный аккаунт облака (Billing API, документация yandex.cloud/ru/docs/billing/api-ref): 'ok' — привязан и активен; 'none' — аккаунта нет;
+// 'inactive' — есть, но не активен; 'unbound' — активный есть, но к этому облаку не привязан; 'auth' — вход устарел; 'unknown' — не узнали.
+// У ключа сервисного аккаунта прав на платежи обычно нет, пустой список у него — не доказательство: 'unknown', мастер идёт дальше
+async function ycBilling(cloudId, iam, person) {
+  const fail = e => { logErr('yc:billing', e); return e && e.status === 401 ? 'auth' : 'unknown'; };
+  let accs; try { accs = await ycList(YC.billing + '?pageSize=100', 'billingAccounts', iam); } catch (e) { return fail(e); }
+  if (!accs.length) return person ? 'none' : 'unknown';
+  let blind = false;
+  for (const a of accs) {
+    let L; try { L = await ycList(YC.billing + '/' + encodeURIComponent(a.id) + '/billableObjectBindings?pageSize=1000', 'billableObjectBindings', iam); } catch (e) { if (fail(e) === 'auth') return 'auth'; blind = true; continue; }
+    if (L.some(b => b && b.billableObject && b.billableObject.id === cloudId)) return a.active === true ? 'ok' : 'inactive';
+  }
+  if (!accs.some(a => a.active === true)) return 'inactive';
+  return blind || !person ? 'unknown' : 'unbound';
+}
+// каталоги облака и каталог, где сервер программы уже стоит (функция crm-bridge) — чтобы не создать второй сервер рядом с прежним
+async function ycSurvey(cloud, iam) {
+  const folders = await ycList(YC.folders + '?cloudId=' + encodeURIComponent(cloud.id), 'folders', iam); let found = '', part = folders.length > 60;
+  for (const f of folders.slice().sort((a, b) => (b.name === 'crm') - (a.name === 'crm')).slice(0, 60)) {
+    try { if ((await ycList(YC.fns + '?folderId=' + encodeURIComponent(f.id), 'functions', iam)).some(x => x.name === 'crm-bridge')) { found = f.id; break; } } catch (e) { if (e && e.status === 401) throw e; logErr('yc:survey', e); part = true; }
+  }
+  // part — просмотрено не всё: «сервера нет» утверждать нельзя
+  return { cloud, folders, found, part: part && !found };
+}
+// пока сервер создаётся, облако не меняют, не входят заново и второе создание не начинают
+const ycBusy = () => { if (!YC_SESS.busy) return false; fErr('Сервер уже создаётся — дождитесь конца'); return true; };
+const ycPerson = () => /^(iam|oauth)$/.test(ycAccessKind(YC_SESS.tok || ''));
+// ошибка запоздалого запроса (мастер открыт заново, вход уже другой) отбрасывается вместе с ответом: старый 401 не стирает новый вход
+async function ycAfterLogin() {
+  const seq = ++_ycSeq;
+  try { await ycLook(seq); } catch (e) { if (seq === _ycSeq) throw e; logErr('yc:stale', e); }
+}
+async function ycLook(seq) {
+  const iam = YC_SESS.iam, where = document.getElementById('cloud-where'); if (!where) return;
+  where.innerHTML = '<p class="small muted">Вход выполнен. Смотрю, какое облако есть в аккаунте и привязана ли карта…</p>';
+  const clouds = await ycList(YC.clouds, 'clouds', iam);
+  if (seq !== _ycSeq) return;
+  YC_SESS.clouds = clouds;
+  if (!YC_SESS.clouds.length) { ycGateHtml('nocloud'); return; }
+  const list = []; let part = clouds.length > 10;
+  for (const c of clouds.slice(0, 10)) { try { const x = await ycSurvey(c, iam); list.push(x); part = part || x.part; } catch (e) { if (e && e.status === 401) throw e; logErr('yc:survey', e); part = true; } }
+  if (seq !== _ycSeq) return;
+  if (!list.length) throw new Error('не удалось прочитать каталоги облака');
+  // облако: где сервер уже стоит → где карта привязана → первое; каждое проверяется, только если облаков несколько
+  let pick = list.find(x => x.found) || null, st = '';
+  if (!pick && list.length > 1) for (const x of list) { const b = await ycBilling(x.cloud.id, iam, ycPerson()); if (b === 'ok') { pick = x; st = b; break; } if (b === 'auth') { st = b; break; } }
+  pick = pick || list[0]; pick.part = part && !pick.found; st = st || await ycBilling(pick.cloud.id, iam, ycPerson());
+  if (seq !== _ycSeq) return;
+  ycPlace(pick); ycGate(st);
+}
+// место установки: облако одно — выбирать нечего, строка словами; облаков несколько — вопрос на виду, предложенное уже выбрано
+function ycPlace(p) {
+  const which = document.getElementById('cloud-which'), place = document.getElementById('cloud-place'); YC_SESS.folders = p.folders; YC_SESS.found = p.found; if (!place) return;
+  const many = YC_SESS.clouds.length > 1, f = p.folders.find(x => x.id === p.found);
+  const sel = `<div class="field"${many ? '' : ' hidden'}><label for="cloud-cloud">Облако</label><select id="cloud-cloud" onchange="ycCloudPick(this.value)">${YC_SESS.clouds.map(c => `<option value="${esc(c.id)}"${c.id === p.cloud.id ? ' selected' : ''}>${esc(c.name)}</option>`).join('')}</select></div>`;
+  const note = f ? `<div class="info-box" id="cloud-found">Сервер уже есть в каталоге «${esc(f.name)}» — мастер обновит его. Код, ключ хранилища и настройки сохранятся.</div>` : '';
+  // сервер не найден, а поиск неполный или программа уже подключена к другому — сказать до создания второго
+  const warn = f ? '' : p.part ? 'Часть каталогов просмотреть не удалось. Если сервер программы уже создавали, не создавайте второй: выберите его каталог в «Дополнительно».'
+    : SRV.url && SRV.secret ? 'Программа уже подключена к серверу, но здесь его нет — возможно, вы вошли другим логином. Создадите новый — это устройство перейдёт на него.' : '';
+  const warnHtml = warn ? `<div class="info-box warning" id="cloud-second">${warn}</div>` : '';
+  if (which) which.innerHTML = note + warnHtml + (many ? `<div class="form-grid">${sel}</div><p class="small muted" id="cloud-which-note">В аккаунте несколько облаков. ${f ? 'Выбрано то, где сервер уже стоит.' : 'Предложено подходящее — если не знаете, какое выбрать, оставьте как есть.'}</p>` : sel);
+  place.innerHTML = `<p class="small muted" id="cloud-place-line">${many ? '' : 'Облако «' + esc(p.cloud.name) + '». '}Сервер будет в каталоге «${esc(f ? f.name : 'crm')}» — отдельной папке облака. </p>
+    <button type="button" class="button small-btn" id="cloud-place-other" onclick="this.hidden=true;document.getElementById('cloud-place-line').hidden=true;document.getElementById('cloud-place-pick').hidden=false">Выбрать другой каталог</button>
+    <div class="form-grid" id="cloud-place-pick" hidden><div class="field"><label for="cloud-folder">Каталог</label><select id="cloud-folder" onchange="ycFolderPick(this.value)">${ycFolderOptions()}</select></div></div>`;
+}
+// каталог сменили вручную, а сервер найден в другом — обещание «обновит его» больше не верно
+function ycFolderPick(id) {
+  const box = document.getElementById('cloud-found'), f = YC_SESS.folders.find(x => x.id === YC_SESS.found); if (!box || !f) return;
+  const same = id === YC_SESS.found; box.className = same ? 'info-box' : 'info-box warning';
+  box.textContent = same ? 'Сервер уже есть в каталоге «' + f.name + '» — мастер обновит его. Код, ключ хранилища и настройки сохранятся.' : 'Сервер уже есть в каталоге «' + f.name + '». В выбранном каталоге мастер создаст второй, пустой, и это устройство перейдёт на него. Чтобы обновить прежний, верните каталог «' + f.name + '».';
+}
+async function ycCloudPick(cloudId) {
+  const seq = ++_ycSeq, c = YC_SESS.clouds.find(x => x.id === cloudId), go = document.getElementById('cloud-go'); if (!c || YC_SESS.busy) return; if (go) go.disabled = true; fErr('');
+  try { const p = await ycSurvey(c, YC_SESS.iam), st = await ycBilling(c.id, YC_SESS.iam, ycPerson()); if (seq !== _ycSeq) return; ycPlace(p); ycGate(st); }
+  catch (e) { logErr('yc:pick', e); if (seq === _ycSeq) { if (e && e.status === 401) ycGate('auth'); else fErr('Не удалось прочитать это облако: ' + String((e && e.message) || e) + '. Выберите облако ещё раз.'); } }
+}
+// карта привязана (или узнать нельзя) — шаг 3; иначе шаг 2 с одной понятной причиной, ссылкой и «проверить»
+function ycGate(st) {
+  if (st === 'auth') { ycForget(); ycStep(2); ycGateHtml('auth'); return; }
+  if (st === 'ok' || st === 'unknown') { ycGatePass(st); return; }
+  ycStep(2); ycGateHtml(st);
+}
+function ycGatePass(st) {
+  const where = document.getElementById('cloud-where'), go = document.getElementById('cloud-go'), line = document.getElementById('yc-s3-state'); if (where) where.innerHTML = ''; if (go) go.disabled = !!YC_SESS.busy;
+  if (line) line.textContent = st === 'ok' ? 'Облако подключено, платёжный аккаунт активен' : 'Облако подключено';
+  ycStep(3);
+}
+const YC_GATE = {
+  nocloud: ['Облака в этом аккаунте ещё нет', 'Откройте консоль Яндекса и согласитесь с условиями — облако создастся само. Затем вернитесь сюда.', 'Открыть консоль Облака', YC_CONSOLE, 'Проверить ещё раз'],
+  none: ['Похоже, карта ещё не привязана', 'Платёжного аккаунта не видно. Без карты Яндекс не даёт создать сервер. На странице Яндекса: «Создать аккаунт» → «Физическое лицо» → впишите карту. Карту вводите только на сайте Яндекса — в «Санегор» её вписывать не нужно. Яндекс может списать и вернуть небольшую сумму для проверки.', 'Привязать карту на сайте Яндекса', YC_BILLING_URL, 'Я привязал — проверить'],
+  inactive: ['Платёжный аккаунт не активен', 'Аккаунт есть, но Яндекс его ещё не включил или приостановил: карта не подтверждена, закончился пробный период или есть долг. Откройте страницу платежей — причина написана там.', 'Открыть страницу платежей', YC_BILLING_URL, 'Готово — проверить'],
+  unbound: ['Похоже, карта не привязана к этому облаку', 'Платёжный аккаунт есть, но это облако он не оплачивает. Откройте страницу платежей → ваш платёжный аккаунт → «Облака и сервисы» → привяжите облако.', 'Открыть страницу платежей', YC_BILLING_URL, 'Я привязал — проверить']
+};
+function ycGateHtml(st, again) {
+  const where = document.getElementById('cloud-where'); if (!where) return;
+  if (st === 'auth') { where.innerHTML = '<div class="info-box warning" id="cloud-gate" role="alert">Вход в Облако устарел — войдите ещё раз кнопкой выше.</div>'; return; }
+  const g = YC_GATE[st], lg = document.getElementById('yc-login'); if (lg) lg.hidden = true;
+  where.innerHTML = `<div class="info-box warning" id="cloud-gate" data-gate="${st}" role="status"><b>${esc(g[0])}</b><br>${esc(g[1])}
+    <div class="form-actions" style="margin:8px 0 0"><a class="button" id="cloud-gate-open" href="${g[2 + 1]}" target="_blank" rel="noopener noreferrer">${icon('landmark')}${esc(g[2])}</a><button type="button" class="button primary" id="cloud-gate-check" onclick="ycGateCheck()">${icon('refresh-cw')}${esc(g[4])}</button></div>
+    ${again ? `<p class="small" id="cloud-gate-again">Проверено в ${esc(new Date().toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' }))}: Яндекс пока отвечает то же. После привязки иногда проходит несколько минут.</p>` : ''}
+    ${st === 'nocloud' ? '' : `<p class="small muted" style="margin:8px 0 0">Облако оплачивает другой человек или организация? Тогда проверка этого не видит — продолжайте без неё.</p>`}
+    <div class="form-actions" style="margin:8px 0 0">${st === 'nocloud' ? '' : `<button type="button" class="button small-btn" id="cloud-gate-skip" onclick="ycGateOut(true)">Продолжить без проверки</button>`}<button type="button" class="button small-btn" id="cloud-gate-other" onclick="ycGateOut(false)">Войти другим логином</button></div></div>`;
+  const el = document.getElementById('cloud-gate'); if (el && el.scrollIntoView) el.scrollIntoView({ block: 'nearest' });
+}
+// «Продолжить без проверки» и «Войти другим логином»: идущая проверка больше не важна
+function ycGateOut(skip) { _ycSeq++; if (skip) { ycGatePass(''); return; } ycStep(2); const w = document.getElementById('cloud-where'); if (w) w.innerHTML = ''; }
+// «Я привязал — проверить»: вход не повторяется, мастер продолжает с того же места
+async function ycGateCheck() {
+  const b = document.getElementById('cloud-gate-check'), box = document.getElementById('cloud-gate'), was = box && box.dataset ? box.dataset.gate : ''; if (b) { if (b.disabled) return; b.disabled = true; }
+  if (!ycFresh()) { ycGate('auth'); return; }
+  try {
+    if (was === 'nocloud') { await ycAfterLogin(); if (!YC_SESS.clouds.length) ycGateHtml('nocloud', true); return; }
+    const seq = ++_ycSeq, cloudId = (document.getElementById('cloud-cloud') || {}).value, st = await ycBilling(cloudId, YC_SESS.iam, ycPerson()); if (seq !== _ycSeq) return;
+    if (st === 'ok' || st === 'auth') ycGate(st);
+    else if (st === 'unknown') { fErr(''); if (b) b.disabled = false; toast('Яндекс не ответил на проверку — нажмите ещё раз или «Продолжить без проверки»', true); }
+    else ycGateHtml(st, true);
+  } catch (e) { logErr('yc:gate', e); if (e && e.status === 401) { ycGate('auth'); return; } if (was === 'nocloud') ycGateHtml('nocloud', true); else if (b) b.disabled = false; toast('Не удалось проверить: ' + String((e && e.message) || e), true); }
+}
+// мастер закрыли и открыли снова — вход повторять не нужно
+async function ycResume() {
+  if (ycBusy()) return;
+  fErr(''); ycStep(2);
+  try { await ycAfterLogin(); }
+  catch (e) { logErr('yc:resume', e); if (e && e.status === 401) ycGate('auth'); else { ycStep(2); const w = document.getElementById('cloud-where'); if (w) w.innerHTML = `<div class="info-box warning">Не удалось подключиться: ${esc(String((e && e.message) || e))}. Попробуйте ещё раз или войдите заново.</div>`; } }
 }
 async function ycRunWizard() {
   fErr('');
-  const oauth = fv('cloud-oauth').trim(), bucket = fv('cloud-bucket').trim().toLowerCase();
+  if (ycBusy()) return;
+  // сборка 430: вход берётся из памяти (мастер могли открыть заново — поле шага 2 пустое); устарел — войти снова до любых изменений
+  if (YC_SESS.at && !ycFresh()) { ycGate('auth'); return; }
+  const oauth = YC_SESS.tok || '', iam = YC_SESS.iam, bucket = fv('cloud-bucket').trim().toLowerCase();
   const cloudId = (document.getElementById('cloud-cloud') || {}).value, folderId = (document.getElementById('cloud-folder') || {}).value || '';
   if (!oauth || !cloudId) { fErr('Сначала шаг 2: «Подключиться к Облаку»'); return; }
   if (!/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/.test(bucket)) { fErr('Имя бакета: от 3 до 63 знаков — латинские буквы в нижнем регистре, цифры и дефис; начинается и кончается буквой или цифрой'); return; }
@@ -17373,11 +17522,12 @@ async function ycRunWizard() {
   if (pass || pass2) { if (pass.length < 12) { fErr('Пароль шифрования базы — не короче 12 знаков'); return; } if (pass !== pass2) { fErr('Пароли не совпадают — впишите один и тот же пароль дважды'); return; } }
   const delKey = !!(document.getElementById('cloud-delkey') || {}).checked, keyId = ycKeyIdOf(YC_SESS.tok || oauth);
   const btn = document.getElementById('cloud-go'); if (btn) { if (btn.disabled) return; btn.disabled = true; }
-  YC_SESS.log = []; YC_SESS.fail = ''; YC_SESS.res = null;
+  YC_SESS.log = []; YC_SESS.fail = ''; YC_SESS.res = null; YC_SESS.busy = true;
+  const cs = document.getElementById('cloud-cloud'); if (cs) cs.disabled = true;
   const logEl = () => document.getElementById('cloud-log');
   const log = t => { YC_SESS.log.push(t); const el = logEl(); if (el) el.innerHTML = ycStepsHtml(); };
   try {
-    const res = await ycDeploy({ oauth: YC_SESS.tok || oauth, iam: YC_SESS.iam, cloudId, folderId, folderName: 'crm', bucket, withGateway: false, withCollector: !!(document.getElementById('cloud-col') || {}).checked, withTimer: !!(document.getElementById('cloud-timer') || {}).checked, withRemind: !!(document.getElementById('cloud-remind') || {}).checked, distBase: YC_DIST() }, log);
+    const res = await ycDeploy({ oauth, iam, cloudId, folderId, folderName: 'crm', bucket, withGateway: false, withCollector: !!(document.getElementById('cloud-col') || {}).checked, withTimer: !!(document.getElementById('cloud-timer') || {}).checked, withRemind: !!(document.getElementById('cloud-remind') || {}).checked, distBase: YC_DIST() }, log);
     log('Записываю настройки в программу и проверяю связь…');
     const ok = await ycApply(res);
     // сборка 207: ключ доступа к Облаку мастеру больше не нужен — удаляется им самим (IAM-токен, полученный по ключу, действует до 12 часов)
@@ -17389,7 +17539,7 @@ async function ycRunWizard() {
       try { ex = await syncEnableCore(); } catch (e) { logErr('yc:enable', e); ex = { ok: false, error: String((e && e.message) || e) }; } }
     // токен Облака после развёртывания больше не нужен — из памяти убирается: и IAM-токен, и вставленный ключ (v193, аудит 24.10.2026: прежде
     // оставался YC_SESS.tok), и само поле ввода — ключ на экране после развёртывания не нужен
-    YC_SESS.res = res; YC_SESS.iam = null; YC_SESS.tok = null; const ta = document.getElementById('cloud-oauth'); if (ta) ta.value = '';
+    YC_SESS.res = res; YC_SESS.at = 0; YC_SESS.iam = null; YC_SESS.tok = null; const ta = document.getElementById('cloud-oauth'); if (ta) ta.value = '';
     const el = logEl(); if (el) el.innerHTML = ycStepsHtml();
     const out = document.getElementById('cloud-result');
     if (out) out.innerHTML = `<div class="info-box${ok ? '' : ' warning'}" id="cloud-done">${ok ? (res.reused ? 'Сервер работает. Он уже был — его код, ключ хранилища и настройки сохранены, обновлена программа функции.' : 'Сервер работает.') : 'Сервер создан, но пока не отвечает — через минуту откройте «Синхронизация» и нажмите «Сохранить и проверить связь».'}${ex ? (ex.ok ? ' <b id="cloud-ex-on">Обмен включён</b>: база этого устройства на сервере, дальше программа обменивается сама.' : ' <span id="cloud-ex-off">Обмен не включён: ' + esc(ex.error || '') + ' — «Синхронизация» → «Включить обмен».</span>') : ''}${res.remindTimer ? '<br>Таймер напоминаний в Telegram создан (08:05 по Москве).' : ''}
@@ -17404,9 +17554,9 @@ async function ycRunWizard() {
       <div class="form-actions"><button type="button" class="button primary" id="cloud-to-sync" onclick="openSyncSheet()">${icon('refresh-cw')}Синхронизация</button><button type="button" class="button" id="cloud-pair-out" onclick="openPairOutSheet(true)">${icon('phone', 'icon-sm')}Подключить телефон</button><button type="button" class="button" id="cloud-copy-secret" onclick="ycCopySecret()">${icon('files', 'icon-sm')}Скопировать секретный код</button></div>`;
     toast(ok ? 'Сервер развёрнут и подключён' : 'Сервер развёрнут');
   } catch (e) {
-    logErr('yc:deploy', e); YC_SESS.fail = String((e && e.message) || e); const el = logEl(); if (el) el.innerHTML = ycStepsHtml();
+    logErr('yc:deploy', e); YC_SESS.fail = String((e && e.message) || e); if (e && e.status === 401) { YC_SESS.fail += ' — вход в Облако устарел, войдите снова на шаге 2'; ycForget(); } const el = logEl(); if (el) el.innerHTML = ycStepsHtml();
     fErr('Развёртывание остановилось: ' + YC_SESS.fail + '. Исправьте причину и нажмите «Создать сервер» снова — уже созданное найдётся, ничего не задвоится; код и настройки работающего сервера сохранятся.');
-  } finally { if (btn) btn.disabled = false; }
+  } finally { YC_SESS.busy = false; if (cs) cs.disabled = false; const g = document.getElementById('cloud-go') || btn; if (g) g.disabled = !YC_SESS.iam && !YC_SESS.res; }
 }
 // Записать адреса и коды в новую версию и проверить связь (пинг — без пароля шифрования; базу программа не трогает)
 async function ycApply(res) {
@@ -35071,7 +35221,7 @@ HFIG.where = { h: 250, title: 'Где в программе: Настройки 
   s += hf.num(508, 104, 2);
   return s; })() };
 // 3. Лист мастера «Свой сервер в Яндекс Облаке» (приложение для компьютера или Android 1.27+): шаги 1–3
-HFIG.wizard = { h: 236, title: 'Лист мастера «Свой сервер в Яндекс Облаке»', caption: 'Мастер в приложении для компьютера или Android: шаг 1 — Облако и карта; шаг 2 — ключ доступа (его создаёт ИИ-помощник консоли или выбирается файл) → «Подключиться к Облаку»; шаг 3 — пароль → «Создать сервер». На экране — один шаг.', svg: (() => {
+HFIG.wizard = { h: 236, title: 'Лист мастера «Свой сервер в Яндекс Облаке»', caption: 'Мастер в приложении для компьютера или Android: шаг 1 — что понадобится; шаг 2 — вход или ключ доступа (его создаёт ИИ-помощник консоли или выбирается файл) → «Подключиться к Облаку»; шаг 3 — пароль → «Создать сервер». На экране — один шаг.', svg: (() => {
   let s = hf.defs('wizard') + hf.box(10, 6, 500, 224, { rx: 8 }) + hf.t(20, 24, 'Свой сервер в Яндекс Облаке', { bold: true, fs: 13 });
   s += hf.box(20, 32, 480, 18, { fill: 'var(--surface2)', rx: 4 }) + hf.t(28, 45, 'Сервер не подключён', { fs: 10, fill: 'var(--text-muted)' });
   s += hf.num(30, 68, 2) + hf.t(46, 72, 'Шаг 2 из 3. Ключ доступа к Облаку', { bold: true, fs: 12 });
@@ -35144,6 +35294,12 @@ HFIG.topc = { h: 190, title: 'Перенос с телефона на новый
 // 8. Темы и акцентный цвет: плитки тем с миниатюрами — цвета самих тем (THEMES, ui/themes.js; единственная схема с настоящими цветами —
 // она показывает, как выглядят темы), подписи — как в листе «Настройки» (ui/sheets.js). Схема строится при показе: темы уже загружены
 // сборка 429 (O-360): выбор шрифта и вид «В суде»
+HFIG.yccard = { h: 150, title: 'Мастер сервера: карта не привязана', caption: '① Открывается страница Яндекса — карту вписывают только там. ② Вернитесь и нажмите «Я привязал — проверить»: мастер продолжит с того же места, входить заново не нужно.', svg: () => {
+  let s = hf.box(10, 10, 500, 130, { rx: 8 }) + hf.t(24, 34, 'Похоже, карта ещё не привязана', { fs: 13, bold: true });
+  s += hf.t(24, 54, 'Без карты Яндекс не даёт создать сервер.', { fs: 11, fill: 'var(--text-muted)' });
+  s += hf.btn(24, 68, 236, 26, 'Привязать карту на сайте Яндекса', false) + hf.btn(284, 68, 200, 26, 'Я привязал — проверить', true) + hf.num(24, 68, 1) + hf.num(284, 68, 2);
+  return s + hf.t(24, 122, 'Продолжить без проверки', { fs: 10.5, fill: 'var(--accent)' });
+} };
 HFIG.fonts = { h: 150, title: 'Настройки → Оформление: шрифт и вид «В суде»', caption: '① «В суде» — чёрное по белому и крупный текст одной кнопкой; второе нажатие возвращает как было. ② «Начертание» — каждая кнопка написана своим шрифтом: «Голос» и «Для чтения» встроены в программу.', svg: () => {
   const fam = id => { const f = typeof UI_FONT_FAMILIES !== 'undefined' && UI_FONT_FAMILIES.find(x => x[0] === id); return f ? f[1].replace(/"/g, "'") : 'inherit'; };
   let out = hf.box(10, 10, 500, 40, {}) + hf.t(22, 34, 'В суде', { fs: 12, bold: true }) + hf.t(150, 34, 'чёрное по белому, крупный текст', { fs: 10.5, fill: 'var(--text-muted)' });
@@ -36050,9 +36206,11 @@ ${typeof helpFig === 'function' ? helpFig('where') : ''}
 <li>Пароль шифрования базы: придумайте заранее (не короче 12 знаков) и запишите на бумаге. Он нигде не хранится и не восстанавливается; тот же пароль вводится на каждом устройстве. Это не «секретный код сервера» — код сервера мастер придумает сам.</li></ol>
 <h3>Путь А. Мастер «Свой сервер в Яндекс Облаке» в приложении для компьютера или Android</h3>
 <ol><li><b>Установите приложение</b> — для компьютера: файл Sanegor_Setup.exe с сайта программы (Windows может спросить разрешение — установщик подписан не магазином, это ожидаемо); для телефона или планшета Android: файл Sanegor.apk, версия 1.27 и новее (Android спросит, разрешить ли установку из этого источника). Ссылки на оба файла — в разделе «Начало работы» → «Скачать приложение». Кнопка скачивания есть и в самом листе «Свой сервер в Яндекс Облаке», если открыть его в браузере: на телефоне она предлагает приложение для Android, на компьютере — установщик для Windows. В браузере мастер не работает: браузер не пускает запросы к Яндекс Облаку, поэтому в браузере тот же пункт настроек показывает только инструкцию. На iPhone приложения нет — сервер создаётся с компьютера или телефона Android, а iPhone подключается по QR-коду.</li>
-<li><b>Откройте мастер</b>: в приложении «Настройки» → «Свой сервер в Яндекс Облаке». Мастер показывает по одному шагу: 1 — Облако и карта, 2 — ключ, 3 — пароль. Когда облако создано и карта привязана, нажмите «Облако есть, карта привязана — дальше». Внизу — свёрнутый «Путь Б».</li></ol>
+<li><b>Откройте мастер</b>: в приложении «Настройки» → «Свой сервер в Яндекс Облаке». Мастер показывает по одному шагу: 1 — что понадобится, 2 — вход в Облако, 3 — пароль. На первом шаге нажмите «Дальше»: облако и карту мастер проверит сам после входа. Внизу — свёрнутый «Путь Б».</li></ol>
 ${typeof helpFig === 'function' ? helpFig('wizard') : ''}
-<p id="help-yalogin"><b>Шаг 2 в приложении для компьютера 1.4.8 и новее — «Войти через Яндекс».</b> Ключ создавать не нужно: нажмите «Войти через Яндекс». Приложение скачает программу Яндекса для входа (около 140 МБ), откроет вход в браузере — войдите логином Яндекса, на котором создано облако, и вернитесь в приложение. Мастер сам подключится к Облаку и перейдёт к шагу 3. Программа Яндекса и данные входа после этого удаляются; доступ действует 12 часов — только на время работы мастера. Если кнопки нет — обновите приложение: «Настройки» → «Программа» → «Проверить обновления». На телефоне и в браузере — способы ниже.</p>
+<p id="help-yalogin"><b>Шаг 2 в приложении для компьютера 1.4.8 и новее — «Войти через Яндекс».</b> Ключ создавать не нужно: нажмите «Войти через Яндекс». Приложение скачает программу Яндекса для входа (около 140 МБ), откроет вход в браузере — войдите логином Яндекса, на котором создано облако, и вернитесь в приложение. Мастер сам подключится к Облаку и перейдёт к шагу 3. Программа Яндекса после этого удаляется. Вход программа помнит, только пока открыта: закрыли мастер и вернулись — нажмите «Продолжить — вход уже выполнен». Если кнопки нет — обновите приложение: «Настройки» → «Программа» → «Проверить обновления». На телефоне и в браузере — способы ниже.</p>
+<p id="help-yc-card"><b>Если карта не привязана.</b> Сразу после входа мастер проверяет облако и платёжный аккаунт. Чего-то не хватает — он показывает одну причину и две кнопки: первая открывает нужную страницу Яндекса, вторая — «Я привязал — проверить» — продолжает с того же места, входить заново не нужно. Карту вписывают только на сайте Яндекса. Без карты Яндекс сервер не создаёт — это его условие. Облако оплачивает другой человек или организация — «Продолжить без проверки». Облако одно — мастер выберет его сам; если сервер программы уже стоит, найдёт его и обновит, а не создаст второй.</p>
+${typeof helpFig === 'function' ? helpFig('yccard') : ''}
 <ol start="3"><li><b>Шаг 2 — ключ доступа к Облаку, способ 1: его создаёт ИИ-помощник консоли.</b> В мастере раскрыт блок «Способ 1 — ИИ-помощник консоли Облака создаёт ключ». Нажмите «Открыть консоль Облака» — откроется <a href="https://console.yandex.cloud/" target="_blank" rel="noopener noreferrer">console.yandex.cloud</a>; войдите аккаунтом Яндекса, в котором создано облако. Вверху консоли выберите своё облако и любой каталог (например, default) — помощник работает в выбранном каталоге. Затем найдите кнопку ИИ-помощника: она подписана <b>«AI-ассистент»</b> (в некоторых версиях консоли — «Чат с AI»); нажмите её — откроется окно чата. Справка Яндекса о помощнике: <a href="https://yandex.cloud/ru/docs/console/operations/ai-assistant" target="_blank" rel="noopener noreferrer">yandex.cloud/ru/docs/console/operations/ai-assistant</a>.</li></ol>
 ${typeof helpFig === 'function' ? helpFig('console') : ''}
 <ol start="4"><li><b>Что вставлять помощнику.</b> Вернитесь в мастер и нажмите «Скопировать запрос» — в буфер обмена попадёт готовый текст задания (он приведён ниже). Вставьте его в поле сообщения помощника (Ctrl+V) и отправьте. Задание просит помощника сделать ровно три вещи: создать сервисный аккаунт <b>crm-admin</b>, дать ему роль <b>admin</b> на уровне облака и выпустить для него <b>авторизованный ключ</b>; ничего другого он создавать не должен.</li>
