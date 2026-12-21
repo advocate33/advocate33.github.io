@@ -24,6 +24,7 @@
 //
 //  Требуется Node.js 18+ (https://nodejs.org, версия LTS). Зависимостей нет.
 //
+//  v3.45: материалы по УИД после решения (судебные расходы и другие) — раз в три дня на сайте суда первой инстанции; действия matstate и matcheck.
 //  v3.44: поиск по УИД — и в суде первой инстанции (новый номер после возврата дела или отмены заочного решения).
 //  v3.43: список не пройден — следующий запуск таймера (до 3 часов) или программа продолжают с непройденных, итоги складываются; сайт, который не отвечает, не съедает время других судов;
 //         время обхода — по остатку времени функции; stale — дела, которые не читаются дольше суток.
@@ -114,7 +115,7 @@ import dns from 'node:dns';
 import tls from 'node:tls';
 import crypto from 'node:crypto';
 
-const COLLECTOR_VER = '3.44';
+const COLLECTOR_VER = '3.45';
 // v3.27 (аудит сборки 188, R6): сетевые послабления (самоподписанные и просроченные сертификаты, устаревший TLS у многих *.sudrf.ru) —
 // ТОЛЬКО у запросов к сайтам судов ГАС «Правосудие» и только через отдельный транспорт (courtDispatcher). Процесс целиком их больше не
 // получает: личный сервер (с кодом), хранилище (с IAM-токеном), Telegram, API Assist, СУДиДЕЛО и загрузка обновлений проверяют сертификаты.
@@ -1275,7 +1276,9 @@ async function courtSearch(body) {
 // v3.36 (O-292): дело в вышестоящем суде по УИД. Картотека — по коду: номер раздела сайта (delo_id) и таблица
 const US_TABLES = { g2: [5, 'g2_case'], g33: [2800001, 'g33_case'], u2: [4, 'u2_case'], u33: [2450001, 'u33_case'], p2: [42, 'p2_case'], p33: [43, 'p33_case'], adm1: [1502001, 'adm1_case'], adm2: [1513001, 'adm2_case'], adm33: [2550001, 'adm33_case'],
   // v3.44 (O-368): первая инстанция; третье значение — new в адресе
-  g1: [1540005, 'g1_case', 0], p1: [41, 'p1_case', 0], u1: [1540006, 'u1_case', 0], adm: [1500001, 'adm_case', 0] };
+  g1: [1540005, 'g1_case', 0], p1: [41, 'p1_case', 0], u1: [1540006, 'u1_case', 0], adm: [1500001, 'adm_case', 0],
+  // v3.45 (O-380): производство по материалам, гражданские и КАС
+  m: [1610001, 'm_case', 0] };
 const US_UID = /^\d{2}[A-Z]{2}\d{4}-\d{2}-\d{4}-\d{6}-\d{2}$/;
 const US_MAX = 6, US_BUDGET_MS = 110000;
 function uidSearchUrl(site, q, uid, srv) {
@@ -1733,7 +1736,8 @@ function sanitizeLinksPack(pack) {
     format: 'crm-advokat-links', v: pack.v || pack.version || 1,
     exportedAt: pack.exportedAt || new Date().toISOString(),
     cases: cleanCases(pack.cases),
-    weekly: cleanCases(Array.isArray(pack.weekly) ? pack.weekly : []).slice(0, 60)
+    weekly: cleanCases(Array.isArray(pack.weekly) ? pack.weekly : []).slice(0, 60),
+    matWatch: cleanMat(pack.matWatch)
   };
 }
 function cleanCases(list) {
@@ -2242,6 +2246,106 @@ async function egrul(body) {
   } catch (e) { out.pdfError = errText(e); }
   return out;
 }
+// ── v3.45 (O-380): материалы по УИД после решения ──
+// Файл состояния: { '<УИД>|<сайт>': { ok, tried, state, err, rows: [{ id, no, date, kind, subj, url, at }] } }. Имён в нём нет.
+// ok — время последней удачной проверки: ответили все серверы картотеки и прочитаны карточки новых материалов. Сбой, код с картинки, непонятная
+// страница удачной проверкой не считаются. Карточка читается ради предмета и ради сверки УИД: сайт без поля УИД отдал бы чужие материалы.
+const MAT_KEY = 'collector/matters.json', MAT_MAX = 200, MAT_PER_RUN = 24, MAT_ROWS = 20, MAT_REPEAT_MS = 3 * 86400000 - 2 * 3600000, MAT_RETRY_MS = 3 * 3600000;
+const MAT_PAUSE_MS = Number(ENV.MAT_PAUSE_MS) || 1500, matIso = v => (/^\d{4}-\d{2}-\d{2}$/.test(String(v || '')) ? String(v) : '');
+const matKey = x => x.uid + '|' + hostOf(x.site);
+function cleanMat(list) {
+  const out = new Map();
+  for (const x of Array.isArray(list) ? list : []) {
+    const uid = String((x && x.uid) || '').trim().toUpperCase(), src = String((x && x.site) || ''); if (!US_UID.test(uid) || !/^https:/.test(src) || hostKind(src) !== 'sudrf') continue;
+    const m = { number: String(x.number || '').slice(0, 80), uid, site: new URL(src).origin + '/', from: matIso(x.from), till: matIso(x.till) }, k = matKey(m); if (!out.has(k) && out.size < MAT_MAX) out.set(k, m);
+  }
+  return [...out.values()];
+}
+// сбой чтения бакета — ошибка, а не «ничего не найдено»: иначе пустым состоянием затёрлось бы прежнее
+async function matState(iam) { const raw = await s3get(MAT_KEY, iam), j = raw ? jsonOf(raw) : null; const o = j && j.items && typeof j.items === 'object' && !Array.isArray(j.items) ? j.items : {}; return Object.fromEntries(Object.entries(o).filter(([, x]) => x && typeof x === 'object' && Array.isArray(x.rows)).map(([k, x]) => [k, { ...x, rows: x.rows.filter(y => y && y.id) }])); }
+function matPage(html, url) {
+  const rows = [];
+  for (const m of String(html || '').matchAll(/<tr[\s\S]*?<\/tr>/gi)) {
+    const a = m[0].match(/<a\b[^>]*href\s*=\s*["']([^"']*name_op=case[^"']*)["'][^>]*>([\s\S]*?)<\/a>/i); if (!a) continue;
+    let u = ''; try { u = new URL(decodeEntities(a[1]), url).href; } catch (e) { continue; }
+    const id = (u.match(/[?&]case_id=(\d+)/) || [])[1]; if (!id || !sameCourtSite(u, url) || rows.some(x => x.id === id)) continue;
+    const d = stripTags(m[0].slice(m[0].indexOf(a[0]) + a[0].length)).match(RE_DATE); rows.push({ id, no: stripTags(a[2]).replace(/\s+/g, ' ').trim().slice(0, 40), date: d ? egDate(d[1]) : '', url: u });
+  }
+  return { rows, state: rows.length ? 'found' : /данных по запросу не (обнаружено|найдено)/i.test(stripTags(html)) ? 'none' : /captcha|провер(очн|яющ)\S* (код|числ)|код с картинки/i.test(html) || pageBlocked(html) ? 'captcha' : 'unknown' };
+}
+function matField(html, name) { const m = String(html || '').match(new RegExp('<td[^>]*>(?:(?!</td>)[\\s\\S])*?' + name + '(?:(?!</td>)[\\s\\S])*</td>\\s*<td[^>]*>([\\s\\S]*?)</td>', 'i')); return m ? stripTags(m[1]).replace(/&nbsp;/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 200) : ''; }
+// одно дело: { ...прежнее, tried, state, err, ok?, rows }, fresh — найденное впервые
+async function matAsk(it, prev, till) {
+  const now = new Date().toISOString(), r = { ok: '', ...(prev || {}), tried: now, state: 'error', err: '', rows: ((prev && prev.rows) || []).slice() }, fresh = [], left = () => till - Date.now();
+  const get = async url => {
+    for (let i = 0; ; i++) {
+      if (left() < 3000) throw new Error('не хватило времени — проверка повторится');
+      const p = await fetchPageSmart(url, Math.min(40000, left()));
+      if (!courtBusy(p) && p.status !== 429) { if (p.status >= 400) throw new Error('сайт не отдал страницу (HTTP ' + p.status + ')'); return p; }
+      if (i >= 2) throw new Error('сайт суда временно не отвечает (перегружен)'); await sleep(Math.min(2500 + i * 2500, Math.max(0, left())));
+    }
+  };
+  try {
+    const found = [], ask = async srv => { const url = uidSearchUrl(it.site, 'm', it.uid, srv), p = await get(url), m = matPage(p.text, p.url || url); for (const x of m.rows) if (!found.some(y => y.id === x.id)) found.push(x); return { p, state: m.state }; };
+    const a = await ask(1); let state = a.state;
+    // картотека на нескольких серверах: проверка удачна, только если ответил каждый
+    if (state === 'found' || state === 'none') for (const srv of [...new Set([...String(a.p.text).matchAll(/srv_num=(\d)\b/g)].map(m => m[1]))].filter(x => x !== '1' && x !== '0')) { await sleep(MAT_PAUSE_MS); const b = await ask(Number(srv)); if (b.state !== 'found' && b.state !== 'none') { state = b.state; break; } if (b.state === 'found') state = 'found'; }
+    if (found.length > MAT_ROWS) { state = 'unknown'; r.err = 'сайт вернул слишком много материалов — похоже, по УИД не отбирает'; }
+    else for (const x of found) {
+      if (r.rows.some(y => y.id === x.id)) continue;
+      // не открылась одна карточка — остальные читаются, но проверка неудачная и повторится
+      await sleep(MAT_PAUSE_MS); let p; try { p = await get(x.url); } catch (e) { state = 'error'; r.err = 'карточка материала № ' + x.no + ': ' + errText(e); if (left() < 3000) break; continue; }
+      const uids = stripTags(p.text).toUpperCase().match(/\b\d{2}[A-Z]{2}\d{4}-\d{2}-\d{4}-\d{6}-\d{2}\b/g) || [];
+      if (!uids.length) { state = 'error'; r.err = 'карточка материала № ' + x.no + ' не прочитана'; continue; } if (!uids.includes(it.uid)) { state = 'unknown'; r.err = 'сайт вернул материал с другим УИД'; continue; }
+      const row = { ...x, kind: matField(p.text, 'Вид материала'), subj: matField(p.text, 'Предмет представления'), at: now }; r.rows.push(row); fresh.push(row);
+    }
+    r.state = state; if (state === 'found' || state === 'none') { r.ok = new Date().toISOString(); r.err = ''; } else if (!r.err) r.err = state === 'captcha' ? 'сайт просит код с картинки' : 'страница не распознана';
+  } catch (e) { r.state = 'error'; r.err = errText(e); }
+  r.rows = r.rows.slice(-40); return { r, fresh };
+}
+// пора ли: срок наблюдения идёт или последняя удачная проверка была раньше его конца; удачная — раз в три дня, код с картинки — так же редко
+function matDue(it, was, now) {
+  const day = mskDay(new Date(now).toISOString()), T = v => Date.parse(v || '') || 0; if (it.till && day > it.till && was && was.ok && mskDay(was.ok) > it.till) return false;
+  return now - T(was && was.ok) >= MAT_REPEAT_MS && now - T(was && was.tried) >= (was && was.state === 'captcha' ? MAT_REPEAT_MS : MAT_RETRY_MS);
+}
+// запись — поверх свежего состояния: проверка кнопкой и таймер могут идти одновременно. После записи — сверка: другой запуск мог записать своё поверх.
+// Дело, снятое с наблюдения, хранится ещё 30 дней: перечень, по которому шёл обход, мог устареть
+async function matSave(iam, done, keep) {
+  for (let i = 0; i < 3; i++) {
+    await matPut(iam, done, keep); if (MAT_PAUSE_MS > 100) await sleep(400 + Math.floor(Math.random() * 600)); const st = await matState(iam);
+    if (Object.entries(done).every(([k, r]) => st[k] && st[k].tried >= r.tried && r.rows.every(x => st[k].rows.some(y => y.id === x.id)))) return;
+  }
+}
+async function matPut(iam, done, keep) {
+  const st = await matState(iam); for (const [k, r] of Object.entries(done)) { const was = (st[k] && st[k].rows) || [], ok = [(st[k] && st[k].ok) || '', r.ok || ''].sort().pop(); st[k] = { ...r, ok, rows: r.rows.concat(was.filter(x => !r.rows.some(y => y.id === x.id))) }; }
+  if (keep) for (const k of Object.keys(st)) if (!keep.has(k) && Date.now() - (Date.parse(st[k].tried) || 0) > 30 * 86400000) delete st[k];
+  await s3put(MAT_KEY, JSON.stringify({ at: new Date().toISOString(), items: st }), iam);
+}
+const matLine = (it, x) => `• № ${x.no}${x.date ? ' от ' + x.date.split('-').reverse().join('.') : ''}${x.subj ? ' — ' + x.subj : ''}${it.number ? ' (дело ' + it.number + ')' : ''}`;
+async function matWatchRun(context, budgetMs) {
+  const out = { checked: 0, failed: 0, fresh: 0 }, till = Date.now() + budgetMs;
+  try {
+    if (!ENV.BUCKET) return out;
+    const iam = await iamToken(context), raw = await s3get(LINKS_KEY, iam), pack = raw ? sanitizeLinksPack(jsonOf(raw)) : null, list = pack ? pack.matWatch : []; if (!list.length) return out;
+    const st = await matState(iam), now = Date.now(), at = k => (st[k] && st[k].tried) || '', due = list.filter(x => matDue(x, st[matKey(x)], now)).sort((a, b) => at(matKey(a)).localeCompare(at(matKey(b)))).slice(0, MAT_PER_RUN); if (!due.length) return out;
+    // к одному сайту — по одному запросу; разных сайтов — до трёх сразу
+    const hosts = new Map(), done = {}, news = []; for (const x of due) { const h = hostOf(x.site); hosts.set(h, (hosts.get(h) || []).concat(x)); } const queue = [...hosts.values()];
+    await Promise.all(Array.from({ length: Math.min(3, queue.length) }, async () => { while (queue.length) for (const x of queue.shift()) {
+      if (till - Date.now() < 12000) return; const k = matKey(x), { r, fresh } = await matAsk(x, st[k], till); done[k] = r; if (r.ok >= r.tried) out.checked++; else out.failed++;
+      for (const y of fresh) if (!x.from || !y.date || y.date >= x.from) news.push(matLine(x, y)); await sleep(MAT_PAUSE_MS);
+    } }));
+    if (!Object.keys(done).length) return out; await matSave(iam, done, new Set(list.map(matKey))); out.fresh = news.length;
+    console.log(`Материалы по УИД: проверено ${out.checked}, не удалось ${out.failed}, новых ${news.length}`);
+    if (news.length && ENV.TG_TOKEN && ENV.TG_CHAT) await tgSend('Новые материалы на сайте суда:\n' + news.slice(0, 15).join('\n') + (news.length > 15 ? `\n… и ещё ${news.length - 15}` : ''));
+  } catch (e) { console.log('проверка материалов не выполнена: ' + errText(e)); }
+  return out;
+}
+async function matCheck(body, context) {
+  const it = cleanMat([body && body.item])[0]; if (!it) return { ok: false, error: 'УИД или сайт суда не распознан', ver: COLLECTOR_VER };
+  const iam = await iamToken(context), k = matKey(it), { r } = await matAsk(it, (await matState(iam))[k], Date.now() + 100000);
+  await matSave(iam, { [k]: r }, null); return { ok: true, key: k, item: r, ver: COLLECTOR_VER };
+}
+
 // v3.15: проверка доставки на личный сервер. Возвращает только несекретное: адрес сервера, длину кода, были ли пробелы по краям,
 // совпадает ли код с кодом программы (программа присылает SHA-256 своего кода в body.hash), и ответ сервера на ping.
 async function bridgeCheck(body) {
@@ -2287,9 +2391,11 @@ export async function handler(event, context) {
         const clean = sanitizeLinksPack(d.body.links || d.body.pack || d.body);
         // v3.18: пустой список дел — тоже перечень (программа сняла с наблюдения последнее дело); неверный формат — отказ, как прежде
         if (!clean) return fnResp(400, { ok: false, error: 'ожидается выгрузка CRM (format=crm-advokat-links) с делами и ссылками' });
-        const iam = await iamToken(context);
+        const iam = await iamToken(context), sent = d.body.links || d.body.pack || d.body;
+        // v3.45: программа до 437 поля matWatch не знает — прежний перечень наблюдения остаётся; снять всё — пустым списком
+        if (!Array.isArray(sent.matWatch)) { const was = await s3get(LINKS_KEY, iam), old = was ? sanitizeLinksPack(jsonOf(was)) : null; if (old) clean.matWatch = old.matWatch; }
         await s3put(LINKS_KEY, JSON.stringify(clean, null, 1), iam);
-        return fnResp(200, { ok: true, cases: clean.cases.length, weekly: clean.weekly.length, savedAt: new Date().toISOString() });
+        return fnResp(200, { ok: true, cases: clean.cases.length, weekly: clean.weekly.length, matWatch: clean.matWatch.length, savedAt: new Date().toISOString() });
       }
       if (d.action === 'collect') {
         // v3.43: cont — продолжить незаконченный сбор, budgetMs — время этой части: программа просит короткими частями, каждая сохраняется
@@ -2301,6 +2407,9 @@ export async function handler(event, context) {
       if (d.action === 'courtsearch') return fnResp(200, await courtSearch(d.body)); // v3.28
       // v3.36 (O-292): дело в апелляции и кассации по УИД
       if (d.action === 'uidsearch') return fnResp(200, await uidSearch(d.body));
+      // v3.45 (O-380): материалы по УИД — что найдено и проверка одного дела сейчас
+      if (d.action === 'matstate') return fnResp(200, { ok: true, items: await matState(await iamToken(context)), ver: COLLECTOR_VER });
+      if (d.action === 'matcheck') return fnResp(200, await matCheck(d.body, context));
       // v3.33 (O-178): контакты суда
       if (d.action === 'courtinfo') return fnResp(200, await courtInfo(d.body, context));
       // v3.34 (O-276): реквизиты госпошлины
@@ -2309,7 +2418,9 @@ export async function handler(event, context) {
       if (d.action === 'egrul') return fnResp(200, await egrul(d.body));
       return fnResp(400, { ok: false, error: 'unknown_action' });
     }
-    const began = Date.now(), done = await cloudCollect(context, 'timer');
+    // v3.45 (O-380): материалы — до сбора дел, коротко: после него времени может не остаться
+    const began = Date.now(); await matWatchRun(context, Math.min(75000, fnLeft(context) * 0.15));
+    const done = await cloudCollect(context, 'timer');
     // v3.34 (O-276): ежемесячный опрос реквизитов госпошлины — после сбора дел
     await courtFeePoll(context, began + (Number(ENV.BUDGET_MS) || 480000));
     return fnResp(200, done);
