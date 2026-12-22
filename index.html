@@ -10,8 +10,8 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Санегор">
 <link rel="manifest" id="manifest-placeholder">
-<meta name="build" content="21.12.2026 23:00 · fcdff878">
-<meta name="build-no" content="438">
+<meta name="build" content="22.12.2026 08:27 · b63bf1b9">
+<meta name="build-no" content="439">
 <meta name="theme-color" content="#172c48">
 <title>Санегор</title>
 <style>
@@ -10966,12 +10966,15 @@ function crmActEarlyWhy(c, field, date) {
 function crmCaseApplyCard(c, card, sfx) { // v241: sfx '' — первая инстанция, 'App' — апелляция, 'Cass' — кассация
   sfx = sfx || ''; const done = [], diff = [], ask = []; const lbl = sfx === 'App' ? ' (апелляция)' : sfx === 'Cass' ? ' (кассация)' : '';
   const before = JSON.parse(JSON.stringify(c || {}));
+  const low = !sfx && typeof caseFirstLow === 'function' && caseFirstLow(c, (card || {}).uid, (card || {}).number);
+  if (low && caseCourtHigh((card || {}).court)) return { done, diff: ['карточка вышестоящего суда («' + card.court + '») в первую инстанцию не записана — исправьте ссылку первой инстанции'], ask, oppUnknown: null, clientReq: [] };
+  const wrongCourt = low && caseCourtHigh(c.court);
   const set = (field, val, label, offer) => { if (!val) return; if (!c[field]) { c[field] = val; done.push(label + ': ' + val); }
     else if (crmMonNorm(c[field]) !== crmMonNorm(val)) { if (offer) ask.push({ field, val, label, was: c[field] }); else diff.push(label + ' — в деле «' + c[field] + '», на сайте «' + val + '»'); } }; // v266: номер и УИД можно заменить одним подтверждением
   if (!sfx && c.courtNo && card.number && crmMonNorm(c.courtNo) !== crmMonNorm(card.number) && [c.courtNoApp, c.courtNoCass].some(v => v && crmMonNorm(v) === crmMonNorm(c.courtNo))) {
     const was = c.courtNo; c.courtNo = card.number; done.push('номер дела в суде: ' + card.number + ' (было «' + was + '» — это номер вышестоящей инстанции)');
   }
-  set('courtNo' + sfx, card.number, 'номер дела в суде' + lbl, true); set('caseUid', card.uid, 'УИД', true); set('judge' + sfx, card.judge, 'судья' + lbl); set('court' + sfx, card.court, 'суд' + lbl);
+  set('courtNo' + sfx, card.number, 'номер дела в суде' + lbl, true); set('caseUid', card.uid, 'УИД', true); set('judge' + sfx, card.judge, 'судья' + lbl, wrongCourt); set('court' + sfx, card.court, 'суд' + lbl, wrongCourt);
   if (!sfx) { set('i1FilingDate', card.registered, 'дата поступления'); set('courtCategory', crmDecodeEntities(card.category), 'категория по классификатору суда'); }
   if (card.result) {
     const rk = sfx === 'App' ? ['apDecisionDate', 'apResult', 'ap', 'дата апелляционного определения', 'результат апелляции'] : sfx === 'Cass' ? ['csDecisionDate', 'csResult', 'cs', 'дата кассационного определения', 'результат кассации']
@@ -11329,11 +11332,14 @@ async function monLinksPackQuiet(url) {
   const ml = c => typeof procCollectorMatLinks === 'function' ? procCollectorMatLinks(c) : [];
   const cases = all.filter(c => c && !c._deleted && (closed(c) ? ml(c).length : (c.link || c.linkApp || c.linkCass || pl(c).length)));
   const cp = (c, s) => typeof procCurrentId === 'function' ? procCurrentId(c, s) : '';
+  const fw = c => (typeof caseFirstWrong === 'function' ? caseFirstWrong(c) : '');
+  const first = c => { const w = fw(c); if (!w) return { stage: 'Первая инстанция', courtNo: c.courtNo || '', url: c.link, cpid: cp(c, 'first') };
+    return w === 'ap' ? (c.linkApp ? null : { stage: 'Апелляция', courtNo: c.courtNoApp || c.courtNo || '', url: c.link, cpid: cp(c, 'appeal') }) : c.linkCass ? null : { stage: 'Кассация', courtNo: c.courtNoCass || c.courtNo || '', url: c.link, cpid: cp(c, 'cass') }; };
   const rows = cases.map(c => ({
     number: c.number || '', uid: c.caseUid || '', stage: c.stage || '',
     courtNo: c.courtNo || '', courtNoApp: c.courtNoApp || '', courtNoCass: c.courtNoCass || '',
     links: closed(c) ? ml(c) : [
-      c.link ? { stage: 'Первая инстанция', courtNo: c.courtNo || '', url: c.link, cpid: cp(c, 'first') } : null,
+      c.link ? first(c) : null,
       c.linkApp ? { stage: 'Апелляция', courtNo: c.courtNoApp || '', url: c.linkApp, cpid: cp(c, 'appeal') } : null,
       c.linkCass ? { stage: 'Кассация', courtNo: c.courtNoCass || '', url: c.linkCass, cpid: cp(c, 'cass') } : null
     ].filter(Boolean).concat(pl(c))
@@ -17563,12 +17569,20 @@ function hearingProcSelectHtml(c, val, isNew) {
   if (val && !opts.some(o => o[0] === val)) opts.push([val, 'рассмотрение удалено из дела']);
   return fSelect('hf-proc', 'Рассмотрение', val || '', opts);
 }
+function hearingNewCourt(c, pid) {
+  if (!c) return { court: '', judge: '' };
+  const r = pid && typeof procModel === 'function' ? procModel(c, []).find(x => x.id === pid) : null;
+  if (r) return { court: r.view.court || (r.kind === 'extra' && r.slot === 'first' ? c.court || '' : ''), judge: r.view.judge || '' };
+  if (hearingStageOf({}, c) === 'Надзор') return { court: procSlotDef('nz').courtName, judge: '' };
+  return { court: hearingCourtOf({}, c), judge: todayJudgeOf({}, c) };
+}
 async function openHearingForm(id, presetCaseNum, presetProc) {
   const prev = id ? await getOne('hearings', id) : null; if (id && !prev) { toast('Заседание не найдено', true); return; }
   const keepNum = (prev && prev.caseNum) || presetCaseNum || '';
   const cases = (await getAll('cases')).filter(c => (!c.archived && c.status !== 'Завершено') || (!!keepNum && c.number === keepNum)).sort((a, b) => String(a.number).localeCompare(String(b.number), 'ru', { numeric: true }));
   const pc = CASES_BY_NUM[presetCaseNum] || null;
-  const h = prev || { caseNum: presetCaseNum || '', court: pc ? pc.court : '', judge: pc ? pc.judge : '', status: 'Назначено', date: !id && typeof calNewDate === 'function' ? calNewDate() : '', time: typeof calNewTime === 'function' ? calNewTime() : '' };
+  const auto = hearingNewCourt(prev ? null : pc, presetProc);
+  const h = prev || { caseNum: presetCaseNum || '', court: auto.court, judge: auto.judge, status: 'Назначено', date: !id && typeof calNewDate === 'function' ? calNewDate() : '', time: typeof calNewTime === 'function' ? calNewTime() : '' };
   let jdHtml = ''; try { const hc = id && typeof judgeDayOf === 'function' ? caseOfRec(h) : null; const jd = hc ? judgeDayOf(await getAll('monitorEvents'), h, hc) : null; jdHtml = jd ? judgeDayHtml(jd, [hc.courtNo, hc.courtNoApp, hc.courtNoCass]) : ''; } catch (e) { logErr('hearing:judgeday', e); }
   const body = `${caseOpenBar('hf-caseNum', h.caseNum)}<div class="form-grid">
     ${fCasePick('hf-caseNum', 'Дело', h.caseNum, cases, 'number', true)}
@@ -17588,7 +17602,9 @@ async function openHearingForm(id, presetCaseNum, presetProc) {
   if (typeof hfTzBind === 'function') hfTzBind();
   if (prev && typeof formRecMark === 'function') formRecMark('hearings', prev);
   { const s2 = document.getElementById('hf-caseNum'); if (s2) s2.addEventListener('change', () => { const box = document.getElementById('hf-proc-box'); if (box) box.innerHTML = hearingProcSelectHtml(CASES_BY_NUM[s2.value], '', true); }); }
-  const sel = document.getElementById('hf-caseNum'); if (sel && !id) sel.onchange = () => { const c = CASES_BY_NUM[sel.value]; if (c) { if (!fv('hf-court')) document.getElementById('hf-court').value = c.court || ''; if (!fv('hf-judge')) document.getElementById('hf-judge').value = c.judge || ''; } };
+  const sel = document.getElementById('hf-caseNum'), box9 = document.getElementById('hf-proc-box');
+  const refill = () => { const c = CASES_BY_NUM[sel.value]; if (!c) return; const n = hearingNewCourt(c, fv('hf-proc')); for (const k of ['court', 'judge']) { const el = document.getElementById('hf-' + k); if (el && (!el.value || el.value === auto[k])) { el.value = n[k]; auto[k] = n[k]; } } };
+  if (sel && !id) { sel.addEventListener('change', refill); if (box9) box9.addEventListener('change', refill); }
   if (typeof poaHearingFormCheck === 'function') { ['hf-caseNum', 'hf-date', 'hf-status'].forEach(k => { const el = document.getElementById(k); if (el) el.addEventListener('change', () => { poaHearingFormCheck().catch(e => logErr('poa:hearing', e)); }); }); poaHearingFormCheck().catch(e => logErr('poa:hearing', e)); }
 }
 async function saveHearingForm(id) {
@@ -18574,9 +18590,13 @@ function caseLinkInst(url) {
 }
 const CASE_LINK_SLOT = { ap: { title: 'апелляцию', tab: 'Апелляция', link: ['linkApp', 'Ссылка на дело (апелляция)'], no: ['courtNoApp', '№ дела в апелляции'], noRe: /^(33а?|22|12)-/i },
   cs: { title: 'кассацию', tab: 'Кассация', link: ['linkCass', 'Ссылка на дело (кассация)'], no: ['courtNoCass', '№ дела в кассации'], noRe: /^(8[гау]?|88а?|77|16)-/i } };
+const caseCourtHigh = n => { const s = String(n || ''); return /(московск|петербургск|севастопольск)\S*\s+городск\S*\s+суд/i.test(s) || (/областно|краево|верховн\S*\s+суд|кассацион|апелляцион|^\s*суд\s+\S+.*автономн/i.test(s) && !/районн|(^|\s)городск|гарнизонн|мирово|участ/i.test(s)); };
+const caseCourtInst = n => { const s = String(n || ''); return !caseCourtHigh(s) || /верховн\S*\s+суд\S*\s+(рф|российск)/i.test(s) ? '' : /кассацион/i.test(s) ? 'cs' : 'ap'; };
+function caseFirstLow(c, uid, no) { const p = typeof uidParse === 'function' ? uidParse((c && c.caseUid) || uid) : null; return !!p && ['RS', 'MS'].includes(p.type) && ![c && c.courtNo, no].some(x => /^\s*3[аa]?-/i.test(String(x || ''))); }
+function caseFirstWrong(c) { return caseFirstLow(c) ? caseLinkInst(c && c.link) : ''; }
 function caseLinkMisplaced(c) {
   const inst = caseLinkInst(c && c.link); if (!inst) return null;
-  if (/област|краев|верховн|кассацион|апелляцион/i.test(String((c && c.court) || ''))) return null;
+  if (caseCourtHigh(c && c.court) && !caseFirstLow(c)) return null;
   return inst;
 }
 function caseLinkMoveModel(c) {
@@ -18587,8 +18607,11 @@ function caseLinkMoveModel(c) {
   add('link', 'Ссылка на дело (сайт суда)', s.link[0], s.link[1]);
   if (s.noRe.test(String(c.courtNo || '').trim())) add('courtNo', '№ дела в суде', s.no[0], s.no[1]);
   if (blocked.length) moves.length = 0;
+  const ci = moves.length ? caseCourtInst(c.court) : '';
+  if (ci) { const to = ci === 'cs' ? 'courtCass' : c.courtApp && !c.apCourt ? 'courtApp' : 'apCourt', j = ci === 'cs' ? 'judgeCass' : 'judgeApp', free = (a, b) => !String(a || '').trim() || !String(b || '').trim() || String(a).trim() === String(b).trim();
+    if (free(c.court, c[to]) && free(c.judge, c[j])) { moves.push({ from: 'court', to, fromLabel: 'Суд', toLabel: ci === 'cs' ? 'Суд (кассация)' : 'Суд (апелляция)', v: String(c.court).trim() }); if (String(c.judge || '').trim()) moves.push({ from: 'judge', to: j, fromLabel: 'Судья', toLabel: ci === 'cs' ? 'Судья (кассация)' : 'Судья (апелляция)', v: String(c.judge).trim() }); } }
   const curNo = String(c[s.no[0]] || '').trim(), ask = moves.length && curNo && !moves.some(x => x.to === s.no[0]) ? { label: s.no[1], cur: curNo } : null;
-  return { inst, s, moves, blocked, ask, sig: JSON.stringify([c.link || '', c.courtNo || '', c[s.link[0]] || '', c[s.no[0]] || '']) };
+  return { inst, s, moves, blocked, ask, sig: JSON.stringify([c.link || '', c.courtNo || '', c[s.link[0]] || '', c[s.no[0]] || '', c.court || '', c.judge || '', moves.map(x => x.from + '>' + x.to)]) };
 }
 async function caseLinkMoveOpen(id) {
   const c = await getOne('cases', id); if (!c) { toast('Дело не найдено', true); return; }
@@ -18599,7 +18622,7 @@ async function caseLinkMoveOpen(id) {
     ${m.ask ? `<div class="info-box warning" role="alert">«${esc(m.ask.label)}» уже заполнено: <b>${esc(m.ask.cur)}</b>. Откройте ссылку и сверьте номер дела на сайте суда — переносить, только если это то же дело.</div>
     <label class="check"><input type="checkbox" id="link-move-ok"> Ссылка относится к делу № ${esc(m.ask.cur)}</label>` : ''}
     ${m.blocked.length ? `<div class="info-box warning" role="alert">Не переносится: ${m.blocked.map(x => '«' + esc(x.toLabel) + '» уже заполнено (' + esc(x.cur) + ')').join('; ')} — ссылка и номер переносятся только вместе, чтобы номер одного дела не встал к ссылке другого. Сверьте в форме дела, вкладка «${esc(m.s.tab)}».</div>` : ''}
-    <p class="small muted">Номер дела первой инстанции (районного суда) впишите сами — он есть на сайте ${m.inst === 'ap' ? 'областного' : 'кассационного'} суда в строке о суде первой инстанции. Перенос записывается в журнал дела.</p>
+    <p class="small muted">Номер дела первой инстанции (районного суда) впишите сами — он есть на сайте ${m.inst === 'ap' ? 'областного' : 'кассационного'} суда в строке о суде первой инстанции. Проверьте и даты первой инстанции — поступления, решения: они могли прийти со страницы вышестоящего суда. Перенос записывается в журнал дела.</p>
     <div class="form-actions">${m.moves.length ? `<button type="button" class="button primary" id="link-move-go" data-id="${esc(id)}" data-sig="${esc(m.sig)}" onclick="caseLinkMoveGo(this.dataset.id, this.dataset.sig, !!(document.getElementById('link-move-ok') || {}).checked)">${icon('check')}Перенести в ${esc(m.s.title)}</button>` : ''}<button type="button" class="button" onclick="openCaseFormTab('${jsq(id)}', '${m.inst}')">${icon('pencil')}Открыть форму дела</button></div>`, true);
 }
 async function caseLinkMoveGo(id, sig, confirmed) {
@@ -18632,6 +18655,7 @@ function integrityCaseKind(cases, out) {
     if (!String(c.kind || '').trim()) { const g = caseKindGuess(c.courtNo) || caseKindGuess(c.courtNoApp); out.push({ type: 'Дела без вида', label: t + (c.client ? ' · ' + c.client : ''), detail: 'Вид не выбран — вкладки инстанций общие, сроки считаются по правилам ГПК' + (g ? '. По номеру в суде похоже на «' + g + '»' : ''), open: ['caseFormFullOpen', c.id] }); }
     const inst = caseLinkMisplaced(c);
     if (inst) out.push({ type: 'Ссылка вышестоящего суда в поле первой инстанции', label: t + (c.client ? ' · ' + c.client : ''), detail: 'Ссылка ' + (inst === 'ap' ? 'областного (краевого) суда' : 'кассационного суда') + ' стоит в «Ссылка на дело (сайт суда)», суд дела — «' + (c.court || 'не указан') + '». «Перенести в ' + CASE_LINK_SLOT[inst].title + '» — с предпросмотром', open: ['caseLinkMoveOpen', c.id] });
+    else if (caseFirstLow(c) && (caseCourtHigh(c.court) || /^\s*(33а?|22к?|8[гау]|88а?|77|16)-/i.test(String(c.courtNo || '')))) out.push({ type: 'Данные вышестоящего суда в первой инстанции', label: t + (c.client ? ' · ' + c.client : ''), detail: 'Дело начато в районном суде или у мирового судьи (по УИД), а в полях первой инстанции — суд «' + (c.court || 'не указан') + '», № ' + (c.courtNo || 'не указан') + '. Исправьте суд, номер, судью и даты первой инстанции: от даты решения считаются сроки', open: ['caseFormFullOpen', c.id] });
   }
 }
 function caseFormFullOpen(id) { return openCaseForm(id, true); }
@@ -28330,9 +28354,9 @@ function procModel(c, hearings) {
     extra.forEach(p => rows.push({ key: p.id, id: p.id, slot: def.slot, n: procMatterOf(p) ? 0 : ++n, kind: 'extra', p, view: procView(p.fields, def) }));
   }
   const mats = rows.filter(r => r.kind === 'extra' && procMatterIsRoot(r.p)).sort((a, b) => Number(a.p.createdAt || 0) - Number(b.p.createdAt || 0));
-  const matLabel = mi => 'Материал №' + (mi + 1) + ' · ' + procMatterTitle(procMatterOf(mats[mi].p)).toLowerCase();
+  const matLabel = mi => 'Материал №' + (mi + 1) + ' · ' + procMatterName(mats[mi].p).toLowerCase();
   rows.forEach(r => { const mi = mats.indexOf(r), ri = mi < 0 && r.kind === 'extra' && procMatterOf(r.p) ? mats.findIndex(x => x.id === procMatterRootId(c, r.p)) : -1;
-    r.label = mi >= 0 ? matLabel(mi) : ri >= 0 ? matLabel(ri) + ' · ' + procMatterStep(r.slot) : r.kind === 'extra' && procMatterOf(r.p) ? 'Жалоба по удалённому материалу · ' + procMatterTitle(procMatterOf(r.p)).toLowerCase() + ' · ' + procMatterStep(r.slot) : procSlotDef(r.slot).title + ' №' + r.n; r.hearings = hs.filter(h => r.kind === 'current' ? h.proceedingId === r.id || (!h.proceedingId && procHearingSlotNow(h, c) === r.slot) : h.proceedingId === r.id); });
+    r.label = mi >= 0 ? matLabel(mi) : ri >= 0 ? matLabel(ri) + ' · ' + procMatterStep(r.slot) : r.kind === 'extra' && procMatterOf(r.p) ? 'Жалоба по удалённому материалу · ' + procMatterName(r.p).toLowerCase() + ' · ' + procMatterStep(r.slot) : procSlotDef(r.slot).title + ' №' + r.n; r.hearings = hs.filter(h => r.kind === 'current' ? h.proceedingId === r.id || (!h.proceedingId && procHearingSlotNow(h, c) === r.slot) : h.proceedingId === r.id); });
   return rows;
 }
 function procLabelOf(c, id) { const r = procModel(c, []).find(x => x.id === id); return r ? r.label + (r.kind === 'archived' ? ' (прежнее)' : r.kind === 'extra' && !procMatterOf(r.p) ? ' (параллельное)' : '') : ''; }
@@ -28507,9 +28531,13 @@ function procAddApply(c, input, now) {
   if (!matter && !input.court && !input.courtNo && !input.link) return { error: 'Укажите суд, номер дела или ссылку на дело' };
   const id = input.newId || procNewId(now);
   if (Array.isArray(c.proceedings) && c.proceedings.some(p => p && p.id === id)) return { id, repeat: true };
+  if (matter && !root && /[?&]case_id=\d+/.test(String(input.link || '')) && typeof mwCard === 'function') { const k = mwCard(input.link), same = procList(c).find(p => p.status !== 'archived' && procMatterIsRoot(p) && (p.fields || {}).link && mwCard(p.fields.link) === k);
+    if (same && mwIsAuto(same.id)) { const f = same.fields; return procEditApply(c, same.id, { court: input.court || f.court, courtNo: input.courtNo || f.courtNo, judge: input.judge || f.judge, link: f.link, basis: input.basis || same.basis, matter }, now); }
+    if (same) return { id: same.id, repeat: true }; }
   const fields = procFieldsFrom(def, input); if (matter) fields.matter = matter; if (root) fields.matterOf = root.id;
   c.proceedings = (Array.isArray(c.proceedings) ? c.proceedings.slice() : []).concat([{ id, slot: input.slot, status: 'active', fields, basis: input.basis || '', createdAt: Math.max(now, procTomb(c, id) + 1), updatedAt: Math.max(now, procTomb(c, id) + 1) }]);
-  procEv(c, 'proceeding', '', (root ? 'Добавлена жалоба по материалу: ' : matter ? 'Добавлен материал: ' : 'Добавлено рассмотрение: ') + procLabelOf(c, id) + (input.basis ? '. ' + input.basis : ''), 'card');
+  if (input.auto) { const el = c.proceedings[c.proceedings.length - 1]; el.fieldsCh = {}; for (const k of Object.keys(fields)) el.fieldsCh[k] = now; el.metaCh = { slot: now, status: now, basis: now }; }
+  procEv(c, 'proceeding', '', (root ? 'Добавлена жалоба по материалу: ' : matter ? 'Добавлен материал: ' : 'Добавлено рассмотрение: ') + procLabelOf(c, id) + (input.basis ? '. ' + input.basis : ''), input.auto ? 'monitor' : 'card');
   return { id };
 }
 function procEditApply(c, id, input, now) {
@@ -28532,8 +28560,10 @@ function procRemoveApply(c, id, now) {
   const kids = procMatterIsRoot(p) ? procList(c).filter(x => x.fields && x.fields.matterOf === id) : [];
   if (kids.length) return { error: 'Сначала удалите жалобы по этому материалу: ' + kids.map(x => procLabelOf(c, x.id)).join(', ') };
   const label = procLabelOf(c, id);
+  const mwId = procMatterOf(p) && p.fields.link && typeof mwProcId === 'function' ? mwProcId(p.fields.link) : '';
+  if (mwId) c.matSeen = Object.assign({}, c.matSeen, { [uidCardKey(p.fields.link)]: now });
   c.proceedings = (c.proceedings || []).filter(x => x && x.id !== id);
-  c._delItems = Object.assign({}, c._delItems || {}); c._delItems.proceedings = Object.assign({}, c._delItems.proceedings || {}, { [id]: procStampAfter(p, now) });
+  c._delItems = Object.assign({}, c._delItems || {}); c._delItems.proceedings = Object.assign({}, c._delItems.proceedings || {}, mwId && !procList(c).some(x => x.id === mwId) ? { [mwId]: Math.max(now, procTomb(c, mwId)) } : {}, { [id]: procStampAfter(p, now) });
   procEv(c, 'proceeding', label, '', 'card');
   return { label };
 }
@@ -29255,6 +29285,8 @@ async function procUndo(caseId, procId) {
 const PROC_MATTERS = [['secure', 'Обеспечение иска'], ['unsecure', 'Отмена обеспечения иска'], ['costs', 'Судебные расходы'], ['other', 'Иной материал']];
 function procMatterOf(p) { const k = p && p.status !== 'archived' && p.fields ? String(p.fields.matter || '') : ''; return PROC_MATTERS.some(x => x[0] === k) ? k : ''; }
 function procMatterTitle(k) { return (PROC_MATTERS.find(x => x[0] === k) || ['', ''])[1]; }
+const PROC_MATTER_NAMES = [[/индексац/i, 'Индексация присуждённых сумм'], [/отсрочк|рассрочк/i, 'Отсрочка или рассрочка исполнения'], [/правопреем|замен\S* (стороны|взыскател|должник|истц|ответчик)/i, 'Правопреемство'], [/дубликат/i, 'Дубликат исполнительного листа'], [/поворот/i, 'Поворот исполнения'], [/восстановлени\S* (\S+ ){0,3}срок/i, 'Восстановление срока'], [/вновь открывш|новы\S* обстоятельств/i, 'Пересмотр по новым обстоятельствам'], [/разъяснени/i, 'Разъяснение решения'], [/описо?к|арифметическ/i, 'Исправление описки'], [/дополнительн\S* решени/i, 'Дополнительное решение'], [/отмен\S* заочн/i, 'Отмена заочного решения']];
+function procMatterName(p) { const k = procMatterOf(p), n = k === 'other' ? PROC_MATTER_NAMES.find(x => x[0].test(String(p.basis || ''))) : null; return n ? n[1] : procMatterTitle(k); }
 function procMatterIsRoot(p) { return !!procMatterOf(p) && !(p.fields && p.fields.matterOf && p.fields.matterOf !== p.id); }
 function procMatterOrphan(c, p) { return !!procMatterOf(p) && !procMatterIsRoot(p) && !procMatterRootId(c, p); }
 function procMatterRootId(c, p) {
@@ -29826,10 +29858,10 @@ HFIG.orgwait = { h: 132, title: 'Юрфирма: правки ждут руко�
   s += hf.box(350, 6, 160, 120, { rx: 8, fill: 'var(--surface2)' }) + hf.t(362, 26, 'Сотрудник', { bold: true, fs: 12 }) + hf.num(496, 22, 3) + hf.btn(362, 44, 136, 24, 'Авто 12:30', true);
   s += hf.t(362, 92, 'Правки отправлены.', { fs: 9.5, fill: 'var(--text-muted)' });
   return s; })() };
-HFIG.matwatch = { h: 150, title: 'Материалы после решения', caption: '① Вынесено решение — раз в три дня коллектор ищет материалы с тем же УИД на сайте суда. ② Нашёл — строка на «Сегодня». ③ Нажмите её: «Добавить в дело» или «Понятно».', svg: (() => {
+HFIG.matwatch = { h: 150, title: 'Материалы после решения', caption: '① Вынесено решение — раз в три дня коллектор ищет материалы с тем же УИД на сайте суда. ② Нашёл — записал материал в дело, на «Сегодня» строка с «Отменить». ③ Нажмите строку: в «Материалах по делу» — «Понятно».', svg: (() => {
   let s = hf.box(10, 6, 150, 138, { rx: 8 }) + hf.t(22, 26, 'Сайт суда', { bold: true, fs: 12 }) + hf.num(146, 22, 1) + hf.t(22, 54, 'Решение', { fs: 10 }) + hf.row(22, 66, 126, 'тот же УИД', true) + hf.t(22, 108, 'раз в три дня,', { fs: 9.5, fill: 'var(--text-muted)' }) + hf.t(22, 122, 'до конца срока и месяц', { fs: 9.5, fill: 'var(--text-muted)' });
-  s += hf.box(170, 6, 170, 138, { rx: 8 }) + hf.t(182, 26, 'Сегодня', { bold: true, fs: 12 }) + hf.num(326, 22, 2) + hf.t(182, 56, 'Подано заявление', { fs: 10, bold: true }) + hf.t(182, 70, 'о судебных расходах:', { fs: 10, bold: true }) + hf.t(182, 84, '№ 13-77/2026', { fs: 10, bold: true }) + hf.btn(182, 102, 80, 24, 'Понятно');
-  s += hf.box(350, 6, 160, 138, { rx: 8, fill: 'var(--surface2)' }) + hf.t(362, 26, 'Материалы по делу', { bold: true, fs: 11 }) + hf.num(496, 22, 3) + hf.btn(362, 44, 136, 24, 'Добавить в дело', true) + hf.btn(362, 74, 136, 24, 'Открыть на сайте суда') + hf.btn(362, 104, 136, 24, 'Проверить сейчас');
+  s += hf.box(170, 6, 170, 138, { rx: 8 }) + hf.t(182, 26, 'Сегодня', { bold: true, fs: 12 }) + hf.num(326, 22, 2) + hf.t(182, 56, 'Подано заявление', { fs: 10, bold: true }) + hf.t(182, 70, 'о судебных расходах:', { fs: 10, bold: true }) + hf.t(182, 84, '№ 13-77/2026 — в деле', { fs: 10, bold: true }) + hf.btn(182, 102, 80, 24, 'Отменить');
+  s += hf.box(350, 6, 160, 138, { rx: 8, fill: 'var(--surface2)' }) + hf.t(362, 26, 'Материалы по делу', { bold: true, fs: 11 }) + hf.num(496, 22, 3) + hf.btn(362, 44, 136, 24, 'Понятно', true) + hf.btn(362, 74, 136, 24, 'Отменить') + hf.btn(362, 104, 136, 24, 'Проверить сейчас');
   return s; })() };
 HFIG.prof = { h: 132, title: 'Кто вы: адвокат, юрист или фирма', caption: '① «Настройки» → «Дела» → «Кто вы». ② У юриста и фирмы не видно ордеров, участия по назначению, регистрационного номера и палаты. Ничего не удаляется.', svg: (() => {
   let s = hf.box(10, 6, 260, 120, { rx: 8 }) + hf.t(22, 26, 'Настройки · Дела', { bold: true, fs: 12 }) + hf.num(256, 22, 1) + hf.t(22, 48, 'Кто вы', { bold: true, fs: 10 });
@@ -30391,9 +30423,12 @@ ${typeof fsyncGuideHtml === 'function' ? fsyncGuideHtml('') : ''}
 <li id="help-mon-groups"><b>Что решить, а что просто прочитать</b> (с версии 426). Новые события в «Судах и мониторинге» разделены. «Нужно решить» — программа не может сама: дело не найдено, заседание не внесено, жалобу надо разобрать; у каждой строки написано, почему она здесь, и стоит кнопка. «К сведению» — данные уже записаны в дело или записывать нечего. Кнопки «Просмотрено» и «Всё просмотрено» убирают строки вниз, в «Просмотрено»; оттуда их можно вернуть. Ничего не удаляется: в «Все» — полный список. С версии 434 события, у которых УИД не совпадает с УИД дела, собраны в одну строку: «Открыть дело» — проверить ссылку и УИД, «Не относятся» — убрать все сразу в «Пропущенные». Одинаковые сообщения об одном акте собраны в одну строку («ещё 2 о том же акте»). В строке видны дело, доверитель и его роль, противная сторона, суд, номер, судья и результат. После возврата из дела открытая строка отмечена полосой слева.${typeof helpFig === 'function' ? helpFig('mongroups') : ''}</li>
 <li id="help-act-preview"><b>Записать дату акта: что изменится</b> (с версии 426). Когда дата на сайте суда другая, чем в деле, строка говорит «в деле: было → станет», а «Изменятся сроки» раскрывает список: какой срок появится, сдвинется или закроется. Пока вы не нажали «Записать», в деле ничего не меняется.</li>
 <li id="help-act-ask"><b>«Проверьте: дата решения»</b> (с версии 426). Программа спросит, если дата решения в деле позже мотивированного решения, совпадает с датой апелляции или кассации либо записана по строке суда, которая решением не является (возврат копии, вопрос после решения, ходатайство). Вопрос стоит на «Сегодня» и в «Судах»; в нём обе даты, строка суда и то, как изменятся сроки. Выберите «Записать …», «Убрать дату», «Оставить как есть» или «Изменить вручную». Сама программа такую дату не исправляет.</li>
-<li id="help-closed-watch"><b>Жалоба по завершённому делу</b> (с версии 403). После отметки «Завершено» программа ещё 7 месяцев раз в неделю проверяет страницу дела в суде первой инстанции, чтобы не пропустить апелляционную или кассационную жалобу (сайты судов общей юрисдикции; не больше 60 последних завершённых дел, архив не проверяется; с версии 417 — без ежедневной проверки, нужен коллектор 3.41 или новее). Если подана апелляционная или кассационная жалоба, на «Сегодня» появится строка «По завершённому делу … подана … жалоба»: «Вернуть в работу» — дело получит статус «В работе» и стадию «Апелляция» или «Кассация», дата жалобы и сроки запишутся; «×» — дело останется завершённым, и об этой жалобе программа больше не напомнит. Пока дело завершено, программа сама ничего в него не записывает: данные суда ждут в разделе «Суды и мониторинг» и попадут в дело после возврата в работу. Предстоящее заседание по такому делу видно в «Событиях судов». Кнопка «Данные с сайта суда» в карточке дела работает и у завершённого дела. Выключить: «Суды и мониторинг» → «Настройки» → «Следить за обжалованием после завершения дела».</li>
-<li id="help-matwatch"><b>Материалы после решения: судебные расходы</b> (с версии 437). После решения по гражданскому или административному (КАС) делу программа раз в три дня ищет на сайте суда первой инстанции материалы с тем же УИД — чтобы не пропустить заявление о судебных расходах. Ищет коллектор, открывать программу не нужно; завершённые и архивные дела тоже проверяются. Найденное появится на «Сегодня»: «Подано заявление о судебных расходах: № …» или «Новый материал в суде: № …» (отсрочка, индексация, правопреемство и другие). Нажмите строку — откроются «Материалы по делу», там «Добавить в дело», «Открыть на сайте суда» и «Понятно» (больше не напоминать). Там же — срок наблюдения, дата проверки и «Проверить сейчас».
+</ul>
+<h3 id="help-mon-after">После решения</h3>
+<ul><li id="help-closed-watch"><b>Жалоба по завершённому делу</b> (с версии 403). После отметки «Завершено» программа ещё 7 месяцев раз в неделю проверяет страницу дела в суде первой инстанции, чтобы не пропустить апелляционную или кассационную жалобу (сайты судов общей юрисдикции; не больше 60 последних завершённых дел, архив не проверяется; с версии 417 — без ежедневной проверки, нужен коллектор 3.41 или новее). Если подана апелляционная или кассационная жалоба, на «Сегодня» появится строка «По завершённому делу … подана … жалоба»: «Вернуть в работу» — дело получит статус «В работе» и стадию «Апелляция» или «Кассация», дата жалобы и сроки запишутся; «×» — дело останется завершённым, и об этой жалобе программа больше не напомнит. Пока дело завершено, программа сама ничего в него не записывает: данные суда ждут в разделе «Суды и мониторинг» и попадут в дело после возврата в работу. Предстоящее заседание по такому делу видно в «Событиях судов». Кнопка «Данные с сайта суда» в карточке дела работает и у завершённого дела. Выключить: «Суды и мониторинг» → «Настройки» → «Следить за обжалованием после завершения дела».</li>
+<li id="help-matwatch"><b>Материалы после решения: судебные расходы</b> (с версии 437). После решения по гражданскому или административному (КАС) делу программа раз в три дня ищет на сайте суда первой инстанции материалы с тем же УИД — чтобы не пропустить заявление о судебных расходах. Ищет коллектор, открывать программу не нужно; завершённые и архивные дела тоже проверяются. С версии 439 найденный материал программа сама записывает в дело — с номером, предметом и ссылкой, а затем читает судью, заседания и результат. На «Сегодня» появится «Подано заявление о судебных расходах: № … — записано в дело» или «Новый материал в суде: № … — записано в дело» (отсрочка, индексация, правопреемство и другие) с пометкой «Записано само». «Отменить» — убрать материал из дела, сам он больше не запишется. Нажмите строку — откроются «Материалы по делу»: «Понятно» убирает напоминание, материал остаётся в деле. Программа спрашивает, а не записывает, если один УИД стоит в двух карточках, у материала нет номера или даты либо выключено «Применять данные суда автоматически»: тогда в «Материалах по делу» есть «Добавить в дело». Там же — срок наблюдения, дата проверки и «Проверить сейчас».
 ${typeof helpFig === 'function' ? helpFig('matwatch') : ''}<br><b>До какого числа.</b> Три месяца на заявление считаются со дня вступления в силу последнего акта по делу, и к ним программа добавляет ещё месяц. Жалоба или новое рассмотрение наблюдение продлевают, после нового акта срок считается заново. Заявление, поданное ещё позже с просьбой восстановить срок, программа не увидит.<br><b>Где не ищет.</b> Суды Москвы, мировые судьи, дела без УИД в карточке, уголовные дела и дела об административных правонарушениях; в арбитражном деле заявление видно в самом деле на КАД. Если сайт суда просит код с картинки или не отвечает больше недели, а также если в деле нет УИД или ссылка первой инстанции ведёт на другой суд, на «Сегодня» появится «Материалы после решения не проверяются» — там причина по каждому делу и ссылка, чтобы посмотреть самому. Нужен коллектор 3.45 или новее, он обновляется сам. Для завершённых дел действует тот же выключатель «Следить за обжалованием после завершения дела».</li>
+<li id="help-first-court"><b>Чужой суд в первой инстанции</b> (с версии 439). Если дело начато в районном суде или у мирового судьи (это видно по УИД), данные областного, краевого и кассационного суда в поля первой инстанции не записываются: от даты решения считаются сроки. Когда в «Ссылка на дело (сайт суда)» стоит ссылка вышестоящего суда, «Данные с сайта суда» скажет об этом. Такие дела перечисляет «Проверка данных». Новое заседание берёт суд и судью той инстанции, где дело сейчас, или выбранного рассмотрения.</li>
 <li id="help-stage-back"><b>Жалоба возвращена — вернуть стадию</b> (с версии 403). Если жалоба возвращена или оставлена без рассмотрения, а дело осталось в стадии «Апелляция» или «Кассация», на «Сегодня» появится вопрос «Вернуть стадию?». Сама программа стадию не понижает; «×» — оставить как есть.</li>
 <li id="help-appeal-mark"><b>Пометка «Обжалуется»</b> (с версии 401). Если в деле записана дата подачи жалобы, а результата ещё нет, под стадиями в карточке дела видно, чья жалоба и от какого числа, а в списке дел у дела стоит значок «Обжалуется». Статус дела не меняется. Когда появится результат или жалобу вернут, пометка исчезнет сама. Если после возврата подана новая жалоба, программа запишет её дату и уберёт прежний результат; прежние сведения останутся в ленте дела. Если дата возврата неизвестна, поля не меняются, а в ленте дела появится просьба их проверить. Жалоба старше 30 дней, которую программа впервые увидела на сайте суда, стадию сама не меняет: дело появится на «Сегодня» в списке «Стадия отстаёт от данных», и стадию поднимаете вы; до этого пометки «Обжалуется» у него нет.</li>
 <li id="help-complaint-card"><b>Карточка жалобы на сайте первой инстанции</b> (с версии 400, коллектор 3.39). Вместо имени подавшего суд пишет его роль: «истец», «ответчик». Программа сравнивает её с полем «Роль доверителя»: та же роль — «Наша жалоба» (когда стороны дела прочитаны с сайта суда, иначе второй ответчик мог быть не записан), противоположная — «Жалоба оппонента». Если роль доверителя не указана, в деле несколько лиц с той же ролью или подал третье лицо, защитник, прокурор — сторона не ставится, её выбираете вы в листе события. Там же видно, в какой суд ушло дело, на какую дату назначено и чем закончилось; вышестоящий суд записывается в пустое поле дела. После «Направлено в вышестоящую инстанцию» программа ищет дело там каждый день (до 45 дней), а не раз в неделю. Одна жалоба, о которой сообщили оба суда, второго срока не даёт.</li>
@@ -31750,6 +31785,7 @@ async function caseFetchCard(caseId, opts) {
   const before = JSON.parse(JSON.stringify(c)), done = [], diff = [], errs = [], ask = [], clientReq = []; let evCount = 0, cfgErr = '', oppU = null;
   const numbers = [c.courtNo, c.courtNoApp, c.courtNoCass].map(x => String(x || '').trim()).filter(Boolean);
   for (const [f, stage, sfx, noField] of stages) {
+    if (f === 'link' && typeof caseFirstWrong === 'function' && caseFirstWrong(c)) { errs.push(stage + ': ссылка ведёт на сайт ' + (caseFirstWrong(c) === 'cs' ? 'кассационного' : 'областного (краевого)') + ' суда, а дело начато в районном суде или у мирового судьи. Замените ссылку в форме дела'); continue; }
     const dupNo = typeof crmCollectorNoShared === 'function' && await crmCollectorNoShared(c[noField] || c.courtNo || '', c.number);
     const r = await crmCollectorCall({ action: 'collectone', url: c[f], courtNo: c[noField] || '', number: c.number, stage, ...(dupNo ? { dupNo: true } : {}), uid: c.caseUid || '', numbers }, 45000);
     const why = crmCollectorWhy(r);
@@ -32414,7 +32450,8 @@ const MW_KEY = 'crm_next_matters', MW_ASK_MS = 3 * 3600000, MW_STALE_DAYS = 7, M
 const mwStore = () => { const s = lsJSON(MW_KEY, null); return s && typeof s === 'object' && s.items ? s : { at: 0, items: {}, first: {} }; };
 function mwSave(s) { try { localStorage.setItem(MW_KEY, JSON.stringify(s)); } catch (e) { logErr('matwatch:store', e); } return s; }
 const mwClosed = c => typeof procCaseClosed === 'function' ? procCaseClosed(c) : !!(c.archived || c.status === 'Завершено');
-const mwDate = iso => fmtDate(String(iso || '').slice(0, 10)), mwWhen = at => new Date(at).toLocaleDateString('ru-RU'), mwCosts = x => /издерж|судебн\S* расход/i.test(String((x && x.subj) || ''));
+const mwDate = iso => fmtDate(String(iso || '').slice(0, 10)), mwWhen = at => new Date(at).toLocaleDateString('ru-RU'), mwCosts = x => /издерж|(судебн|почтов)\S* расход|(взыскани|возмещени|распределени)\S* (\S+ ){0,2}расход(ов|ы|ам)(?![а-яё])|расход\S* (\S+ ){0,4}(представител|экспертиз|юридическ)/i.test(String((x && x.subj) || ''));
+const mwKind = x => { const s = String((x && x.subj) || ''); return mwCosts(x) ? 'costs' : /отмен\S*.{0,20}обеспеч/i.test(s) ? 'unsecure' : /обеспеч/i.test(s) ? 'secure' : 'other'; };
 const mwHost = u => { try { return new URL(String(u || '')).hostname.toLowerCase(); } catch (e) { return ''; } };
 function mwClean(it, key) { const h = x => String(x || '').replace(/--/g, '.'), own = h(String(key).split('|')[1]); return Object.assign({}, it, { rows: (Array.isArray(it && it.rows) ? it.rows : []).filter(x => x && /^https?:/i.test(x.url || '') && h(mwHost(x.url)) === own && /[?&]case_id=\d+/.test(x.url)) }); }
 const mwPast = c => (Array.isArray(c.proceedings) ? c.proceedings : []).filter(p => p && p.slot === 'first' && p.status === 'archived' && p.fields).map(p => p.fields);
@@ -32450,9 +32487,51 @@ function mwRows(cases, today, max) {
   for (const c of cases || []) { const p = mwPlan(c, today); if (!p || p.why || p.off || !p.key || by.has(p.key) || (p.over && addDaysLocalISO(p.till, 30) < today)) continue; by.set(p.key, { number: c.number || '', uid: p.uid, site: p.site, from: p.from, till: p.till }); }
   return [...by.values()].sort((a, b) => (a.till || '9').localeCompare(b.till || '9') || (a.uid + a.site).localeCompare(b.uid + b.site)).slice(0, max || MW_MAX);
 }
+const mwCard = url => uidCardKey(url).replace(/--/g, '.');
+const mwProcId = url => (typeof procHash === 'function' ? 'pr-mw' + procHash(mwCard(url)) : ''), mwIsAuto = id => /^pr-mw[0-9a-f]{16}$/.test(String(id || ''));
+const mwJoined = c => !!(c && c.joinedInto && c.joinedInto.id);
+function mwAutoLive(c) { return typeof procList !== 'function' || !c || c._deleted ? [] : procList(c).filter(p => mwIsAuto(p.id) && procMatterOf(p) && !(c.matSeen && c.matSeen[p.id])); }
+const mwAutoPick = (c, p, rec) => mwFresh(c, p, rec).filter(x => x.no && x.date && p.from && Date.parse(x.date) <= Date.now());
+let MW_BUSY = false;
+async function mwAutoApply() {
+  if (MW_BUSY || typeof procAddApply !== 'function' || typeof procHash !== 'function' || uidAutoOff() || (typeof demoOn === 'function' && demoOn())) return 0;
+  MW_BUSY = true; const done = [];
+  try {
+    const all = (await getAll('cases')).filter(c => c && !c._deleted && !mwJoined(c)), s = mwStore(), n = new Map();
+    for (const c of all) { const u = uidParse(c.caseUid); if (u) n.set(u.uid, (n.get(u.uid) || 0) + 1); }
+    for (const c of all) {
+      const p = mwPlan(c), rec = mwRec(c, p, s); if (!rec || p.why || p.off || n.get(p.uid) !== 1) continue;
+      for (const x of mwAutoPick(c, p, rec)) {
+        let a = null; const at = Date.parse(x.date);
+        try {
+          const r = await recUpdate('cases', c.id, rc => { const p2 = rc._deleted || mwJoined(rc) ? null : mwPlan(rc); if (!p2 || p2.why || p2.off || p2.key !== p.key || !mwAutoPick(rc, p2, { rows: [x] }).length) return false;
+            a = procAddApply(rc, { slot: 'first', court: rc.court || '', courtNo: x.no, link: x.url, basis: x.subj || x.kind || '', matter: mwKind(x), newId: mwProcId(x.url), auto: true }, at); return a.error || a.repeat ? false : undefined; });
+          if (r && a && a.id && !a.repeat) done.push([c.id, a.id]);
+        } catch (e) { logErr('matwatch:auto', e); }
+      }
+    }
+  } finally { MW_BUSY = false; }
+  if (!done.length) return 0;
+  if (typeof refreshCasesCache === 'function') await refreshCasesCache(); if (typeof monLinksTouch === 'function') monLinksTouch();
+  if (typeof uidTodayRefresh === 'function') uidTodayRefresh();
+  if (typeof caseFetchCard === 'function') (async () => { for (const [id, pid] of done.slice(0, 6)) await caseFetchCard(id, { silent: true, matOnly: true, pid }); if (typeof uidTodayRefresh === 'function') uidTodayRefresh(); })().catch(e => logErr('matwatch:read', e));
+  return done.length;
+}
+const mwAutoSoon = () => { const go = () => mwAutoApply().catch(e => { logErr('matwatch:auto', e); return 0; }); return typeof nextAfterPull === 'function' ? nextAfterPull(go) : go(); };
+async function mwUndo(caseId, pid) {
+  let res = null;
+  try { await recUpdate('cases', caseId, rec => { const p = mwAutoLive(rec).find(x => x.id === pid); if (!p) { res = { error: 'Отменять нечего' }; return false; } res = procRemoveApply(rec, pid, Date.now()); return res.error ? false : undefined; }); }
+  catch (e) { logErr('matwatch:undo', e); toast('Не удалось отменить: ' + ((e && e.message) || e), true); return false; }
+  if (!res || res.error) { toast(res ? res.error : 'Дело не найдено', true); return false; }
+  if (typeof refreshCasesCache === 'function') await refreshCasesCache(); if (typeof monLinksTouch === 'function') monLinksTouch();
+  const hs = (await getAll('hearings')).filter(h => h && !h._deleted && h.proceedingId === pid).length;
+  toast('Отменено: материал из дела убран, сам больше не запишется' + (hs ? '. Заседания материала остались в деле: ' + hs + ' — проверьте их' : ''), !!hs);
+  if (sheetIsOpen()) await openCaseMatters(caseId, 'replace'); else if (UI.screen === 'today') nav('today'); return true;
+}
 function mwKnown(c, x) {
-  const k = uidCardKey(x.url), low = s => String(s || '').replace(/\s+/g, '').toLowerCase(); if (c.matSeen && c.matSeen[k]) return 'seen';
-  return (Array.isArray(c.proceedings) ? c.proceedings : []).some(p => p && p.fields && !(typeof procTomb === 'function' && procTomb(c, p.id) > Number(p.createdAt || 0)) && (uidCardKey(p.fields.link) === k || (x.no && p.fields.matter && low(p.fields.courtNo) === low(x.no)))) ? 'in' : '';
+  const k = mwCard(x.url), low = s => String(s || '').replace(/\s+/g, '').toLowerCase(), id = mwProcId(x.url);
+  if ((Array.isArray(c.proceedings) ? c.proceedings : []).some(p => p && p.fields && !(typeof procTomb === 'function' && procTomb(c, p.id) > Number(p.createdAt || 0)) && ((id && p.id === id) || (p.fields.link && mwCard(p.fields.link) === k) || (x.no && p.fields.matter && low(p.fields.courtNo) === low(x.no))))) return 'in';
+  return Object.keys(c.matSeen || {}).some(z => z.replace(/--/g, '.') === k) || (id && procTomb(c, id)) ? 'seen' : '';
 }
 const mwRec = (c, p, s) => (p && p.key && (s || mwStore()).items[p.key]) || null;
 function mwFresh(c, p, rec) { return ((rec && rec.rows) || []).filter(x => x && x.url && (!x.date || !p.from || x.date >= p.from) && !mwKnown(c, x)); }
@@ -32462,6 +32541,8 @@ function mwStale(cases, s, now) {
 }
 function matTodayItems(cases, today) {
   const s = mwStore(), out = [], used = new Set(), name = c => [c.number, typeof caseClientShort === 'function' ? caseClientShort(c) : c.client].filter(Boolean).join(' · ');
+  for (const c of cases || []) for (const p of mwJoined(c) ? [] : mwAutoLive(c)) { const cost = procMatterOf(p) === 'costs', no = (p.fields || {}).courtNo || '';
+    out.push({ key: 'mw:a:' + c.id + ':' + p.id, kind: 'uid', pr: cost ? 1 : 2, date: today, caseId: c.id, title: (cost ? 'Подано заявление о судебных расходах: № ' : 'Новый материал в суде: № ') + no + ' — записано в дело', sub: [name(c), cost ? '' : p.basis || procMatterName(p)].filter(Boolean).join(' · '), when: 'Поступило ' + mwWhen(Number(p.createdAt) || Date.now()), badges: [['Записано само', 'accent']].concat(cost ? [['Судебные расходы', 'warn']] : []), open: `openCaseMatters('${jsq(c.id)}')`, act: { fn: `mwUndo('${jsq(c.id)}', '${jsq(p.id)}')`, label: 'Отменить', icon: 'rotate-ccw' } }); }
   for (const c of (cases || []).slice().sort((a, b) => Number(mwClosed(a)) - Number(mwClosed(b)))) {
     const p = mwPlan(c, today), rec = mwRec(c, p, s); if (!rec || used.has(p.key)) continue; used.add(p.key); const f = mwFresh(c, p, rec).sort((a, b) => String(b.date).localeCompare(String(a.date))); if (!f.length) continue;
     const cost = f.filter(mwCosts), x = cost[0] || f[0];
@@ -32484,14 +32565,16 @@ async function mwSeen(caseId, keys) {
 }
 async function mwHand(caseId) { try { await mwMark(caseId, ['hand']); } catch (e) { logErr('matwatch:hand', e); toast('Не удалось записать отметку', true); return; } toast('Программа не будет напоминать об этом деле'); await openMatWatchList('replace'); }
 function mwHtml(c) {
-  const p = mwPlan(c); if (!p) return '';
+  const auto = mwAutoLive(c).map(a => `<div class="info-box mw-auto"><div><b>№ ${esc((a.fields || {}).courtNo || '')}</b> · ${esc(procMatterName(a))} ${badge('Записано само', 'accent')}</div><p class="small muted">Программа нашла материал по УИД и записала его в дело. Проверьте, что он относится к этому делу.</p>
+    <div class="actions" style="margin-top:8px"><button type="button" class="button small-btn primary" onclick="mwSeen('${jsq(c.id)}', '${jsq(a.id)}')">Понятно</button><button type="button" class="button small-btn" onclick="mwUndo('${jsq(c.id)}', '${jsq(a.id)}')">${icon('rotate-ccw', 'icon-sm')}Отменить</button></div></div>`).join('');
+  const p = mwPlan(c); if (!p) return auto;
   const s = mwStore(), rec = mwRec(c, p, s), cfg = crmCollectorSrvCfg(), rows = ((rec && rec.rows) || []).slice().sort((a, b) => String(b.date).localeCompare(String(a.date))), okAt = rec && rec.ok ? mwWhen(rec.ok) : '', fail = rec && rec.err ? 'Последняя попытка ' + mwWhen(rec.tried) + ' не удалась: ' + rec.err + '. ' : '';
   const form = p.site ? p.site + 'modules.php?name=sud_delo&srv_num=1&name_op=sf&delo_id=1610001' : '';
   const line = p.over ? 'Наблюдение окончено ' + mwDate(p.till) + ': срок заявления о судебных расходах и ещё месяц прошли.' : p.why ? 'Наблюдение за материалами не идёт: ' + p.why + '.' : !cfg.url ? 'Наблюдение за материалами не идёт: нужен коллектор судов — «Настройки» → «Мониторинг судов».'
     : s.old ? 'Наблюдение начнётся, когда коллектор в вашем облаке обновится до версии 3.45 — это произойдёт само.' : 'Наблюдение за материалами идёт' + (p.till ? ' до ' + mwDate(p.till) : ' — жалоба или новое рассмотрение не закончены, срок ещё не считается') + '. ' + (okAt ? (rows.length ? 'Проверено ' + okAt + '. ' : 'На сайте суда на ' + okAt + ' материалов не найдено. ') : 'Проверок ещё не было. ') + fail;
   const row = x => { const k = mwKnown(c, x), isNew = !k && (!x.date || x.date >= p.from); return `<div class="info-box mw-hit"><div><b>№ ${esc(x.no)}</b>${x.date ? ' · поступил ' + esc(mwDate(x.date)) : ''}${mwCosts(x) ? ' ' + badge('Судебные расходы', 'warn') : ''}${isNew ? ' ' + badge('Новый', 'accent') : ''}</div>${x.subj || x.kind ? `<p class="small muted">${esc(x.subj || x.kind)}</p>` : ''}
     <div class="actions" style="margin-top:8px">${k === 'in' ? '<span class="small muted">Есть в деле</span>' : `<button type="button" class="button small-btn${isNew ? ' primary' : ''}" onclick="mwAdd('${jsq(c.id)}', '${jsq(x.url)}')">${icon('plus', 'icon-sm')}Добавить в дело</button>`}<a class="button small-btn" href="${esc(safeExternalUrl(x.url))}" target="_blank" rel="noopener noreferrer">Открыть на сайте суда</a>${isNew ? `<button type="button" class="button small-btn" onclick="mwSeen('${jsq(c.id)}', '${jsq(uidCardKey(x.url))}')">Понятно</button>` : ''}</div></div>`; };
-  return `<div class="section-label">На сайте суда после решения</div><div id="mw-box"><p class="small muted" id="mw-line">${esc(line.trim())}</p>${rows.map(row).join('')}
+  return auto + `<div class="section-label">На сайте суда после решения</div><div id="mw-box"><p class="small muted" id="mw-line">${esc(line.trim())}</p>${rows.map(row).join('')}
     ${p.why || p.over || !p.key || !cfg.url || s.old ? '' : `<div class="actions" style="margin:8px 0"><button type="button" class="button small-btn" id="mw-go" onclick="mwCheckNow('${jsq(c.id)}')">${icon('refresh-cw', 'icon-sm')}Проверить сейчас</button>${rec && rec.state && !['found', 'none'].includes(rec.state) ? `<a class="button small-btn" id="mw-form" href="${esc(safeExternalUrl(form))}" target="_blank" rel="noopener noreferrer">Искать на сайте самому</a>` : ''}</div>`}</div>`;
 }
 async function mwCheckNow(caseId) {
@@ -32499,13 +32582,14 @@ async function mwCheckNow(caseId) {
   const b = document.getElementById('mw-go'); if (b) { if (b.disabled) return null; b.disabled = true; b.textContent = 'Проверяю на сайте суда… до двух минут'; }
   let r = null; try { r = courtSearchUnwrap(await crmCollectorCall({ action: 'matcheck', item: { number: c.number || '', uid: p.uid, site: p.site, from: p.from, till: p.till } }, 130000)); } catch (e) { logErr('matwatch:check', e); r = { ok: false, error: (e && e.message) || 'ошибка' }; }
   const s = mwStore(); if (r && r.ok && r.item) { s.items[p.key] = mwClean(r.item, p.key); delete s.old; mwSave(s); } else if (/unknown_action/.test(String((r && r.error) || ''))) { s.old = Date.now(); mwSave(s); }
+  const added = r && r.ok && r.item ? Number(await mwAutoSoon()) || 0 : 0;
   if (sheetIsOpen() && UI.cur && UI.cur.mwCase === caseId) await openCaseMatters(caseId, 'replace'); else if (UI.screen === 'today' && !sheetIsOpen()) nav('today');
-  const it = r && r.ok && r.item ? s.items[p.key] : null; toast(!it ? 'Проверить не удалось: ' + (s.old ? 'коллектор ещё не обновился до версии 3.45' : (r && r.error) || 'коллектор не ответил') : it.err ? 'Проверить не удалось: ' + it.err : it.rows.length ? 'Проверено, материалов на сайте суда: ' + it.rows.length : 'На сайте суда материалов не найдено', !it || !!it.err);
+  const it = r && r.ok && r.item ? s.items[p.key] : null; toast(!it ? 'Проверить не удалось: ' + (s.old ? 'коллектор ещё не обновился до версии 3.45' : (r && r.error) || 'коллектор не ответил') : it.err ? 'Проверить не удалось: ' + it.err : it.rows.length ? 'Проверено, материалов на сайте суда: ' + it.rows.length + (added ? ', записано в дело: ' + added : '') : 'На сайте суда материалов не найдено', !it || !!it.err);
   return r;
 }
 async function mwAdd(caseId, url) {
   const c = await getOne('cases', caseId), x = c && ((mwRec(c, mwPlan(c)) || {}).rows || []).find(y => y.url === url); if (!x) { toast('Материал не найден — проверьте ещё раз', true); return; }
-  await openProcForm(caseId, '', mwCosts(x) ? 'costs' : /отмен\S*.{0,20}обеспеч/i.test(x.subj || '') ? 'unsecure' : /обеспеч/i.test(x.subj || '') ? 'secure' : 'other');
+  await openProcForm(caseId, '', mwKind(x));
   const set = (id, v) => { const el = document.getElementById(id); if (el && v) { el.value = v; el.dispatchEvent(new Event('input', { bubbles: true })); } };
   set('pf-no', x.no); set('pf-court', c.court); set('pf-link', x.url); set('pf-basis', x.subj);
 }
@@ -32528,7 +32612,7 @@ async function mwPull(force) {
   mwSave({ at: now, items, first }); show();
   return items;
 }
-function mwAutoStart() { const go = () => mwPull(false).catch(e => logErr('matwatch:pull', e)); setTimeout(go, 45000); setInterval(go, 3600000); }
+function mwAutoStart() { const go = () => mwPull(false).catch(e => logErr('matwatch:pull', e)).then(mwAutoSoon); setTimeout(go, 45000); setInterval(go, 3600000); }
 
 // ▼▼▼ sync/actcheck.js
 
