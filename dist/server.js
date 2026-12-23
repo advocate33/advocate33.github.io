@@ -10,6 +10,7 @@
 //  v173: события хранят crmNumber — точная привязка к делу CRM (коллектор v3.6)
 //  v179: запись базы быстрее — независимые операции с хранилищем идут одновременно (при небольшом таймауте функции 178
 //  не успевал: «сервер не ответил»); порядок, от которого зависит сохранность, прежний.
+//  v213: код сервера в адресе запроса (?secret=…) не принимается — только в заголовке или в теле (аудит 5, С1).
 //  v212: онлайн-запись — «сегодня», прошедшие часы и «не ранее чем через, ч» по поясу программы (tzMin, minLeadHours в настройках страницы;
 //  аудит 392, A14 и A29); без этих полей — по Москве, как раньше.
 //  v211: «Юрфирма», вызов-ответ (O-297): устройство сотрудника кладёт случайный запрос, руководитель подписывает ответ на него — по ответу устройство
@@ -358,21 +359,21 @@ module.exports.handler = async function (event, context) {
     catch (err) { return { statusCode: 500, headers: { 'Content-Type': 'text/plain; charset=utf-8' }, body: 'Ошибка: ' + scrub(err && err.message || err) }; }
   }
   if (method === 'GET') {
-    // v171: CRM забирает события GET-запросом с Bearer-токеном (или ?secret=… для разовой отладки)
+    // v171: CRM забирает события GET-запросом с Bearer-токеном; v213: код в адресе не принимается — адреса остаются в журналах
     const bearer = bearerOf(event);
     const q = event.queryStringParameters || {};
-    if (secretOk(bearer) || secretOk(q.secret)) { // v178
+    if (secretOk(bearer)) { // v178
       try {
         const st = await eventsLoad();
         // v192: последние события, что помещаются в ответ функции (массив — формат, который понимает crmMonRows)
         return reply(fitList(st.events.slice().reverse()).items.reverse());
       } catch (err) { return reply({ ok: false, error: String(err && err.message || err) }, 500); }
     }
-    if (bearer || q.secret) return reply({ ok: false, error: 'auth' }, 403);
+    if (bearer || q.secret !== undefined) return reply({ ok: false, error: 'auth' }, 403);
     // v198: «готовность» учитывает файл настроек
     await cfgLoad();
     return reply({
-      ok: true, service: 'CRM Адвоката — личный сервер', module: 'lichny-server', ver: 212,
+      ok: true, service: 'CRM Адвоката — личный сервер', module: 'lichny-server', ver: 213,
       ready: readiness()
     });
   }
@@ -405,7 +406,7 @@ module.exports.handler = async function (event, context) {
     if (body.action === 'cfgput') return reply(await cfgPut(body));
     if (body.action === 'tgfind') return reply(await tgFind());
     if (body.action === 'tgtest') return reply(await tgTest());
-    if (body.action === 'ping')  return reply({ ok: true, ready: readiness(), ver: 212, org: true, aiNoLog: true, pochtaToken: true, cal: true, ask: true, askCats: true, casePage: true, casePageReg: true, casePageGen: true, casePageGuard: true, ical: true, cfg: true, cfgReset: true });
+    if (body.action === 'ping')  return reply({ ok: true, ready: readiness(), ver: 213, org: true, aiNoLog: true, pochtaToken: true, cal: true, ask: true, askCats: true, casePage: true, casePageReg: true, casePageGen: true, casePageGuard: true, ical: true, cfg: true, cfgReset: true });
     if (body.action === 'track') return reply(await trackBarcodes(body.barcodes || []));
     if (body.action === 'ics')   return reply(await publishIcs(body.ics));
     if (body.action === 'calcheck') return reply(await calCheck());
@@ -1561,21 +1562,33 @@ async function remindTick() { // сегодня и завтра — по одн�
   const line = x => `${x.date === today ? '🔴 сегодня' : '🟠 завтра'}${x.time ? ' ' + x.time : ''} — ${x.title}${x.text ? ' (' + x.text + ')' : ''}`;
   // v192: сообщение Telegram — не длиннее 4096 знаков (длиннее Telegram отклоняет, и не уходило ни одно напоминание); не поместившиеся — счётом
   const tail = ovNeed ? `\n⚠️ Просрочено задач: ${over >= 200 ? 'не меньше 200' : over}` : '';
-  let text = '⚖️ CRM Адвоката · напоминание', shown = 0;
-  for (const x of due.slice(0, 25)) { const l = '\n' + line(x); if ((text + l + tail).length > 3900) break; text += l; shown++; }
-  if (due.length > shown) text += `\n… и ещё ${due.length - shown}`;
-  text += tail;
+  // v213: не поместившиеся — следующими сообщениями (до 6, по 25); отмечаются отправленными только доставленные, остальные уйдут следующим вызовом
+  const parts = [], began = Date.now(); let at = 0;
+  do {
+    let text = '⚖️ CRM Адвоката · напоминание' + (parts.length ? ' (продолжение)' : ''); const list = [];
+    while (at < due.length && list.length < 25) { const l = '\n' + line(due[at]).slice(0, 3000); if (list.length && (text + l + tail).length > 3900) break; text += l; list.push(due[at++]); }
+    parts.push({ text, list });
+  } while (at < due.length && parts.length < 6);
+  if (at < due.length) parts[parts.length - 1].text += `\n… и ещё ${due.length - at} — откройте программу`;
+  parts[parts.length - 1].text += tail;
+  const marks = {}; let sent = 0, fail = '';
   // сбой отправки или потерянный ответ — резерв снимается без отметок: следующий вызов отправит снова (повтор лучше пропуска)
-  let r; try { r = await tgSend(text, 10000); } catch (e) { await remindRelease(me, null).catch(() => {}); return { ok: false, error: 'telegram: ' + String(e && e.message || e).slice(0, 80) }; }
-  if (!r.ok) { await remindRelease(me, null).catch(() => {}); return { ok: false, error: 'telegram ' + r.status }; }
+  for (const p of parts) {
+    // резерв отправки — 120 с: новое сообщение после 60 с не начинается, остаток — следующим вызовом
+    if (sent && Date.now() - began > 60000) { fail = 'telegram: не успели отправить всё'; break; }
+    let r; try { r = await tgSend(p.text, 10000); } catch (e) { fail = 'telegram: ' + String(e && e.message || e).slice(0, 80); break; }
+    if (!r.ok) { fail = 'telegram ' + r.status; break; }
+    p.list.forEach(x => { marks[x.id] = remindMark(x); }); sent += p.list.length;
+    if (ovNeed && p === parts[parts.length - 1]) marks[ovKey] = today;
+  }
+  if (!Object.keys(marks).length && fail) { await remindRelease(me, null).catch(() => {}); return { ok: false, error: fail }; }
   // v192: отметки «отправлено» — в список, перечитанный после отправки: список, переданный программой за это время, не затирается
   // v194 (аудит сборки 194, R4): запись отметок — условная по ETag перечитанного файла; список программы, записанный между чтением и записью,
   // не затирается: файл изменился — перечитать и отметить заново (отметка — только у пунктов, которые есть в новом списке)
   // v196 (N6-A): отметка — версии, которая ушла в сообщении; изменённая за это время остаётся ожидающей
-  const marks = {}; due.forEach(x => { marks[x.id] = remindMark(x); }); if (ovNeed) marks[ovKey] = today;
   const w = await remindRelease(me, marks);
   if (!w.ok) console.log('remind: отметки об отправке не записаны (' + (w.changed ? 'список всё время меняется' : 's3 ' + w.status) + ') — напоминание может прийти повторно');
-  return { ok: true, sent: due.length, overdue: ovNeed ? over : 0 };
+  return Object.assign({ ok: !fail, sent, overdue: ovNeed ? over : 0 }, fail ? { error: fail } : {});
 }
 
 // ════════════════════════════════════════════════════════════

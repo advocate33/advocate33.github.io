@@ -24,6 +24,7 @@
 //
 //  Требуется Node.js 18+ (https://nodejs.org, версия LTS). Зависимостей нет.
 //
+//  v3.46: сайт суда — по имени домена целиком (не по окончанию); суд Москвы — по адресу страницы mos-gorsud.ru.
 //  v3.45: материалы по УИД после решения (судебные расходы и другие) — раз в три дня на сайте суда первой инстанции; действия matstate и matcheck.
 //  v3.44: поиск по УИД — и в суде первой инстанции (новый номер после возврата дела или отмены заочного решения).
 //  v3.43: список не пройден — следующий запуск таймера (до 3 часов) или программа продолжают с непройденных, итоги складываются; сайт, который не отвечает, не съедает время других судов;
@@ -115,7 +116,7 @@ import dns from 'node:dns';
 import tls from 'node:tls';
 import crypto from 'node:crypto';
 
-const COLLECTOR_VER = '3.45';
+const COLLECTOR_VER = '3.46';
 // v3.27 (аудит сборки 188, R6): сетевые послабления (самоподписанные и просроченные сертификаты, устаревший TLS у многих *.sudrf.ru) —
 // ТОЛЬКО у запросов к сайтам судов ГАС «Правосудие» и только через отдельный транспорт (courtDispatcher). Процесс целиком их больше не
 // получает: личный сервер (с кодом), хранилище (с IAM-токеном), Telegram, API Assist, СУДиДЕЛО и загрузка обновлений проверяют сертификаты.
@@ -876,13 +877,30 @@ function pageMatchesCase(html, l, c) {
   if (hit) return { ok: true, byUid: false, byOther: hit, found: pageCaseNumbers(html) };
   return { ok: false, byUid: false, byOther: '', found: pageCaseNumbers(html), known: [own].concat(others) };
 }
+// v3.46 (аудит 5, К1): домен — сам или его поддомен; точка на конце имени не меняет сайт
+const hostIn = (h, d) => { h = String(h || '').toLowerCase().replace(/\.$/, ''); return h === d || h.endsWith('.' + d); };
 function hostKind(url) {
   let h = '';
-  try { h = new URL(url).hostname.toLowerCase(); } catch (e) { return 'bad'; }
-  if (h.endsWith('.sudrf.ru') || h === 'sudrf.ru') return 'sudrf';
-  if (h.endsWith('mos-gorsud.ru') || h.endsWith('mos-sud.ru')) return 'mos';
-  if (h.endsWith('kad.arbitr.ru') || h.endsWith('arbitr.ru')) return 'kad';
+  try { h = new URL(url).hostname; } catch (e) { return 'bad'; }
+  if (hostIn(h, 'sudrf.ru')) return 'sudrf';
+  if (hostIn(h, 'mos-gorsud.ru') || hostIn(h, 'mos-sud.ru')) return 'mos';
+  if (hostIn(h, 'arbitr.ru')) return 'kad';
   return 'other';
+}
+// v3.46 (O-400): суд Москвы — по адресу страницы портала. Перечень — меню mos-gorsud.ru, сверен 23.12.2026; тот же, что в программе (sync/moscourt.js)
+const MOS_COURTS = { babushkinskij: 'Бабушкинский', basmannyj: 'Басманный', butyrskij: 'Бутырский', gagarinskij: 'Гагаринский', golovinskij: 'Головинский', dorogomilovskij: 'Дорогомиловский',
+  zamoskvoreckij: 'Замоскворецкий', zelenogradskij: 'Зеленоградский', zyuzinskij: 'Зюзинский', izmajlovskij: 'Измайловский', koptevskij: 'Коптевский', kuzminskij: 'Кузьминский', kuncevskij: 'Кунцевский',
+  lefortovskij: 'Лефортовский', lyublinskij: 'Люблинский', meshchanskij: 'Мещанский', nagatinskij: 'Нагатинский', nikulinskij: 'Никулинский', ostankinskij: 'Останкинский', perovskij: 'Перовский',
+  preobrazhenskij: 'Преображенский', presnenskij: 'Пресненский', savelovskij: 'Савеловский', simonovskij: 'Симоновский', solncevskij: 'Солнцевский', taganskij: 'Таганский', tverskoj: 'Тверской',
+  timiryazevskij: 'Тимирязевский', troickij: 'Троицкий', tushinskij: 'Тушинский', hamovnicheskij: 'Хамовнический', horoshevskij: 'Хорошевский', cheremushkinskij: 'Черемушкинский',
+  chertanovskij: 'Чертановский', shcherbinskij: 'Щербинский' };
+// суд карточки; по чужому и незнакомому адресу — что прочитано со страницы, обрывок номера дела судом не считается
+function mosCard(card, url) {
+  let u; try { u = new URL(String(url || '')); } catch (e) { return card; }
+  if (!card || !/^https?:$/.test(u.protocol) || !hostIn(u.hostname, 'mos-gorsud.ru')) return card;
+  const p = u.pathname.toLowerCase().split('/').filter(Boolean), was = String(card.court || '').trim();
+  const court = p[0] === 'mgs' ? 'Московский городской суд' : p[0] === 'rs' && Object.prototype.hasOwnProperty.call(MOS_COURTS, p[1]) ? MOS_COURTS[p[1]] + ' районный суд г. Москвы' : /(^|\s)суд(\s+г\. Москвы)?$/i.test(was) ? was : '';
+  const out = Object.assign({}, card); if (court) out.court = court; else delete out.court; return out;
 }
 // v3.19 (аудит 14.10.2026): куда коллектор не ходит — внутренние сети и служебные адреса облака (169.254.169.254 — метаданные функции
 // с её токеном), localhost, *.local, *.internal; переадресация — только в пределах сайта ссылки; страница — не больше PAGE_MAX
@@ -1119,7 +1137,7 @@ async function collectRun(pack, cfg, logf, deadlineMs) {
         // v3.20: номера своей инстанции на странице нет, дело узнано по УИД или другому номеру — страница читается; в журнале назван номер со
         // страницы (карточка дела в программе предложит исправить номер)
         if (pm.byUid || pm.byOther) logf(`· ${c.number} (${l.stage}): номера ${l.courtNo} на странице нет, дело узнано по ${pm.byUid ? 'УИД' : 'номеру ' + pm.byOther}${pm.found.length ? '; на странице номер ' + pm.found.join(', ') : ''} — проверьте номер в деле`);
-        const page = parseCasePage(r.text), flow = parseFlow(r.text), cardP = parseCaseCard(r.text), cmpP = parseComplaints(r.text); // v3.11: суд страницы (из title) — в события
+        const page = parseCasePage(r.text), flow = parseFlow(r.text), cardP = mosCard(parseCaseCard(r.text), l.url), cmpP = parseComplaints(r.text); // v3.11: суд страницы (из title) — в события
         if (!page.hearings.length && !page.acts.length && !flow.length && !cmpP.length && AA.mode !== 'primary' && await tryAA('таблицы не распознаны')) return;
         apply(page, flow, cardP, parseUid(r.text) || c.uid || '', '', cmpP);
         if (kind === 'sudrf') await extras(r.text, page, cardP, r.url);
@@ -1419,6 +1437,8 @@ function runTests() {
   // распознавание хостов
   t('sudrf', hostKind('https://kovrovsky--wld.sudrf.ru/modules.php?name=sud_delo') === 'sudrf');
   t('mos', hostKind('https://mos-gorsud.ru/rs/babushkinskij/services/cases/civil/details/abc') === 'mos');
+  t('v3.46: похожее имя — не сайт суда', ['https://xmos-gorsud.ru/', 'https://my-mos-sud.ru/', 'https://xarbitr.ru/', 'https://xsudrf.ru/', 'https://mos-gorsud.ru.example.org/'].every(u => hostKind(u) === 'other') && hostKind('https://www.mos-gorsud.ru./mgs') === 'mos' && hostKind('https://vladimir.arbitr.ru/') === 'kad');
+  t('v3.46: суд Москвы — по адресу', mosCard({ court: '02' }, 'https://mos-gorsud.ru/rs/tverskoj/services/x').court === 'Тверской районный суд г. Москвы' && mosCard({}, 'https://mos-gorsud.ru/mgs/services/x').court === 'Московский городской суд' && !('court' in mosCard({ court: '33а' }, 'https://mos-gorsud.ru/search')) && mosCard({ court: 'Суд' }, 'https://raj--vym.sudrf.ru/').court === 'Суд');
   // v3.31: карточка портала судов Москвы (разметка настоящей страницы 04.11.2026, данные вымышленные)
   const MOS = `<html><head><script>window.useRecaptcha = true; window.reCaptchaApiKey = 'ysc1_x';</script></head><body>
     <div class="row"><div class="left">Уникальный идентификатор дела</div><div class="right">77RS0001-02-2026-000001-11</div></div>
@@ -2024,7 +2044,7 @@ async function collectOne(body) {
     const pm = bad ? null : pageMatchesCase(r.text, { courtNo }, { uid: uidIn, numbers });
     if (pm && !pm.ok) { const found = pm.found; return found.length ? { ok: false, error: `ссылка ведёт на другое дело: на странице номер ${found.join(', ')}, а в деле ${pm.known.join(', ')}${uidIn ? ' (и УИД дела на странице нет)' : ''}`, mismatch: true, found } : { ok: false, error: `страница не распознана: на ней нет номера дела ${courtNo} — получено ${pageBrief(r)}`, unparsed: true }; }
     if (pm && (pm.byUid || pm.byOther)) match = { byUid: pm.byUid, byOther: pm.byOther, found: pm.found, link: courtNo };
-    if (!bad) { card = parseCaseCard(r.text); page = parseCasePage(r.text); flow = parseFlow(r.text); cmp = parseComplaints(r.text); }
+    if (!bad) { card = mosCard(parseCaseCard(r.text), url); page = parseCasePage(r.text); flow = parseFlow(r.text); cmp = parseComplaints(r.text); }
     if ((bad || (!page.hearings.length && !page.acts.length && !flow.length && !cmp.length)) && kind === 'sudrf' && aaEnabled() && AA.mode !== 'primary') { try { await viaAA(); } catch (e) { if (bad) return { ok: false, error: `сайт суда не отдал страницу (HTTP ${r ? r.status : '—'}); ${errText(e)}` }; } }
     else if (bad) return { ok: false, error: `сайт суда не отдал страницу (HTTP ${r ? r.status : '—'})` };
   }
@@ -2048,7 +2068,7 @@ function courtInfoPage(url) {
   let u = null; try { u = new URL(String(url || '').trim()); } catch (e) { return { err: 'некорректная ссылка' }; }
   if (!/^https?:$/.test(u.protocol) || netHostBad(u.hostname)) return { err: 'адрес не похож на сайт суда' };
   const h = u.hostname.toLowerCase().replace(/\.$/, ''), k = hostKind(u.href);
-  if (h.endsWith('msudrf.ru') || h.endsWith('mos-sud.ru')) return { err: 'мировые судьи: контакты участка коллектор не читает — впишите их в карточку суда вручную' };
+  if (hostIn(h, 'msudrf.ru') || hostIn(h, 'mos-sud.ru')) return { err: 'мировые судьи: контакты участка коллектор не читает — впишите их в карточку суда вручную' };
   if (k === 'sudrf') return { page: 'https://' + h + '/modules.php?name=info_court' };
   if (k === 'mos') {
     const seg = u.pathname.split('/').filter(Boolean);
@@ -2121,7 +2141,7 @@ function courtFeePage(url) {
   let u = null; try { u = new URL(String(url || '').trim()); } catch (e) { return { err: 'некорректная ссылка' }; }
   if (!/^https?:$/.test(u.protocol) || netHostBad(u.hostname)) return { err: 'адрес не похож на сайт суда' };
   const h = u.hostname.toLowerCase().replace(/\.$/, ''), k = hostKind(u.href);
-  if (h.endsWith('msudrf.ru') || h.endsWith('mos-sud.ru')) return { err: 'реквизиты мирового судьи коллектор не читает — возьмите ОКТМО на сайте участка' };
+  if (hostIn(h, 'msudrf.ru') || hostIn(h, 'mos-sud.ru')) return { err: 'реквизиты мирового судьи коллектор не читает — возьмите ОКТМО на сайте участка' };
   if (k === 'sudrf' && /^([a-z0-9-]+\.)+sudrf\.ru$/.test(h) && h !== 'www.sudrf.ru') return { page: 'https://' + h + '/modules.php?name=govduty' };
   if (k === 'mos') return { err: 'реквизиты судов Москвы коллектор не читает — возьмите ОКТМО на сайте суда' };
   if (k === 'kad') return { err: 'реквизиты арбитражных судов коллектор не читает — возьмите ОКТМО на сайте суда' };
