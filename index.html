@@ -10,8 +10,8 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Санегор">
 <link rel="manifest" id="manifest-placeholder">
-<meta name="build" content="23.12.2026 01:52 · ee405574">
-<meta name="build-no" content="443">
+<meta name="build" content="23.12.2026 09:11 · 5917f0e2">
+<meta name="build-no" content="444">
 <meta name="theme-color" content="#172c48">
 <title>Санегор</title>
 <style>
@@ -2593,6 +2593,16 @@ function recBody(r) {
   return recCanon(o);
 }
 function mergeOutcome(cur, rec, merged) { return recBody(merged) === recBody(cur) ? 'skip' : 'merged'; }
+function finMergeFormula(m, x, y) {
+  const F = { hourly: ['rate', 'hours'], success: ['successBase', 'successPct'] }[m.billType]; if (!F || !Array.isArray(F)) return;
+  const n = v => Number(v) || 0, cents = v => Math.round(Number((v * 100).toPrecision(13))) / 100, same = s => s.billType === m.billType && F.every(k => n(s[k]) === n(m[k]));
+  const a = same(x), b = same(y); if (a && b) return; if (a || b) { m.amount = (a ? x : y).amount; return; }
+  if (!F.every(k => n(m[k]) > 0)) return;
+  if (m.billType === 'success') { m.amount = cents(n(m.successBase) * n(m.successPct) / 100); return; }
+  let h = n(m.hours); const s = [x, y].find(v => v.billType === 'hourly' && n(v.hours) === h && n(v.rate) > 0);
+  if (s) { const q = Math.round(n(s.amount) / n(s.rate) * 60) / 60; if (Math.abs(q - h) < 0.0051 && cents(n(s.rate) * h) !== cents(n(s.amount)) && cents(n(s.rate) * q) === cents(n(s.amount))) h = q; }
+  m.amount = cents(n(m.rate) * h);
+}
 function mergeByFields(cur, rec) {
   const newer = recNewer(cur, rec), older = newer === rec ? cur : rec;
   const m = JSON.parse(JSON.stringify(newer)); const chN = newer._ch || {}, chO = older._ch || {}; const ch = Object.assign({}, chO, chN);
@@ -2609,7 +2619,9 @@ function mergeByFields(cur, rec) {
     if (tO || tN) ch[k] = Math.max(tO, tN);
   }
   for (const f of Object.keys(dels)) if (Array.isArray(m[f])) m[f] = m[f].filter(x => !(x && dels[f][x.id] > Number(x.createdAt || 0)));
-  if (Array.isArray(m.payments) && typeof finRecalc === 'function') finRecalc(m); // v299: итог оплаты — из платежей
+  finMergeFormula(m, newer, older);
+  if (Array.isArray(m.payments) && typeof finRecalc === 'function' && (m.payments.length || !(Number(m.paid) > 0) || Object.keys(dels.payments || {}).length)) finRecalc(m);
+  else if (typeof finRecalc === 'function' && Number(m.paid) > 0 && (Array.isArray(m.payments) || m.amount !== newer.amount)) { const t = { amount: m.amount, payments: [{ sum: Number(m.paid) }] }; finRecalc(t); m.status = t.status; }
   m._ch = ch; m._upd = Math.max(newer._upd || 0, older._upd || 0) + 1;
   return m;
 }
@@ -6403,6 +6415,10 @@ async function nextServerPush(slot) {
         if (typeof backupSums === 'function') dump._sums = await backupSums(dump);
         const enc = await encryptDump(dump, SRVDB.pass), omitted = dump._blobsOmitted || 0;
         if (remote && nextSnapKnown(slot) !== false && enc.length > SRV_DATA_LIMIT && localStorage.getItem('crm_next_old_off') !== '1') return { j: { ok: false, error: 'old_limit' } };
+        if (nextSnapKnown(slot) === true && (dump.data.docBlobs || []).some(b => b && b.data)) {
+          const need = dbSizeZip({ plain: utf8Len(JSON.stringify(dump)), request: enc.length }, encCanZip() ? Math.ceil(enc.length * 3 / 4) : null, encZipOn()).needOld;
+          if (need > oldVerOk()) return { j: { ok: false, error: 'files_wait' } };
+        }
         let encDelta = null, deltaN = 0;
         if (remote && typeof syncDeltaOf === 'function' && nextSnapKnown(slot) !== false) { try { const dl = syncDeltaOf(remote, dump, baseVer); if (dl) { encDelta = await encryptDump(dl.dump, SRVDB.pass); deltaN = dl.n; } } catch (e) { logErr('push:delta', e); encDelta = null; } }
         if (nextSnapKnown(slot) !== false) { const j = await nextSnapSend(enc, baseVer, encDelta, slot); if (j && j.error !== 'unknown_action') return { revision, at, fwdSeq, bytes: enc.length, j, direct: true, omitted, deltaN: encDelta ? deltaN : null }; nextSnapSet(false, slot); }
@@ -6417,7 +6433,7 @@ async function nextServerPush(slot) {
       sent = await send(got.ver, got.remote);
     }
     const j = sent.j;
-    if (!j || !j.ok) return fail('отправка', j && j.error === 'conflict' ? 'другое устройство записывает базу одновременно — повторите через минуту' : j && j.error === 'old_limit' ? 'после объединения база больше предела прежней программы (3,5 МБ) — она не сможет её получить. Откройте «Отправить изменения на сервер» и отметьте, что прежней программой больше не пользуетесь' : j && j.error === 'db_too_big' ? 'база больше, чем сервер принимает за один раз (3,5 МБ шифротекста)' : nextSrvError(j), !j || pushUnsure(j.error));
+    if (!j || !j.ok) return fail('отправка', j && j.error === 'conflict' ? 'другое устройство записывает базу одновременно — повторите через минуту' : j && j.error === 'files_wait' ? 'файлы документов не загрузились в хранилище — база не отправлена, повторите отправку' : j && j.error === 'old_limit' ? 'после объединения база больше предела прежней программы (3,5 МБ) — она не сможет её получить. Откройте «Отправить изменения на сервер» и отметьте, что прежней программой больше не пользуетесь' : j && j.error === 'db_too_big' ? 'база больше, чем сервер принимает за один раз (3,5 МБ шифротекста)' : nextSrvError(j), !j || pushUnsure(j.error));
     D.ver = Number(j.ver || 0); D.lastAt = Date.now();
     localStorage.setItem(sk('crm_next_pull_rev'), sent.revision); localStorage.setItem(sk('crm_next_push_at'), String(Date.now()));
     { const bk = sk('crm_merge_base'), b0 = Number(localStorage.getItem(bk) || 0); if (sent.at > b0) localStorage.setItem(bk, String(sent.at)); }
@@ -6458,8 +6474,12 @@ function dbSizeZip(m, zipBytes, zipOn) {
   return m;
 }
 async function dbSizeNow() {
-  const d = typeof collectForSync === 'function' ? await collectForSync() : await collectAll(), m = dbSizeModel(d.data, d.settings);
-  try { const blobs = (d.data.docBlobs || []).filter(b => b && b.data), omitted = Number(d._blobsOmitted || 0);
+  const d = typeof collectForSync === 'function' ? await collectForSync() : await collectAll();
+  const wait = (d.data.docBlobs || []).filter(b => b && b.data), apart = wait.length > 0 && typeof nextSnapKnown === 'function' && nextSnapKnown() === true;
+  const vers = new Set((d.data.docVersions || []).filter(v => v && !v._deleted).map(v => v.id)), goes = b => !!(b && b.data) && !b._deleted && vers.has(b.id) && Math.floor((String(b.data).length - String(b.data).indexOf(',') - 1) * 0.75) - (/=*$/.exec(String(b.data).slice(-2))[0].length) <= BLOB_UPLOAD_MAX;
+  if (apart) d.data = Object.assign({}, d.data, { docBlobs: (d.data.docBlobs || []).filter(b => !goes(b)) });
+  const m = dbSizeModel(d.data, d.settings);
+  try { const blobs = wait, omitted = Number(d._blobsOmitted || 0);
     m.blobs = { count: blobs.length + omitted, bytes: blobs.reduce((a, b) => a + utf8Len(b.data), 0), inCloud: omitted, pending: blobs.length }; } catch (e) { logErr('dbsize:blobs', e); }
   let z = null; if (encCanZip()) { try { z = (await encZip(new TextEncoder().encode(JSON.stringify(d)), false)).length; } catch (e) { logErr('dbsize:zip', e); } }
   return dbSizeZip(m, z, encZipOn());
@@ -19147,7 +19167,7 @@ const TRASH_STORES = [
   { store: 'cases', label: 'Дело', name: r => [r.number, r.client].filter(Boolean).join(' · ') || 'без номера' },
   { store: 'hearings', label: 'Заседание', name: r => [r.caseNum, r.date ? fmtDate(r.date) : '', r.time].filter(Boolean).join(' · ') || 'без даты' },
   { store: 'clients', label: 'Участник', name: r => r.name || 'без имени' },
-  { store: 'finance', label: 'Платёж', name: r => [r.service, r.amount ? fmtMoney(r.amount) : ''].filter(Boolean).join(' · ') || 'без суммы' },
+  { store: 'finance', label: 'Счёт', name: r => [r.service, r.amount ? fmtMoney(r.amount) : ''].filter(Boolean).join(' · ') || 'без суммы' },
   { store: 'tasks', label: 'Задача', name: r => r.title || 'без названия' },
   { store: 'expenses', label: 'Расход', name: r => [r.category, r.amount ? fmtMoney(r.amount) : ''].filter(Boolean).join(' · ') || 'без суммы' },
   { store: 'deposits', label: 'Деньги на расходы', name: r => (r.amount ? fmtMoney(r.amount) : 'без суммы') },
@@ -19197,13 +19217,14 @@ async function openDeleteSheet(store, id) {
   const parts = DELETE_LINKED.map(st => { const n = (p.linked[st] || []).length, w = DELETE_LINKED_WORDS[st]; return n ? n + ' ' + plural(n, w[0], w[1], w[2]) : ''; }).filter(Boolean);
   const linked = p.linkedCount ? `<label class="check"><input type="checkbox" id="del-linked" checked><span>Вместе с делом убрать в корзину: ${parts.length > 1 ? parts.slice(0, -1).join(', ') + ' и ' + parts[parts.length - 1] : parts[0]}</span></label>
     <p class="small muted">Если снять отметку, эти записи останутся в календаре и на экране «Сегодня» без дела.</p>` : '';
-  openSheet('Удалить: ' + p.label.toLowerCase(), `<p><b>${esc(p.name)}</b></p>${linked}
+  const got = store === 'finance' && typeof finPaidOf === 'function' ? finPaidOf(rec) : 0, paidBox = got > 0 ? `<div class="info-box warning" id="del-paid">По счёту записаны оплаты: ${esc(fmtMoney(got))}. Вместе со счётом они уйдут из «Оплачено» и отчётов.</div>` : '';
+  openSheet('Удалить: ' + p.label.toLowerCase(), `<p><b>${esc(p.name)}</b></p>${linked}${paidBox}
     <div class="info-box">Запись попадёт в корзину: «Настройки» → «Корзина». Оттуда её можно вернуть.</div>
     <div class="form-actions"><button type="button" class="button danger" id="del-go" onclick="deleteConfirmed('${jsq(store)}', '${jsq(id)}')">${icon('trash-2')}Удалить в корзину</button><button type="button" class="button" onclick="sheetBack()">Отмена</button></div>`, UI.cur ? true : undefined);
 }
 async function deleteConfirmed(store, id) {
   const rec = await getOne(store, id); if (!rec) { toast('Запись не найдена', true); closeSheet(); return; }
-  const box = document.getElementById('del-linked'), withLinked = !!(box && box.checked), at = Date.now();
+  const box = document.getElementById('del-linked'), withLinked = !!(box && box.checked), at = Date.now(); let freed = 0;
   const owner = store !== 'cases' && (rec.caseId || rec.caseNum) ? (typeof caseOfRec === 'function' ? caseOfRec(rec) : CASES_BY_NUM[rec.caseNum]) : null;
   const backToCard = !!owner && UI.stack.some(e => String(e.title).startsWith(String(owner.number)));
   try {
@@ -19211,10 +19232,11 @@ async function deleteConfirmed(store, id) {
       for (const st of DELETE_LINKED) for (const r of p.linked[st]) list.push([st, { id: r.id }, cur => (deleteLinkedTo(rec, cur) ? deleteMark(cur, at, id) : null)]); list.push([store, { id: rec.id }, cur => deleteMark(cur, at)]); await putMany(list);
       if (typeof devrAlarms === 'function' && devrAlarms()) devrAlarmsSync(true).catch(e => logErr('devremind:alarms', e)); }
     else { if (store === 'cases' && withLinked) { const d = {}; for (const st of DELETE_LINKED) d[st] = await getAll(st); const p = deletePlan(store, rec, d); for (const st of DELETE_LINKED) for (const r of p.linked[st]) await put(st, deleteMark(r, at, id)); } await del(store, id); }
+    if (store === 'finance' && typeof finTimeSync === 'function') { try { freed = await finTimeSync(rec, false); } catch (e) { logErr('delete:time', e); toast('Счёт удалён, но его время осталось «в счёте» — снимите отметку в записях времени', true); } }
     if (owner && store === 'hearings') addCaseHistoryEvent(owner, 'hearing_upd', '', 'Заседание ' + fmtDate(rec.date) + (rec.time ? ' ' + rec.time : '') + ' удалено', 'auto');
     if (owner && store === 'tasks') addCaseHistoryEvent(owner, 'task', '', 'Задача удалена: ' + (rec.title || ''), 'auto');
   } catch (e) { logErr('delete:' + store, e); toast('Не удалось удалить: ' + ((e && e.message) || 'сбой записи'), true); return; }
-  await refreshCasesCache(); toast(trashMeta(store).label + ' в корзине — вернуть можно в «Настройках»');
+  await refreshCasesCache(); toast(trashMeta(store).label + ' в корзине — вернуть можно в «Настройках»' + (freed ? '. Записей времени снова не выставлено: ' + freed : ''));
   closeSheet(); await nav(UI.screen); if (backToCard) openCaseSheet(owner.id);
 }
 
@@ -19236,6 +19258,7 @@ async function trashRestore(store, id) {
   try { if (typeof putMany === 'function') await putMany(set.map(([st, rec]) => [st, { id: rec.id }, cur => { if (!own(st, rec.id, cur)) return null; back++; const o = { ...cur }, at = Math.max(Date.now(), Number(cur._deletedAt || 0) + 1); delete o._deleted; delete o._deletedAt; delete o._deletedWith; o._restoredAt = at; return o; }])); else for (const [st, rec] of set) { await put(st, rec); back++; } } catch (e) { logErr('trash:restore', e); toast('Не удалось вернуть: ' + ((e && e.message) || 'сбой записи'), true); return; }
   await refreshCasesCache();
   if (!back) { toast('Возвращать нечего: запись уже вернули или стёрли', true); await nav(UI.screen); openTrashSheet('replace'); return; }
+  if (store === 'finance' && typeof finTimeSync === 'function') { try { await finTimeSync(set[0][1], true); } catch (e) { logErr('restore:time', e); } }
   const rec = set[0][1], twin = store === 'cases' && rec.number ? (await getAll('cases')).find(c => c.id !== rec.id && c.number === rec.number) : null;
   toast(twin ? 'Возвращено. Номер ' + rec.number + ' есть ещё у одного дела — проверьте' : 'Возвращено' + (back > 1 ? ': запись и связанных с ней — ' + (back - 1) : ''), !!twin);
   await nav(UI.screen); openTrashSheet('replace');
@@ -19564,6 +19587,7 @@ function timeUnbilledModel(list, cases) {
   return { rows, minutes: rows.reduce((a, g) => a + g.minutes, 0) };
 }
 async function finTimeBoxHtml(pass) {
+  if (typeof finTimeSweep === 'function') { try { await finTimeSweep(); } catch (e) { logErr('time:sweep', e); } }
   const m = timeUnbilledModel(await getAll('time'), (await getAll('cases')).filter(c => !pass || pass(c))); if (!m.rows.length) return '';
   return `<div class="info-box" id="fin-time"><b>Не выставлено по времени: ${esc(noteHM(m.minutes))}</b> · ${m.rows.length} ${plural(m.rows.length, 'дело', 'дела', 'дел')} <button type="button" class="text-button" onclick="openTimeUnbilled()">Показать</button></div>`;
 }
@@ -20633,7 +20657,8 @@ function caseCardModel(c, d, now) {
   const finance = (d.finance || []).filter(mine);
   const paidOf = f => Array.isArray(f.payments) && f.payments.length ? f.payments.reduce((a, p) => a + Number(p.sum || 0), 0) : Number(f.paid || 0);
   const fin = finance.reduce((a, f) => { if (f.pending) a.pending += Number(f.amount || 0); else { a.amount += Number(f.amount || 0); a.paid += paidOf(f); } return a; }, { amount: 0, paid: 0, pending: 0 });
-  fin.debt = Math.max(0, Math.round((fin.amount - fin.paid) * 100) / 100);
+  const cents = n => Math.round(n * 100) / 100, over = f => f.pending ? 0 : Number(f.amount || 0) - paidOf(f);
+  fin.debt = cents(finance.reduce((a, f) => a + Math.max(0, over(f)), 0)); fin.over = cents(finance.reduce((a, f) => a + Math.max(0, -over(f)), 0));
   const stg = typeof finUnworkedOf === 'function' ? finance.filter(f => !f._deleted && !f.pending) : [];
   fin.worked = Math.round(stg.reduce((a, f) => a + finWorkedOf(f), 0) * 100) / 100; fin.unworked = Math.round(stg.reduce((a, f) => a + finUnworkedOf(f), 0) * 100) / 100; fin.staged = stg.some(f => finStagesOf(f).length > 0);
   const deadlines = (c.deadlines || []).map((x, i) => [x, i]).filter(([x]) => x && x.date).map(([x, i]) => { const k = todayDayDiff(x.date, today);
@@ -21051,7 +21076,7 @@ async function openCaseSheet(id, keep) {
       `${sec('Счета', (m.bills.length ? `<div class="list-rows">${m.bills.map(f => { const multiCl = typeof caseClientList === 'function' && caseClientList(c).length > 1, st = finStateOf(f, localISO(typeof tzNow === 'function' ? tzNow() : new Date())), mt = FIN_STATE_META[st], sl = typeof finStagesLine === 'function' ? finStagesLine(f) : ''; return `<button type="button" class="list-btn" onclick="openFinanceSheet('${jsq(f.id)}')"><span>${esc(f.service || BILLING_LABEL[f.billType || 'fixed'])}${f.no ? `<br><span class="muted small">счёт № ${esc(f.no)}</span>` : ''}${multiCl && f.client ? `<br><span class="muted small">плательщик: ${esc(f.client)}</span>` : ''}${f.dueDate ? `<br><span class="muted small">срок ${esc(fmtDate(f.dueDate))}</span>` : ''}${sl ? `<br><span class="muted small">${esc(sl)}</span>` : ''}</span><span class="muted">${esc(fmtMoney(f.amount))} ${badge(mt[0], mt[1])}</span></button>`; }).join('')}</div>` : '<p class="small muted">Счетов по делу нет.</p>') + `<div class="actions" style="margin:8px 0"><button type="button" class="button small-btn" id="cm-bill-add" onclick="openFinanceForm('', '${jsq(c.number || '')}')">${icon('plus', 'icon-sm')}Выставить счёт</button></div>`, m.bills.length || undefined)}`,
       `${sec('Расходы', (m.expenses.length ? `<div class="list-rows">${m.expenses.slice(0, 8).map(e => `<button type="button" class="list-btn" onclick="openExpenseForm('${jsq(e.id)}')"><span>${esc(e.category || 'Расход')}${e.note ? ' · ' + esc(e.note) : ''}</span><span class="muted">${esc(fmtMoney(e.amount))}${e.recoverable ? ' ' + badge(e.recovered ? 'возмещено' : 'к возмещению', e.recovered ? 'good' : 'warn') : ''}</span></button>`).join('')}</div>` : '<p class="small muted">Расходов по делу нет.</p>') + `<div class="actions" style="margin:8px 0"><button type="button" class="button small-btn" id="cm-exp-add" onclick="openExpenseForm('', '${jsq(c.number || '')}')">${icon('plus', 'icon-sm')}Записать расход</button></div>`, m.expenses.length || undefined)}`,
       `${typeof depositBlockHtml === 'function' ? depositBlockHtml(c, d.deposits) : ''}`,
-      `${m.fin.amount || m.fin.paid || m.fin.pending || m.docs ? sec('Итог по счетам', `<div class="list-rows">${row('Начислено', m.fin.amount ? fmtMoney(m.fin.amount) : '')}${row('Оплачено', m.fin.paid ? fmtMoney(m.fin.paid) : '')}${row('Остаток', m.fin.debt ? fmtMoney(m.fin.debt) : (m.fin.amount ? '0 ₽' : ''))}${row('Отработано по этапам', m.fin.staged ? fmtMoney(m.fin.worked) : '')}${row('Не отработано', m.fin.unworked ? fmtMoney(m.fin.unworked) : '')}${row('Ожидается', m.fin.pending ? fmtMoney(m.fin.pending) : '')}${row('Документов', m.docs ? String(m.docs) : '')}</div>`) : ''}`].join(''))}
+      `${m.fin.amount || m.fin.paid || m.fin.pending || m.docs ? sec('Итог по счетам', `<div class="list-rows">${row('Начислено', m.fin.amount ? fmtMoney(m.fin.amount) : '')}${row('Оплачено', m.fin.paid ? fmtMoney(m.fin.paid) : '')}${row('Остаток', m.fin.debt ? fmtMoney(m.fin.debt) : (m.fin.amount ? '0 ₽' : ''))}${row('Переплата', m.fin.over ? fmtMoney(m.fin.over) : '')}${row('Отработано по этапам', m.fin.staged ? fmtMoney(m.fin.worked) : '')}${row('Не отработано', m.fin.unworked ? fmtMoney(m.fin.unworked) : '')}${row('Ожидается', m.fin.pending ? fmtMoney(m.fin.pending) : '')}${row('Документов', m.docs ? String(m.docs) : '')}</div>`) : ''}`].join(''))}
     <!--cb:lists-->${cardGroup('cm-lists', 'Списки: сроки, заседания, задачи, встречи, переписка', [
       `${sec('Сроки', m.deadlines.length ? `<div class="list-rows">${m.deadlines.map(x => `<button type="button" class="list-btn" onclick="openDeadlineSheet('${jsq(c.id)}', '${jsq(x.key)}')"><span>${esc(x.title || 'Срок')}${x.unconfirmed ? ' ' + badge('требует проверки', 'warn') : ''}</span><span class="${x.state === 'overdue' ? 'task-when overdue' : 'muted'}">${esc(fmtDate(x.date))}${x.state === 'done' ? ' · выполнен' : x.when ? ' · ' + esc(x.when) : ''}</span></button>`).join('')}</div>` : '<p class="small muted">Сроков нет.</p>', m.deadlines.length)}`,
       `${sec('Заседания', m.hearings.length ? `<div class="list-rows">${m.hearings.slice(0, 12).map(h => `<button type="button" class="list-btn" onclick="openHearingForm('${jsq(h.id)}')"><span>${esc(fmtDate(h.date))}${h.time ? ' ' + esc(h.time) : ''}${h.room ? ' · зал ' + esc(h.room) : ''}${typeof crmMatterOfHearing === 'function' && crmMatterOfHearing(h, d.monitorEvents, c) ? ' ' + badge(MATTER_BADGE[crmMatterOfHearing(h, d.monitorEvents, c)], 'accent') : ''}${[hearingCourtOf(h, c), todayJudgeOf(h, c) ? 'судья ' + todayJudgeOf(h, c) : ''].filter(Boolean).length ? `<br><span class="muted small">${esc([hearingCourtOf(h, c), todayJudgeOf(h, c) ? 'судья ' + todayJudgeOf(h, c) : ''].filter(Boolean).join(' · '))}</span>` : ''}${h.proceedingId && typeof procLabelOf === 'function' ? `<br><span class="muted small">${esc(procLabelOf(c, h.proceedingId))}</span>` : ''}${hearingPartText(h) ? `<br><span class="muted small">${esc(hearingPartText(h))}</span>` : ''}${h.status === 'Проведено' && h.result ? `<br><span class="muted small">${esc(String(h.result).slice(0, 140))}</span>` : ''}${h.prep ? `<br><span class="muted small">${h.prepDone ? '✓ ' : ''}подготовить: ${esc(h.prep)}</span>` : ''}</span><span>${badge(h.status || 'Назначено', h.status === 'Проведено' ? 'good' : h.status === 'Отменено' ? '' : h.status === 'Дата прошла' ? 'warn' : 'accent')}</span></button>`).join('')}</div>${hpM && hpM.held ? `<p class="small muted" id="cm-hp" style="margin-top:6px">Проведено: ${hpM.held} · участвовал лично: ${hpM.personal}${hpM.video ? ' · по видеосвязи: ' + hpM.video : ''}${hpM.absent ? ' · без участия: ' + hpM.absent : ''}${hpM.unknown ? ' · участие не указано: ' + hpM.unknown : ''} <button type="button" class="text-button" id="cm-hp-btn" onclick="openHearPartSheet('${jsq(c.id)}')">Подробно</button></p>` : ''}` : '<p class="small muted">Заседаний нет.</p>', m.hearings.length)}`,
@@ -22610,12 +22635,14 @@ async function openClientSheet(id, mode) {
 function clientMoneyMail(c, cases, finance, mail) {
   const ids = new Set((cases || []).map(x => x.id)), nums = new Set((cases || []).map(x => x.number).filter(Boolean));
   const ofCase = x => x.caseId ? ids.has(x.caseId) : (!!x.caseNum && nums.has(x.caseNum));
-  const bills = (finance || []).filter(f => f && !f._deleted && (f.clientId ? f.clientId === c.id : ((!!f.client && clientKey(f.client) === clientKey(c.name)) || ofCase(f))))
+  const caseOf = f => (cases || []).find(x => f.caseId ? x.id === f.caseId : (!!f.caseNum && x.number === f.caseNum)), alone = f => { const x = caseOf(f); if (!x) return false; const ids = new Set([x.clientId, ...(Array.isArray(x.participants) ? x.participants : []).filter(p => p && String(p.role || '').startsWith('Доверитель')).map(p => p.clientId)].filter(Boolean)); return ids.size < 2 && (typeof caseClientList !== 'function' || caseClientList(x).length < 2); };
+  const live = (finance || []).filter(f => f && !f._deleted), noPayer = live.filter(f => !f.clientId && !String(f.client || '').trim() && caseOf(f) && !alone(f)).length;
+  const bills = live.filter(f => (f.clientId ? f.clientId === c.id : ((!!f.client && clientKey(f.client) === clientKey(c.name)) || alone(f))))
     .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
   const real = bills.filter(f => !f.pending), r = n => Math.round(n * 100) / 100;
   const billed = r(real.reduce((a, f) => a + Number(f.amount || 0), 0)), paid = r(real.reduce((a, f) => a + finPaidOf(f), 0)), debt = r(real.reduce((a, f) => a + finDebtOf(f), 0));
   const letters = (mail || []).filter(m => m && !m._deleted && ofCase(m)).sort((a, b) => (b._upd || b.createdAt || 0) - (a._upd || a.createdAt || 0));
-  return { bills, billed, paid, debt, pending: bills.length - real.length, mail: letters };
+  return { bills, billed, paid, debt, pending: bills.length - real.length, noPayer, mail: letters };
 }
 function clientMoneyMailHtml(d) {
   const today = typeof todayKeyISO === 'function' ? todayKeyISO() : todayISO(), more = (n, shown) => n > shown ? `<p class="small muted">и ещё ${n - shown} — в разделе «${shown === 10 ? 'Финансы' : 'Переписка'}»</p>` : '';
@@ -22624,7 +22651,8 @@ function clientMoneyMailHtml(d) {
   const letter = m => { const k = mailStatusKind(m), meta = MAIL_KIND_META[k] || ['', ''];
     return `<button type="button" class="list-btn" onclick="openMailSheet('${jsq(m.id)}')"><span>${esc(m.title || m.barcode || 'Без названия')}</span><span class="muted">${esc([m.caseNum, (m.dir || 'out') === 'in' ? 'входящее' : 'исходящее', meta[0]].filter(Boolean).join(' · '))}</span></button>`; };
   const sum = d.bills.length ? `<p class="small" id="cl-money-sum">Начислено ${esc(fmtMoney(d.billed))} · оплачено ${esc(fmtMoney(d.paid))} · <b>долг ${esc(fmtMoney(d.debt))}</b>${d.pending ? ` · условных гонораров: ${d.pending}` : ''}</p>` : '';
-  return `<!--bl:bills:Счета--><div class="section-label" id="cl-money">Счета · ${d.bills.length}</div>${sum}${d.bills.length ? `<div class="list-rows">${d.bills.slice(0, 10).map(bill).join('')}</div>${more(d.bills.length, 10)}` : '<p class="small muted">Счетов пока нет.</p>'}
+  const np = d.noPayer ? `<p class="small muted" id="cl-nopayer">Счетов по общим делам без плательщика: ${d.noPayer} — сюда не входят. Откройте счёт в деле и укажите плательщика.</p>` : '';
+  return `<!--bl:bills:Счета--><div class="section-label" id="cl-money">Счета · ${d.bills.length}</div>${sum}${np}${d.bills.length ? `<div class="list-rows">${d.bills.slice(0, 10).map(bill).join('')}</div>${more(d.bills.length, 10)}` : '<p class="small muted">Счетов пока нет.</p>'}
     <!--bl:mail:Переписка--><div class="section-label" id="cl-mail">Переписка · ${d.mail.length}</div>${d.mail.length ? `<div class="list-rows">${d.mail.slice(0, 8).map(letter).join('')}</div>${more(d.mail.length, 8)}` : '<p class="small muted">Писем и отправлений по делам доверителя нет.</p>'}`;
 }
 function clientPreset(name) { const el = document.getElementById('cf-client'); if (el && !el.value) { el.value = name; el.dispatchEvent(new Event('change', { bubbles: true })); } }
@@ -23364,10 +23392,16 @@ const FIN_PERIODS = [['month', 'Месяц'], ['quarter', 'Квартал'], ['y
 function finPrefs() { try { const p = JSON.parse(localStorage.getItem(FIN_VIEW_KEY) || '{}'); return { tab: FIN_TABS.some(t => t[0] === p.tab) ? p.tab : 'bills', f: FIN_FILTERS.some(x => x[0] === p.f) ? p.f : 'debt', period: FIN_PERIODS.some(x => x[0] === p.period) ? p.period : 'month', from: /^\d{4}-\d{2}-\d{2}$/.test(p.from || '') ? p.from : '', to: /^\d{4}-\d{2}-\d{2}$/.test(p.to || '') ? p.to : '' }; } catch (e) { return { tab: 'bills', f: 'debt', period: 'month', from: '', to: '' }; } }
 function finSetRange() { const p = finPrefs(); p.period = 'custom'; p.from = fv('fp-from'); p.to = fv('fp-to'); localStorage.setItem(FIN_VIEW_KEY, JSON.stringify(p)); nav('finance'); }
 function finSet(k, v) { const p = finPrefs(); p[k] = v; localStorage.setItem(FIN_VIEW_KEY, JSON.stringify(p)); nav('finance'); }
-const r2 = n => Math.round(Number(n || 0) * 100) / 100;
+const r2 = n => Math.round(Number((Number(n || 0) * 100).toPrecision(13))) / 100;
 const FIN_MAX = 1e9;
 function finAtISO(v) { if (typeof v !== 'number' && !/^\d{11,}$/.test(String(v || ''))) return v || ''; const d = new Date(Number(v)); return isNaN(d) ? '' : localISO(d); }
 function finPaymentsOf(f) { if (Array.isArray(f.payments) && f.payments.length) return f.payments.some(p => p && finAtISO(p.at) !== (p.at || '')) ? f.payments.map(p => p ? { ...p, at: finAtISO(p.at) } : p) : f.payments; const paid = Number(f.paid || 0); return paid > 0 ? [{ id: '__legacy', at: finAtISO(f.paidAt || f.createdAt), sum: paid, method: '', note: '', legacy: true }] : []; }
+function finPayList(f) {
+  const list = Array.isArray(f.payments) ? f.payments.filter(Boolean).map(x => ({ ...x })) : []; if (list.length) return list;
+  const paid = Number(f.paid || 0), gone = Object.keys((f._delItems && f._delItems.payments) || {}).length;
+  return paid > 0 && (!gone || !Array.isArray(f.payments)) ? [{ id: 'ПЛ0-' + f.id, at: finAtISO(f.paidAt || f.createdAt) || todayISO(), sum: paid, method: '', note: 'до журнала' }] : [];
+}
+function itemStampAfter(el, now) { return Math.max(Number(now) || 0, (Number(el && el.updatedAt) || 0) + 1, (Number(el && el.createdAt) || 0) + 1); }
 function finPaidOf(f) { return r2(finPaymentsOf(f).reduce((a, p) => a + Number(p.sum || 0), 0)); }
 function finDebtOf(f) { return f.pending ? 0 : Math.max(0, r2(Number(f.amount || 0) - finPaidOf(f))); }
 function finStateOf(f, today) { if (f.pending) return 'pending'; const debt = finDebtOf(f); if (debt <= 0 && Number(f.amount || 0) > 0) return 'done'; if (debt > 0 && (typeof finOverdueOf === 'function' ? finOverdueOf(f, today) > 0 : f.dueDate && today && f.dueDate < today)) return 'overdue'; return finPaidOf(f) > 0 ? 'partial' : 'debt'; }
@@ -23426,7 +23460,7 @@ SCREENS.finance = async function () {
     const custom = p.period === 'custom' ? `<div class="form-grid" style="margin-bottom:12px">${fInput('fp-from', 'С', p.from, 'type="date"')}${fInput('fp-to', 'По', p.to, 'type="date"')}<div class="field"><span>&nbsp;</span>${btn('Показать', 'finSetRange()', 'primary', 'search')}</div></div>` : '';
     const methods = Object.keys(pm.byMethod).length > 1 ? ' · ' + Object.entries(pm.byMethod).map(([k, v]) => (PAY_METHODS[k] || 'без способа').toLowerCase() + ' ' + fmtMoney(v)).join(', ') : '';
     const rows = pm.rows.map(x => `<button type="button" class="list-btn mail-row" onclick="openFinanceSheet('${jsq(x.finId)}')"><span><span class="task-title">${esc(x.title)}</span><span class="task-sub">${esc([x.sub, PAY_METHODS[x.method] || '', x.note].filter(Boolean).join(' · '))}</span></span><span class="mail-right"><b>${esc(fmtMoney(x.sum))}</b><span class="muted small">${esc(x.at ? fmtDate(x.at) : '')}</span></span></button>`).join('');
-    body = `<div class="chips" style="margin-bottom:12px">${chips}</div>${custom}<div class="info-box" id="fin-period-total"><b>Получено ${esc(pm.range.label)}: ${esc(fmtMoney(pm.total))}</b> · платежей: ${pm.rows.length}${esc(methods)}${pm.rows.length && typeof printIncome === 'function' ? ` <button type="button" class="text-button" id="fin-print" onclick="printIncome('${jsq(pm.range.from || '')}', '${jsq(pm.range.to || '')}', '${jsq(pm.range.label)}')">Выписка для печати</button>` : ''}</div><section class="panel">${pm.rows.length ? `<div class="list-rows">${rows}</div>` : emptyState('wallet', 'Платежей за период нет', 'Выберите другой период или внесите оплату по счёту')}</section>`;
+    body = `<div class="chips" style="margin-bottom:12px">${chips}</div>${custom}<div class="info-box" id="fin-period-total"><b>Получено ${esc(pm.range.label)}: ${esc(fmtMoney(pm.total))}</b> · платежей: ${pm.rows.length}${esc(methods)}${pm.rows.length && typeof printIncome === 'function' ? ` <button type="button" class="text-button" id="fin-print" onclick="printIncome('${jsq(pm.range.from || '')}', '${jsq(pm.range.to || '')}', '${jsq(pm.range.label)}', true)">Выписка для печати</button>` : ''}</div><section class="panel">${pm.rows.length ? `<div class="list-rows">${rows}</div>` : emptyState('wallet', 'Платежей за период нет', 'Выберите другой период или внесите оплату по счёту')}</section>`;
   } else if (p.tab === 'deposits' && typeof depositsTabHtml === 'function') {
     body = depositsTabHtml(rs(await getAll('deposits')), await getAll('cases'));
   } else if (p.tab === 'expenses') {
@@ -23459,14 +23493,17 @@ function formModelFinance(v, prev, ctx) {
   let clientRec = (v.clientId && same.find(c => c.id === v.clientId)) || (p.clientId && clientKey(p.client) === clientKey(client) && (same.find(c => c.id === p.clientId) || live.find(c => c.id === p.clientId))) || null;
   if (!clientRec && same.length > 1) return { error: 'Доверителей с ФИО «' + client + '» несколько (' + same.length + '). Выберите нужного в списке поля «Плательщик» — рядом с ФИО указан телефон или ИНН' };
   if (!clientRec) clientRec = same[0] || null;
-  const picked = v.caseNum && typeof casePickChosen === 'function' ? casePickChosen(v.caseNum) : '', caseRec = v.caseNum ? (ctx.cases || []).find(c => c && c.number === v.caseNum && (!picked || c.id === picked)) : null;
+  const picked = v.caseNum && typeof casePickChosen === 'function' ? casePickChosen(v.caseNum) : '', sameNum = v.caseNum ? (ctx.cases || []).filter(c => c && c.number === v.caseNum) : [];
+  const caseRec = sameNum.find(c => picked && c.id === picked) || sameNum.find(c => p.caseNum === v.caseNum && p.caseId && c.id === p.caseId) || sameNum[0] || null;
   const obj = { ...p, id: p.id || uid('Ф'), client, clientId: clientRec ? clientRec.id : '', caseNum: v.caseNum || '', caseId: caseRec ? caseRec.id : (v.caseNum ? (p.caseId || '') : ''), service: String(v.service || '').trim(), billType, amount, ...extra,
     pending: billType === 'success' ? (prev && p.billType === 'success' ? p.pending !== false : true) : false, comment: String(v.comment || '').trim(), createdAt: v.createdAt || p.createdAt || todayISO(), dueDate: v.dueDate || '',
     ...(v.no !== undefined || p.no ? { no: String(v.no !== undefined ? v.no : p.no).trim() } : {}),
     nextDue: billType === 'retainer' ? ((finNextDueStale(p, v.createdAt) ? '' : p.nextDue) || addMonthsLocalISO(v.createdAt || p.createdAt || todayISO(), 1)) : '', payments: Array.isArray(p.payments) ? p.payments : undefined, plan: p.plan };
+  if (Array.isArray(p.plan) && p.plan.length && !p.planAmount && amount > Number(p.amount || 0) && Number(p.amount) > 0) obj.planAmount = Number(p.amount);
   if (billType !== 'hourly') { delete obj.rate; delete obj.hours; } if (billType !== 'success') { delete obj.successBase; delete obj.successPct; }
-  const paidNow = num(v.paidNow);
-  if (paidNow > 0 && !obj.pending) { if (!Array.isArray(obj.payments)) { const old = Number(p.paid || 0); obj.payments = old > 0 ? [{ id: 'ПЛ0-' + obj.id, at: finAtISO(p.paidAt || p.createdAt || obj.createdAt), sum: old, method: '', note: 'до журнала' }] : []; } obj.payments.push({ id: uid('ПЛ'), at: prev ? todayISO() : obj.createdAt, sum: r2(paidNow), method: PAY_METHODS[v.payMethod] !== undefined ? v.payMethod : '', note: prev ? '' : 'при выставлении', createdAt: Date.now(), updatedAt: Date.now() }); }
+  const paidRaw = String(v.paidNow == null ? '' : v.paidNow).trim(), paidNow = num(v.paidNow);
+  if (paidRaw && !obj.pending && !(Number(paidRaw.replace(/\s/g, '').replace(',', '.')) >= 0 && paidNow <= FIN_MAX)) return { error: '«Внесено сразу» — только число, например 10000 или 10000,50' };
+  if (paidNow > 0 && !obj.pending) { obj.payments = finPayList({ ...p, id: obj.id, createdAt: p.createdAt || obj.createdAt }); obj.payments.push({ id: uid('ПЛ'), at: prev ? todayISO() : obj.createdAt, sum: r2(paidNow), method: PAY_METHODS[v.payMethod] !== undefined ? v.payMethod : '', note: prev ? '' : 'при выставлении', createdAt: Date.now(), updatedAt: Date.now() }); }
   if (Array.isArray(obj.payments) && obj.payments.length) finRecalc(obj); else { obj.paid = Number(p.paid || 0); obj.status = obj.paid <= 0 ? 'Не оплачено' : (obj.paid >= amount ? 'Оплачено' : 'Частично оплачено'); }
   return { obj, paidNow: paidNow > 0 && !obj.pending ? r2(paidNow) : 0 };
 }
@@ -23494,6 +23531,7 @@ async function openFinanceForm(id, presetCaseNum) {
     ${wide(fCombo('fn-service', 'За что (услуга)', f.service, 'services'))}
     <div class="field fn-fixed fn-retainer"><span>Сумма, ₽ *</span><input id="fn-amount" value="${esc(f.billType === 'fixed' || f.billType === 'retainer' || !f.billType ? (f.amount || '') : '')}" inputmode="decimal" autocomplete="off"></div>
     <div class="field fn-hourly"><span>Ставка, ₽/час</span><input id="fn-rate" value="${esc(f.rate || '')}" inputmode="decimal" autocomplete="off"></div><div class="field fn-hourly"><span>Часов</span><input id="fn-hours" value="${esc(f.hours || '')}" inputmode="decimal" autocomplete="off"></div>
+    ${FIN_FORM_PRE && FIN_FORM_PRE.timeIds ? `<div class="info-box fn-hourly" style="grid-column:1/-1"><label class="check"><input type="checkbox" id="fn-timeLink" checked><span>Отметить записи времени «в счёте»: ${FIN_FORM_PRE.timeIds.length}, всего ${esc(timeHours(FIN_FORM_PRE.minutes))} ч</span></label></div>` : ''}
     <div class="field fn-success"><span>Сумма выигрыша, ₽</span><input id="fn-successBase" value="${esc(f.successBase || '')}" inputmode="decimal" autocomplete="off"></div><div class="field fn-success"><span>Процент, %</span><input id="fn-successPct" value="${esc(f.successPct || '')}" inputmode="decimal" autocomplete="off"></div>
     ${fInput('fn-no', 'Номер счёта', prev ? f.no : autoNo, 'autocomplete="off"')}${fInput('fn-createdAt', 'Выставлен', f.createdAt, 'type="date"')}${fInput('fn-dueDate', 'Срок оплаты', f.dueDate, 'type="date"')}
     <div class="field fn-fixed fn-hourly fn-retainer"><span>Внесено сразу, ₽</span><div class="inn-row"><input id="fn-paidNow" value="" inputmode="decimal" autocomplete="off" placeholder="если оплатили при выставлении"><button type="button" class="button small-btn" onclick="finPaidNowAll()">Вся сумма</button></div></div>
@@ -23519,16 +23557,44 @@ async function saveFinanceForm(id) {
   const v = { clientId: (document.getElementById('fn-client') || { dataset: {} }).dataset.pickedId || '' }; ['billType', 'caseNum', 'client', 'service', 'amount', 'rate', 'hours', 'successBase', 'successPct', 'no', 'createdAt', 'dueDate', 'comment', 'paidNow', 'payMethod'].forEach(k => { v[k] = fv('fn-' + k); });
   const pre = !id && FIN_FORM_PRE && FIN_FORM_PRE.timeIds ? FIN_FORM_PRE : null;
   const r = formModelFinance(v, prev, { clients: await getAll('clients'), cases: await getAll('cases'), preMin: pre ? Number(pre.minutes) || 0 : 0, preHours: pre ? pre.hours : '' }); if (r.error) { fErr(r.error); return; }
-  if (pre && r.obj.billType === 'hourly' && r.obj.caseNum === pre.timeCase) r.obj.timeIds = pre.timeIds.slice();
+  let timeExpect = []; const linkBox = document.getElementById('fn-timeLink'), link = !!pre && r.obj.billType === 'hourly' && r.obj.caseNum === pre.timeCase && !(linkBox && !linkBox.checked);
+  if (link) {
+    let ts; try { ts = await getAllRaw('time'); } catch (e) { logErr('finance:time', e); fErr('Не удалось прочитать учёт времени — счёт не сохранён, повторите'); return; }
+    const busy = pre.timeIds.filter(x => { const t = ts.find(y => y && y.id === x); return !t || t._deleted || t.billed; }).length;
+    if (busy) { fErr('Часть времени (' + busy + ' ' + plural(busy, 'запись', 'записи', 'записей') + ') уже вошла в другой счёт или удалена. Закройте форму и откройте «Не выставлено по времени» заново.'); return; }
+    if (pre.timeIds.reduce((a, x) => a + (Number(ts.find(y => y && y.id === x).minutes) || 0), 0) !== Number(pre.minutes)) { fErr('Записанное время изменилось, пока счёт был открыт. Закройте форму и откройте «Не выставлено по времени» заново.'); return; }
+    r.obj.timeIds = pre.timeIds.slice(); timeExpect = pre.timeIds.map(x => ({ store: 'time', id: x, upd: ts.find(y => y && y.id === x)._upd || 0, mustExist: true, msg: 'Записи времени изменились, пока счёт был открыт — закройте форму и откройте «Не выставлено по времени» заново' }));
+  }
   if (!id && typeof formNewId === 'function') r.obj.id = formNewId('Ф', r.obj.id);
-  if (typeof formWarnGate === 'function' && !formWarnGate('fin|' + (id || 'new') + '|' + [r.obj.no, r.obj.amount, r.obj.paid, r.obj.createdAt, r.obj.dueDate].join(','), finWarnsModel(r.obj, prev, await numberingInvoices()))) return;
+  if (typeof formWarnGate === 'function' && !formWarnGate('fin|' + (id || 'new') + '|' + [r.obj.no, r.obj.amount, r.obj.paid, r.obj.createdAt, r.obj.dueDate].join(','), finWarnsModel(r.obj, prev, await numberingInvoices()).concat(link ? finTimeWarn(pre, r.obj) : [], link ? finTimeDup(r.obj, await getAll('finance')).slice(0, 1).map(x => 'Это время уже вошло в счёт' + (x.no ? ' № ' + x.no : '') + ' на ' + fmtMoney(x.amount) + ' — второй раз его выставлять не нужно.') : []))) return;
   if (!id && FIN_FORM_PRE && !FIN_FORM_PRE.timeIds && typeof priceStagesFor === 'function' && Number(r.obj.amount) === Number(FIN_FORM_PRE.amount) && !finStagesOf(r.obj).length) r.obj.stages = priceStagesFor(FIN_FORM_PRE, Date.now());
   if (!id && typeof demoAllow === 'function' && !(await demoAllow('finance'))) return;
   await comboRememberAll(document.getElementById('sheetContent'));
-  try { await put('finance', r.obj); if (r.obj.caseNum && CASES_BY_NUM[r.obj.caseNum]) addCaseHistoryEvent(CASES_BY_NUM[r.obj.caseNum], 'finance', '', 'Финансы: ' + (r.obj.service || 'счёт') + ' ' + fmtMoney(r.obj.amount), 'form'); } catch (e) { logErr('form:finance', e); fErr((e && e.message) || 'Не удалось сохранить'); return; }
-  if (!id && FIN_FORM_PRE && FIN_FORM_PRE.timeIds && r.obj.billType === 'hourly' && r.obj.caseNum === FIN_FORM_PRE.timeCase) { try { await timeBilledSet(FIN_FORM_PRE.timeIds); } catch (e) { logErr('finance:time', e); toast('Счёт выставлен, но время не отмечено «в счёте» — отметьте в «Не выставлено по времени»', true); } }
+  try { if (link && typeof putMany === 'function') await putMany([['finance', r.obj], ...pre.timeIds.map(x => ['time', { id: x }, cur => ({ ...cur, billed: true })])], { expect: timeExpect }); else await put('finance', r.obj); if (r.obj.caseNum && CASES_BY_NUM[r.obj.caseNum]) addCaseHistoryEvent(CASES_BY_NUM[r.obj.caseNum], 'finance', '', 'Финансы: ' + (r.obj.service || 'счёт') + ' ' + fmtMoney(r.obj.amount), 'form'); } catch (e) { logErr('form:finance', e); fErr((e && e.message) || 'Не удалось сохранить'); return; }
+  if (link && typeof putMany !== 'function') { try { await timeBilledSet(pre.timeIds); } catch (e) { logErr('finance:time', e); toast('Счёт выставлен, но время не отмечено «в счёте» — отметьте в «Не выставлено по времени»', true); } }
   if (r.paidNow && fv('fn-payMethod')) localStorage.setItem('crm_pay_method', fv('fn-payMethod'));
   toast((id ? 'Счёт сохранён' : 'Счёт выставлен') + (r.paidNow ? ' · оплата ' + fmtMoney(r.paidNow) + ' записана' + (r.obj.status === 'Оплачено' ? ', счёт оплачен полностью' : '') : '')); closeSheet(); await nav(UI.screen); openFinanceSheet(r.obj.id);
+}
+function finTimeWarn(pre, obj) {
+  const was = timeHours(pre.minutes), now = String(obj.hours || '').replace('.', ','); if (was === now) return [];
+  return ['Записано времени ' + was + ' ч, а в счёте ' + now + ' ч: «в счёте» отметятся все записи (' + pre.timeIds.length + '). Выставляете только часть — снимите галочку «Отметить записи времени» и отметьте нужные сами.'];
+}
+function finTimeDup(f, all) { const ids = new Set(Array.isArray(f && f.timeIds) ? f.timeIds : []); return ids.size ? (all || []).filter(x => x && !x._deleted && x.id !== f.id && Array.isArray(x.timeIds) && x.timeIds.some(t => ids.has(t))) : []; }
+async function finTimeSync(f, on) {
+  const ids = Array.isArray(f && f.timeIds) ? f.timeIds : []; if (!ids.length) return 0;
+  const other = on ? new Set() : new Set((await getAllRaw('finance')).filter(x => x && !x._deleted && x.id !== f.id && Array.isArray(x.timeIds)).flatMap(x => x.timeIds)); let n = 0;
+  for (const id of ids) {
+    const held = other.has(id);
+    const r = await recUpdate('time', id, t => { if (!t.minutes || t._deleted) return false; if (held) { if (!t.billed || t.billedHeld) return false; t.billedHeld = true; return; } if (!!t.billed === on && !t.billedHeld) return false; t.billed = on; delete t.billedHeld; });
+    if (r && !held) n++;
+  }
+  return n;
+}
+async function finTimeSweep() {
+  const held = (await getAll('time')).filter(t => t && t.billed && t.billedHeld); if (!held.length) return 0;
+  const live = new Set((await getAllRaw('finance')).filter(x => x && !x._deleted && Array.isArray(x.timeIds)).flatMap(x => x.timeIds)); let n = 0;
+  for (const t of held) if (!live.has(t.id)) { if (await recUpdate('time', t.id, x => { if (!x.billed || !x.billedHeld) return false; x.billed = false; delete x.billedHeld; })) n++; }
+  return n;
 }
 function finPaidNowAll() { const t = fv('fn-billType'), num = s => Number(String(s || '').replace(/\s/g, '').replace(',', '.')) || 0; const pre = FIN_FORM_PRE && FIN_FORM_PRE.timeIds && fv('fn-hours') === String(FIN_FORM_PRE.hours || '') ? Number(FIN_FORM_PRE.minutes) / 60 || 0 : 0, rec = typeof UI === 'object' && UI.cur && UI.cur.rec && UI.cur.rec.store === 'finance' ? UI.cur.rec.snap : null; const sum = t === 'hourly' ? r2(num(fv('fn-rate')) * (pre || finHoursExact(rec, num(fv('fn-rate')), num(fv('fn-hours'))))) : num(fv('fn-amount')); const el = document.getElementById('fn-paidNow'); if (el) el.value = sum ? String(sum) : ''; if (!sum) toast('Сначала укажите сумму счёта', true); }
 async function openFinanceSheet(id, mode) {
@@ -23536,10 +23602,11 @@ async function openFinanceSheet(id, mode) {
   await refreshCasesCache(); const today = typeof todayKeyISO === 'function' ? todayKeyISO() : todayISO(), st = finStateOf(f, today), paid = finPaidOf(f), debt = finDebtOf(f), ps = finPaymentsOf(f).slice().sort((a, b) => String(b.at || '').localeCompare(String(a.at || ''))), c = f.caseNum ? CASES_BY_NUM[f.caseNum] : null;
   const row = (k, v) => v ? `<div><span class="muted">${esc(k)}</span><span>${esc(v)}</span></div>` : '';
   const plan = Array.isArray(f.plan) && f.plan.length ? planView(f) : null;
-  const noDup = finNoDupCount(f, await getAll('finance'));
+  const finAll = await getAll('finance'), noDup = finNoDupCount(f, finAll), timeDup = finTimeDup(f, finAll);
   const body = `<div class="task-badges">${badge(FIN_STATE_META[st][0], FIN_STATE_META[st][1])}${badge(BILLING_LABEL[f.billType || 'fixed'])}${f.dueDate ? badge('срок ' + fmtDate(f.dueDate), st === 'overdue' && f.dueDate < todayISO() ? 'bad' : '') : ''}</div>
     <div class="dl-date ${st === 'done' ? 'done' : st === 'overdue' ? 'overdue' : ''}">${esc(finLeftText(f))}</div>
     ${noDup ? `<div class="info-box warning" id="fin-no-dup">Номер ${esc(f.no)} есть ещё у ${noDup === 1 ? 'одного счёта' : noDup + ' счетов'} — скорее всего, их выставили на разных устройствах до обмена. Исправьте номер: «Изменить» → «Номер счёта».</div>` : ''}
+    ${timeDup.length ? `<div class="info-box warning" id="fin-time-dup">Одно и то же время вошло ещё в ${timeDup.length === 1 ? 'один счёт' : timeDup.length + ' ' + plural(timeDup.length, 'счёт', 'счёта', 'счетов')}: ${esc(timeDup.map(x => (x.no ? '№ ' + x.no + ' · ' : '') + fmtMoney(x.amount)).join(', '))}. Скорее всего, их выставили на разных устройствах до обмена. Лишний удалите.</div>` : ''}
     ${finBarHtml(f)}
     <p class="small muted">Получено ${esc(fmtMoney(paid))} из ${esc(fmtMoney(f.amount))}${f.pending ? ' · счёт условный, долгом не считается' : ''}${st === 'overdue' && finOverdueOf(f, today) < debt ? ' · просрочено по графику ' + esc(fmtMoney(finOverdueOf(f, today))) : ''}</p>
     <div class="actions" style="margin-bottom:12px">${debt > 0 && !f.pending ? btn('Оплата', `openPayForm('${jsq(f.id)}')`, 'primary small-btn', 'plus') : ''}${debt > 0 && !f.pending && typeof openPayQrSheet === 'function' ? btn('QR для оплаты', `openPayQrSheet('${jsq(f.id)}')`, 'small-btn', 'wallet') : ''}${!f.pending && typeof openInvoiceSheet === 'function' ? btn('Счёт на оплату', `openInvoiceSheet('${jsq(f.id)}')`, 'small-btn', 'files') : ''}${debt > 0 && !f.pending && typeof openPayRemindSheet === 'function' ? btn('Напомнить об оплате', `openPayRemindSheet('${jsq(f.id)}')`, 'small-btn', 'message-square') : ''}${f.pending ? btn('Дело выиграно — выставить', `finActivate('${jsq(f.id)}')`, 'primary small-btn', 'check') : ''}${f.billType === 'retainer' ? btn('Счёт за следующий месяц', `finRetainerNext('${jsq(f.id)}')`, 'small-btn', 'calendar-plus') : ''}${btn('Изменить', `openFinanceForm('${jsq(f.id)}')`, 'small-btn', 'pencil')}${!plan && debt > 0 && !f.pending ? btn('Рассрочка', `openPlanForm('${jsq(f.id)}')`, 'small-btn', 'calendar-days') : ''}</div>
@@ -23559,19 +23626,21 @@ function finRetainerNextModel(f, root, period, now, no) {
   const obj = { ...f, retainerOf: root, id: root + '@' + period, paid: 0, status: 'Не оплачено', payments: [], plan: undefined, createdAt: f.nextDue || addMonthsLocalISO(start, n), paidAt: '', dueDate: dueStart ? addMonthsLocalISO(dueStart, n) : '', retainerStart: start, retainerN: n, ...(dueStart ? { retainerDueStart: dueStart } : {}) };
   obj.nextDue = addMonthsLocalISO(start, n + 1);
   obj.stages = finStagesOf(f).map(s => ({ id: obj.id + '/' + s.id, fromStage: s.id, name: s.name, sum: s.sum, done: '', createdAt: now, updatedAt: now }));
-  for (const k of ['payGone', '_delItems', '_ch', '_upd', '_deleted', '_purged']) delete obj[k];
+  for (const k of ['payGone', 'planAmount', 'timeIds', '_delItems', '_ch', '_upd', '_deleted', '_purged']) delete obj[k];
   if (no) obj.no = no; else delete obj.no;
   return obj;
 }
 async function finRetainerNext(id) {
   const f = await getOne('finance', id); if (!f) return;
   const root = f.retainerOf || f.id, period = String(f.nextDue || addMonthsLocalISO(f.createdAt || todayISO(), 1)).slice(0, 7);
-  const dup = (await getAll('finance')).find(x => x && !x._deleted && x.id !== f.id && (x.id === root + '@' + period || ((x.retainerOf === root || x.id === root) && String(x.createdAt || '').slice(0, 7) === period)));
+  let raw; try { raw = await getAllRaw('finance'); } catch (e) { logErr('finance:retainer', e); toast('Не удалось прочитать счета — повторите', true); return; }
+  const dup = raw.find(x => x && !x._deleted && x.id !== f.id && (x.id === root + '@' + period || ((x.retainerOf === root || x.id === root) && String(x.createdAt || '').slice(0, 7) === period)));
   if (dup) { toast('Счёт за ' + period.split('-').reverse().join('.') + ' уже выставлен — открываю его'); finReopen(dup.id); return; }
-  if ((await getAllRaw('finance')).some(x => x && x._deleted && x.id === root + '@' + period)) { toast('Счёт за ' + period.split('-').reverse().join('.') + ' лежит в корзине — верните его оттуда или удалите окончательно, тогда выставите новый', true); return; }
+  if (raw.some(x => x && x._deleted && x.id === root + '@' + period)) { toast('Счёт за ' + period.split('-').reverse().join('.') + ' лежит в корзине — верните его оттуда или удалите окончательно, тогда выставите новый', true); return; }
   const obj = finRetainerNextModel(f, root, period, Date.now()); obj.no = nextInvoiceNo(await numberingInvoices(), String(obj.createdAt || '').slice(0, 4));
   if (typeof demoAllow === 'function' && !(await demoAllow('finance'))) return;
-  try { await put('finance', obj); } catch (e) { logErr('finance:retainer', e); toast('Не удалось создать счёт', true); return; }
+  try { if (typeof putMany === 'function') await putMany([['finance', obj]], { expect: { store: 'finance', id: obj.id, absent: true } }); else await put('finance', obj); }
+  catch (e) { logErr('finance:retainer', e); const now = await getOne('finance', obj.id); if (now && !now._deleted) { toast('Счёт за этот период уже выставлен — открываю его'); finReopen(now.id); } else toast('Не удалось создать счёт', true); return; }
   toast('Счёт за ' + fmtDate(obj.createdAt) + ' создан'); finReopen(obj.id);
 }
 const PAY_HIST_MAX = 20;
@@ -23597,9 +23666,9 @@ function payGoneHtml(f) {
 function formModelPayment(f, v, payId, now) {
   const sum = Math.round((Number(String(v.sum || '').replace(/\s/g, '').replace(',', '.')) || 0) * 100) / 100; if (!(sum > 0 && sum <= FIN_MAX)) return { error: 'Укажите сумму платежа — больше нуля и не больше 1 млрд ₽' };
   if (v.at && !/^\d{4}-\d{2}-\d{2}$/.test(v.at)) return { error: 'Дата платежа — из поля даты' };
-  const obj = { ...f }; if (!Array.isArray(obj.payments)) { const paid = Number(f.paid || 0); obj.payments = paid > 0 ? [{ id: 'ПЛ0-' + f.id, at: finAtISO(f.paidAt || f.createdAt) || todayISO(), sum: paid, method: '', note: 'до журнала' }] : []; } else obj.payments = obj.payments.map(x => ({ ...x }));
+  const obj = { ...f, payments: finPayList(f) };
   const method = PAY_METHODS[v.method] !== undefined ? v.method : '', note = String(v.note || '').trim(), at = v.at || todayISO();
-  if (payId) { const pm = obj.payments.find(x => x.id === payId); if (!pm) return { error: 'Платёж не найден' }; if (typeof payHistPush === 'function') payHistPush(pm, { sum, at, method, note }, now); Object.assign(pm, { sum, at, method, note, updatedAt: now }); }
+  if (payId) { const pm = obj.payments.find(x => x.id === payId); if (!pm) return { error: 'Платёж не найден' }; if (typeof payHistPush === 'function') payHistPush(pm, { sum, at, method, note }, now); Object.assign(pm, { sum, at, method, note, updatedAt: itemStampAfter(pm, now) }); }
   else obj.payments.push({ id: uid('ПЛ'), at, sum, method, note, createdAt: now, updatedAt: now });
   finRecalc(obj); return { obj };
 }
@@ -23642,23 +23711,24 @@ async function payRemove(finId, payId) {
 const planPayIds = x => [...new Set([...(x && Array.isArray(x.payIds) ? x.payIds : []), x && x.payId].filter(Boolean))];
 function planView(f) {
   const plan = Array.isArray(f && f.plan) ? f.plan : []; const total = plan.reduce((a, x) => a + Math.round(Number(x && x.amount || 0) * 100), 0);
-  let cov = Math.max(0, total - Math.round(finDebtOf(f) * 100));
-  const ps = new Map((Array.isArray(f && f.payments) ? f.payments : []).filter(p => p && p.id).map(p => [p.id, Math.max(0, Math.round(Number(p.sum || 0) * 100))])), got = plan.map(x => { const c = Math.round(Number(x && x.amount || 0) * 100), own = Math.min(c, planPayIds(x).reduce((a, id) => a + (ps.get(id) || 0), 0), cov); cov -= own; return own; });
+  const base = Number(f && f.planAmount) > 0 && Number(f.amount || 0) > Number(f.planAmount) ? Math.max(0, r2(Number(f.planAmount) - finPaidOf(f))) : finDebtOf(f || {});
+  let cov = Math.max(0, total - Math.round(base * 100));
+  const ps = new Map((Array.isArray(f && f.payments) ? f.payments : []).filter(p => p && p.id).map(p => [p.id, Math.max(0, Math.round(Number(p.sum || 0) * 100))])), got = plan.map(x => { const c = Math.round(Number(x && x.amount || 0) * 100), own = Math.min(c, planPayIds(x).reduce((a, id) => a + (ps.get(id) || 0), 0)); cov = Math.max(0, cov - own); return own; });
   return plan.map((x, i) => { const c = Math.round(Number(x && x.amount || 0) * 100), take = Math.min(c - got[i], cov); cov -= take; const all = got[i] + take; return Object.assign({}, x, { paid: all >= c, left: (c - all) / 100 }); });
 }
-function planGap(f) { const plan = Array.isArray(f && f.plan) ? f.plan : []; if (!plan.length || f.pending) return 0; const t = plan.reduce((a, x) => a + Math.round(Number(x && x.amount || 0) * 100), 0), d = Math.round(finDebtOf(f) * 100); return d > t ? (d - t) / 100 : 0; }
+function planGap(f) { const plan = Array.isArray(f && f.plan) ? f.plan : []; if (!plan.length || f.pending) return 0; const t = planView(f).reduce((a, x) => a + (x.paid ? 0 : Math.round(Number(x.left || 0) * 100)), 0), d = Math.round(finDebtOf(f) * 100); return d > t ? (d - t) / 100 : 0; }
 function finNoDupCount(f, all) { const no = String(f && f.no || '').trim(); return no ? (all || []).filter(x => x && !x._deleted && x.id !== f.id && String(x.no || '').trim() === no).length : 0; }
 function planBuild(total, n, startISO) { n = Math.max(2, Math.min(36, Math.floor(Number(n) || 0))); const cents = Math.round(Number(total || 0) * 100); if (cents > 0) n = Math.min(n, cents); const base = Math.floor(cents / n), out = []; for (let i = 0; i < n; i++) out.push({ due: addMonthsLocalISO(startISO, i), amount: (i === n - 1 ? cents - base * (n - 1) : base) / 100, paid: false }); return out; }
 async function openPlanForm(finId) {
   const f = await getOne('finance', finId); if (!f) return; const rest = finDebtOf(f); if (rest <= 0) { toast('Счёт уже оплачен — разбивать нечего', true); return; }
   openSheet('Рассрочка', `<p class="small muted">Остаток ${esc(fmtMoney(rest))} делится на равные ежемесячные платежи; копейки уходят в последний.</p><div class="form-grid">${fInput('pl-n', 'Число платежей (2–36) *', 3, 'type="number" inputmode="numeric" min="2" max="36"')}${fInput('pl-start', 'Первый платёж', todayISO(), 'type="date"')}</div>${fSaveBar(`planSave('${jsq(finId)}')`, 'Создать график')}`, true);
 }
-async function planSave(finId) { const n = Number(fv('pl-n')), start = fv('pl-start'); if (!(Number.isInteger(n) && n >= 2 && n <= 36)) { fErr('Число платежей — целое, от 2 до 36'); return; } if (!/^\d{4}-\d{2}-\d{2}$/.test(start)) { fErr('Дата первого платежа — из поля даты'); return; } const cur = await getOne('finance', finId), k = cur ? planBuild(finDebtOf(cur), n, start).length : n; if (await finSave(finId, f => { f.plan = planBuild(finDebtOf(f), n, start); }, k === n ? `График из ${n} платежей создан` : `Остаток мал: платежей в графике ${k}, а не ${n}`)) finReopen(finId); }
+async function planSave(finId) { const n = Number(fv('pl-n')), start = fv('pl-start'); if (!(Number.isInteger(n) && n >= 2 && n <= 36)) { fErr('Число платежей — целое, от 2 до 36'); return; } if (!/^\d{4}-\d{2}-\d{2}$/.test(start)) { fErr('Дата первого платежа — из поля даты'); return; } const cur = await getOne('finance', finId), k = cur ? planBuild(finDebtOf(cur), n, start).length : n; if (await finSave(finId, f => { f.plan = planBuild(finDebtOf(f), n, start); f.planAmount = Number(f.amount || 0); }, k === n ? `График из ${n} платежей создан` : `Остаток мал: платежей в графике ${k}, а не ${n}`)) finReopen(finId); }
 function planPayStop(f, pl) { const rest = finDebtOf(f); return Number(pl.amount || 0) <= rest + 0.004 ? '' : rest > 0 ? 'По счёту осталось ' + fmtMoney(rest) + ' — меньше платежа по графику. Запишите остаток кнопкой «Оплата»' : 'Счёт уже оплачен полностью'; }
 async function planPay(finId, i) { if (await finSave(finId, f => { const pl = (f.plan || [])[i], pv = planView(f)[i]; if (!pl || !pv || pv.paid) return false; const stop = planPayStop(f, { amount: pv.left }); if (stop) { toast(stop, true); return false; } const r = formModelPayment(f, { sum: pv.left, at: todayISO(), method: localStorage.getItem('crm_pay_method') || 'cash', note: 'по графику, платёж ' + (i + 1) }, '', Date.now()); if (r.error) return false; { const np = r.obj.payments[r.obj.payments.length - 1], pid = 'ПЛГ-' + finId + '-' + i + '-' + (pl.due || '') + '-' + (np.method || '') + '-' + Math.round(Number(np.sum || 0) * 100); if (!r.obj.payments.some(x => x && x.id === pid) && !(f._delItems && f._delItems.payments && f._delItems.payments[pid])) np.id = pid; } Object.assign(f, r.obj); pl.paid = true; pl.paidAt = todayISO(); { const ids = planPayIds(pl), id = f.payments[f.payments.length - 1].id; pl.payId = id; if (ids.length) pl.payIds = [...ids, id]; } }, 'Платёж по графику записан')) finReopen(finId); }
-async function planClear(finId) { if (await finSave(finId, f => { delete f.plan; }, 'График убран — платежи в журнале сохранены')) finReopen(finId); }
+async function planClear(finId) { if (await finSave(finId, f => { delete f.plan; delete f.planAmount; }, 'График убран — платежи в журнале сохранены')) finReopen(finId); }
 function formModelExpense(v, prev, ctx) {
-  const amount = Number(String(v.amount || '').replace(/\s/g, '').replace(',', '.')) || 0; if (!(amount > 0 && amount <= FIN_MAX)) return { error: 'Сумма расхода — больше нуля и не больше 1 млрд ₽' };
+  const amount = r2(Number(String(v.amount || '').replace(/\s/g, '').replace(',', '.')) || 0); if (!(amount > 0 && amount <= FIN_MAX)) return { error: 'Сумма расхода — больше нуля и не больше 1 млрд ₽' };
   if (v.date && !/^\d{4}-\d{2}-\d{2}$/.test(v.date)) return { error: 'Дата — из поля даты' };
   const p = prev || {}, sameNum = v.caseNum ? (ctx.cases || []).filter(c => c && c.number === v.caseNum) : [], picked = v.caseNum && typeof casePickChosen === 'function' ? casePickChosen(v.caseNum) : '';
   const caseRec = sameNum.find(c => picked && c.id === picked) || sameNum.find(c => p.caseNum === v.caseNum && p.caseId && c.id === p.caseId) || sameNum[0] || null;
@@ -23699,7 +23769,7 @@ function formModelStage(f, v, stageId, now, today) {
   if (v.done && v.doneAt && !/^\d{4}-\d{2}-\d{2}$/.test(v.doneAt)) return { error: 'Дата выполнения — из поля даты' };
   const done = v.done ? (v.doneAt || today || '') : '';
   const obj = { ...f, stages: finStagesOf(f).map(s => ({ ...s })) };
-  if (stageId) { const s = obj.stages.find(x => x.id === stageId); if (!s) return { error: 'Этап не найден' }; Object.assign(s, { name, sum, done, updatedAt: now }); }
+  if (stageId) { const s = obj.stages.find(x => x.id === stageId); if (!s) return { error: 'Этап не найден' }; Object.assign(s, { name, sum, done, updatedAt: itemStampAfter(s, now) }); }
   else obj.stages.push({ id: uid('Э'), name, sum, done, createdAt: now, updatedAt: now });
   const over = r2(finStagesSum(obj) - Number(obj.amount || 0));
   return { obj, over: over > 0 ? over : 0 };
@@ -23711,7 +23781,7 @@ function stageRemoveModel(f, stageId, now) {
   f._delItems = Object.assign({}, f._delItems, { stages: Object.assign({}, f._delItems && f._delItems.stages, { [stageId]: (typeof delStampAfter === 'function' ? delStampAfter(was, prevT, now) : now) }) });
   return true;
 }
-function stageDoneModel(f, stageId, today, now) { const s = finStagesOf(f).find(x => x.id === stageId); if (!s || s.done) return false; s.done = today; s.updatedAt = now; return true; }
+function stageDoneModel(f, stageId, today, now) { const s = finStagesOf(f).find(x => x.id === stageId); if (!s || s.done) return false; s.done = today; s.updatedAt = itemStampAfter(s, now); return true; }
 async function openStageForm(finId, stageId) {
   const f = await getOne('finance', finId); if (!f) { toast('Счёт не найден', true); return; }
   const s = stageId ? finStagesOf(f).find(x => x.id === stageId) : null; if (stageId && !s) { toast('Этап не найден', true); return; }
@@ -24128,7 +24198,7 @@ function reportsModel(d, from, to, opts) {
   const payPeriod = []; finance.forEach(f => repPays(f).forEach(pp => { if (repIn(pp.at, from, to) && Number(pp.sum) > 0) payPeriod.push({ ...pp, f }); }));
   const income = payPeriod.reduce((a, pp) => a + Number(pp.sum || 0), 0);
   const byMethod = { cash: 0, bank: 0, card: 0, '': 0 }; payPeriod.forEach(pp => { byMethod[pp.method in byMethod ? pp.method : ''] += Number(pp.sum || 0); });
-  const billedList = finance.filter(f => repIn(f.createdAt, from, to));
+  const billedList = finance.filter(f => !f.pending && repIn(f.createdAt, from, to));
   const billed = billedList.reduce((a, f) => a + Number(f.amount || 0), 0);
   const debt = billedList.reduce((a, f) => a + repDebt(f), 0);
   const Y = opts.year || new Date().getFullYear(); let yNow = 0, yPrev = 0;
@@ -24502,6 +24572,7 @@ function runCalcPenalty() {
   const sum = clcNum('cp-sum'), pct = clcNum('cp-pct'), from = fv('cp-from'), to = fv('cp-to'), out = document.getElementById('cp-out'), zpp = !!((document.getElementById('cp-in') || {}).dataset || {}).zpp, cap = clcNum('cp-cap') || (zpp ? sum : 0); CALC_LAST.pen = null;
   if (!(sum > 0) || !(pct > 0) || !from || !to) { out.innerHTML = '<p class="small muted">Укажите сумму, процент и обе даты</p>'; return; }
   if (to < from) { out.innerHTML = '<p class="small muted">Дата «по» раньше даты «с» — поменяйте даты местами</p>'; return; }
+  if (String(fv('cp-cap') || '').trim() && !(clcNum('cp-cap') > 0)) { out.innerHTML = '<p class="small muted">«Не более» — число больше нуля или пусто</p>'; return; }
   const r = calcPenalty(sum, from, to, pct, cap); CALC_LAST.pen = r; CALC_LAST.penIn = { sum, from, to, pct, cap };
   const text = `${calcRubText(sum)} ₽ × ${String(pct).replace('.', ',')} % × ${r.days} дн. = ${calcRubText(r.total)} ₽${r.capped ? ' (ограничено)' : ''}`;
   out.innerHTML = `<div class="info-box calc-result"><b class="calc-big" id="cp-total">${esc(calcRubText(r.total))} ₽</b><span class="small">${esc(text)}</span>${r.capped ? `<span class="small muted">${zpp && !clcNum('cp-cap') ? 'ограничено ценой — по договору уплачено другое, впишите в «Не более»' : 'ограничено суммой «не более»'}</span>` : ''}</div>
@@ -24874,7 +24945,7 @@ const PR_METHOD = { cash: 'нал', bank: 'безнал', card: 'карта / С
 function incomeHtml(finance, fromISO, toISO, label) {
   const rows = [];
   (finance || []).filter(f => f && !f._deleted).forEach(f => (typeof finPaymentsOf === 'function' ? finPaymentsOf(f) : (f.payments || [])).forEach(pp => {
-    const at = String(pp.at || '').slice(0, 10), sum = Number(pp.sum || 0); if (!at || !sum || (fromISO && at < fromISO) || (toISO && at > toISO)) return;
+    const at = String(pp.at || '').slice(0, 10), sum = Number(pp.sum || 0); if ((!at && (fromISO || toISO)) || !sum || (fromISO && at < fromISO) || (toISO && at > toISO)) return;
     rows.push({ at, sum, method: pp.method in PR_METHOD ? pp.method : '', note: pp.note || '', client: f.client || '—', caseNum: f.caseNum || '', service: f.service || '' });
   }));
   rows.sort((a, b) => a.at.localeCompare(b.at));
@@ -24882,8 +24953,9 @@ function incomeHtml(finance, fromISO, toISO, label) {
   const foot = [['cash', 'Наличными'], ['bank', 'Безналом'], ['card', 'Карта / СБП'], ['', 'Способ не указан']].filter(([k]) => tot[k]).map(([k, t]) => `<tr><td colspan="5">${t}</td><td class="r">${prEsc(fmtMoney(tot[k]))}</td></tr>`).join('');
   return { n: rows.length, total, tot, body: `<h1>Выписка поступлений</h1>${prSub('Период: ' + label)}<table><thead><tr><th>Дата</th><th>От кого</th><th>Дело</th><th>Услуга / заметка</th><th>Способ</th><th class="r">Сумма, ₽</th></tr></thead><tbody>${rows.map(r => `<tr><td>${prEsc(fmtDate(r.at))}</td><td>${prEsc(r.client)}</td><td>${prEsc(r.caseNum)}</td><td>${prEsc([r.service, r.note].filter(Boolean).join(' · '))}</td><td>${PR_METHOD[r.method]}</td><td class="r">${prEsc(fmtMoney(r.sum))}</td></tr>`).join('')}</tbody><tfoot>${foot}<tr><td colspan="5">Итого поступлений: ${rows.length}</td><td class="r">${prEsc(fmtMoney(total))}</td></tr></tfoot></table>` };
 }
-async function printIncome(fromISO, toISO, label) {
-  const r = incomeHtml(await getAll('finance'), fromISO, toISO, label);
+async function printIncome(fromISO, toISO, label, byResp) {
+  const rc = byResp && typeof respCtx === 'function' ? respCtx(await getAll('cases')) : null, all = await getAll('finance');
+  const r = incomeHtml(rc ? rc.recs(all) : all, fromISO, toISO, label);
   if (!r.n) { toast('Нет поступлений · ' + label, true); return; }
   printDoc('Выписка поступлений', r.body); toast('Выписка: поступлений ' + r.n + ' на ' + fmtMoney(r.total) + ' — открывается окно печати');
 }
@@ -25081,13 +25153,14 @@ function caseSummaryHtml(c, d, mode, today) {
     const ps = Array.isArray(c.participants) ? c.participants.filter(p => p && p.name) : [];
     if (ps.length) h += `<h2>Участники дела</h2><table><thead><tr><th>ФИО / наименование</th><th>Роль</th><th>Контакты</th></tr></thead><tbody>${ps.map(p => `<tr><td>${prEsc(p.name)}</td><td>${prEsc(p.role || '')}</td><td>${prEsc([p.phone, p.email].filter(Boolean).join(', '))}${p.note ? '<br>' + prEsc(p.note) : ''}</td></tr>`).join('')}</tbody></table>`;
   }
-  const ex = live(d.expenses).filter(mine).filter(e => full || e.recoverable !== false).sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')));
-  if (ex.length) { const rec = ex.filter(e => e.recoverable !== false).reduce((a, e) => a + (Number(e.amount) || 0), 0);
-    h += `<h2>Судебные расходы</h2><table><thead><tr><th>Категория</th><th>Дата</th><th class="r">Сумма</th></tr></thead><tbody>${ex.map(e => `<tr><td>${prEsc(e.category || '')}${e.note ? '<br><small>' + prEsc(e.note) + '</small>' : ''}</td><td>${prEsc(date(e.date))}</td><td class="r">${prEsc(money(e.amount))}</td></tr>`).join('')}</tbody><tfoot><tr><td colspan="2">К взысканию</td><td class="r">${prEsc(money(rec))}</td></tr></tfoot></table>`; }
+  const ex = live(d.expenses).filter(mine).filter(e => full || (e.recoverable !== false && !e.recovered)).sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')));
+  if (ex.length) { const rec = ex.filter(e => e.recoverable !== false && !e.recovered).reduce((a, e) => a + (Number(e.amount) || 0), 0);
+    h += `<h2>Судебные расходы</h2><table><thead><tr><th>Категория</th><th>Дата</th><th class="r">Сумма</th></tr></thead><tbody>${ex.map(e => `<tr><td>${prEsc(e.category || '')}${e.recovered ? ' (возмещено)' : ''}${e.note ? '<br><small>' + prEsc(e.note) + '</small>' : ''}</td><td>${prEsc(date(e.date))}</td><td class="r">${prEsc(money(e.amount))}</td></tr>`).join('')}</tbody><tfoot><tr><td colspan="2">К взысканию</td><td class="r">${prEsc(money(rec))}</td></tr></tfoot></table>`; }
   if (full) {
     const fs = live(d.finance).filter(mine).sort((a, b) => Number(a.createdAt || 0) - Number(b.createdAt || 0));
-    if (fs.length) { const paidOf = f => typeof finPaidOf === 'function' ? finPaidOf(f) : Number(f.paid) || 0, billed = fs.reduce((a, f) => a + (Number(f.amount) || 0), 0), paid = fs.reduce((a, f) => a + paidOf(f), 0);
-      h += `<h2>Счета (${fs.length})</h2><table><thead><tr><th>Услуга</th><th>Срок оплаты</th><th class="r">Сумма</th><th class="r">Оплачено</th><th class="r">Остаток</th></tr></thead><tbody>${fs.map(f => `<tr><td>${prEsc(f.service || f.billType || '')}</td><td>${prEsc(date(f.dueDate))}</td><td class="r">${prEsc(money(f.amount))}</td><td class="r">${prEsc(money(paidOf(f)))}</td><td class="r">${prEsc(money(Math.max(0, (Number(f.amount) || 0) - paidOf(f))))}</td></tr>`).join('')}</tbody><tfoot><tr><td colspan="2">Итого</td><td class="r">${prEsc(money(billed))}</td><td class="r">${prEsc(money(paid))}</td><td class="r">${prEsc(money(Math.max(0, billed - paid)))}</td></tr></tfoot></table>`; }
+    if (fs.length) { const paidOf = f => typeof finPaidOf === 'function' ? finPaidOf(f) : Number(f.paid) || 0, real = fs.filter(f => !f.pending), rest = f => f.pending ? 0 : Math.max(0, (Number(f.amount) || 0) - paidOf(f)), sumOf = g => Math.round(real.reduce((a, f) => a + g(f), 0) * 100) / 100;
+      const billed = sumOf(f => Number(f.amount) || 0), paid = sumOf(paidOf), left = sumOf(rest);
+      h += `<h2>Счета (${fs.length})</h2><table><thead><tr><th>Услуга</th><th>Срок оплаты</th><th class="r">Сумма</th><th class="r">Оплачено</th><th class="r">Остаток</th></tr></thead><tbody>${fs.map(f => `<tr><td>${prEsc(f.service || f.billType || '')}${f.pending ? ' (условный, не выставлен)' : ''}</td><td>${prEsc(date(f.dueDate))}</td><td class="r">${prEsc(money(f.amount))}</td><td class="r">${prEsc(money(paidOf(f)))}</td><td class="r">${prEsc(money(rest(f)))}</td></tr>`).join('')}</tbody><tfoot><tr><td colspan="2">Итого</td><td class="r">${prEsc(money(billed))}</td><td class="r">${prEsc(money(paid))}</td><td class="r">${prEsc(money(left))}</td></tr></tfoot></table>`; }
     const notes = [['Комментарий', c.comment], ['Претензионная работа', c.prNote], ['Первая инстанция', c.i1Note], ['Апелляция', c.apNote], ['Позиция защиты', c.crimDefense], ['Судебное разбирательство', c.crimCourtNote], ['Следующий шаг', c.nextAction ? c.nextAction + (c.nextActionDue ? ' — до ' + date(c.nextActionDue) : '') : '']].filter(x => x[1]);
     if (notes.length) h += `<h2>Заметки</h2>${notes.map(([k, v]) => `<p><b>${prEsc(k)}:</b> ${prEsc(v)}</p>`).join('')}`;
   } else h += '<p class="sub" style="margin-top:24pt">Отчёт подготовлен в порядке информирования доверителя о ходе оказания юридической помощи.</p>';
@@ -26475,14 +26548,18 @@ function tplFieldsModel(d) {
   const oppRole = tplRoleNorm(opp.role) || (typeof CASE_OPP_ROLES !== 'undefined' && CASE_OPP_ROLES[c.clientRole] ? CASE_OPP_ROLES[c.clientRole][0] : '');
   const exps = live(d.exps).filter(e => e.recoverable !== false && !e.recovered).sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')));
   const expTotal = exps.reduce((a, e) => a + (Number(e.amount) || 0), 0);
-  const time = live(d.time).sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')));
+  const fin = live(d.fin), cls = typeof caseClientList === 'function' ? caseClientList(c) : [], bills = cls.length > 1 ? fin.filter(f => (f.clientId && cl.id ? f.clientId === cl.id : !!f.client && partySame(f.client, client))) : fin;
+  const alien = new Set(fin.filter(f => !bills.includes(f)).flatMap(f => (Array.isArray(f.timeIds) ? f.timeIds : [])));
+  const time = live(d.time).filter(t => !alien.has(t.id)).sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')));
   const mins = time.reduce((a, t) => a + (Number(t.minutes) || 0), 0);
   const ts = v => typeof v === 'number' ? v : (Date.parse(v || '') || 0);
-  const fin = live(d.fin), hourly = fin.filter(f => f.billType === 'hourly' && Number(f.rate) > 0).sort((a, b) => ts(b.createdAt) - ts(a.createdAt))[0];
+  const hourly = bills.filter(f => f.billType === 'hourly' && Number(f.rate) > 0).sort((a, b) => ts(b.createdAt) - ts(a.createdAt))[0];
   const rate = hourly ? Number(hourly.rate) : 0;
   const rateOf = t => { const b = fin.find(f => f.billType === 'hourly' && Number(f.rate) > 0 && Array.isArray(f.timeIds) && f.timeIds.includes(t.id)); return b ? Number(b.rate) : rate; };
-  const rowSum = t => Math.round(rateOf(t) * (Number(t.minutes) || 0) / 60 * 100) / 100;
-  const services = rate && mins ? Math.round(time.reduce((a, t) => a + rowSum(t), 0) * 100) / 100 : fin.filter(f => !f.pending).reduce((a, f) => a + (Number(f.amount) || 0), 0);
+  const row0 = t => Math.round(Number((rateOf(t) * (Number(t.minutes) || 0) / 60 * 100).toPrecision(13))) / 100, tail = {};
+  for (const f of bills) { if (f.billType !== 'hourly' || !Array.isArray(f.timeIds) || !f.timeIds.length) continue; const l = time.filter(t => f.timeIds.includes(t.id)); if (l.length !== f.timeIds.length) continue; const x = Math.round((Number(f.amount || 0) - l.reduce((a, t) => a + row0(t), 0)) * 100) / 100; if (x && Math.abs(x) <= l.length * 0.0101) tail[l[l.length - 1].id] = x; }
+  const rowSum = t => Math.round((row0(t) + (tail[t.id] || 0)) * 100) / 100;
+  const services = rate && mins ? Math.round(time.reduce((a, t) => a + rowSum(t), 0) * 100) / 100 : bills.filter(f => !f.pending).reduce((a, f) => a + (Number(f.amount) || 0), 0);
   const addrFull = tplAddrJoin(cl.zip, cl.addr) || String(cl.zip || '').trim();
   const oppAddr = tplAddrJoin(opp.zip, opp.addr || (Array.isArray(c.participants) && c.participants.length ? tplNoteAddr(opp.note) : opp.note));
   const parties = tplPartiesModel(c, cl, d.clients), others = parties.filter(x => !x.mine), partyText = l => l.map(x => tplPartyLines(x).join('\n')).join('\n');
@@ -26514,7 +26591,7 @@ function tplFieldsModel(d) {
     'СоглашениеНомер': c.agreementNo || '', 'СоглашениеДата': tplDate(c.agreementDate),
     'ОрдерПодпись': typeof orderSignText === 'function' && c.id ? orderSignText(c, d.orders, d.poa, today) : '',
     'СуммаИска': money(c.amount), 'СуммаИскаПрописью': words(c.amount), 'Госпошлина': money(c.stateFee),
-    'СудебныеРасходы': money(expTotal), 'СудебныеРасходыПрописью': words(expTotal), 'СуммаУслуг': money(services), 'СуммаУслугПрописью': words(services), 'Вознаграждение': typeof priceFeeText === 'function' ? priceFeeText(fin) : '',
+    'СудебныеРасходы': money(expTotal), 'СудебныеРасходыПрописью': words(expTotal), 'СуммаУслуг': money(services), 'СуммаУслугПрописью': words(services), 'Вознаграждение': typeof priceFeeText === 'function' ? priceFeeText(bills) : '',
     'Адвокат': prof.name || '', 'АдвокатКратко': tplFioShort(prof.name || ''), 'РегНомерАдвоката': prof.reg || '', 'РеестрАдвокатов': prof.region || '',
     'АдвокатскоеОбразование': prof.bar || '', 'АдвокатскаяПалата': prof.chamber || '', 'АдресАдвоката': prof.addr || '', 'ТелефонАдвоката': prof.phone || '', 'EmailАдвоката': prof.email || '',
     'Юрист': c.lawyer || prof.name || '', 'Представитель': c.lawyer || prof.name || '',
@@ -27831,7 +27908,7 @@ function priceFeeText(fin) {
   const bills = (fin || []).filter(f => f && !f._deleted && !f.pending && Number(f.amount) > 0), total = bills.reduce((a, f) => a + Number(f.amount), 0);
   if (!total) return '';
   const rub = v => typeof tplRub === 'function' ? tplRub(v) : fmtMoney(v), words = v => typeof tplRubWords === 'function' ? ' (' + tplRubWords(v) + ')' : '';
-  const st = bills.flatMap(f => typeof finStagesOf === 'function' ? finStagesOf(f) : []).filter(s => Number(s.sum) > 0);
+  const st = bills.flatMap(f => { const l = typeof finStagesOf === 'function' ? finStagesOf(f) : []; return l.reduce((a, s) => a + Number(s.sum || 0), 0) <= Number(f.amount) + 0.004 ? l : []; }).filter(s => Number(s.sum) > 0);
   return rub(total) + words(total) + (st.length ? ', в том числе: ' + st.map(s => String(s.name || 'этап') + ' — ' + rub(Number(s.sum))).join('; ') : '');
 }
 function priceStagesFor(preset, now) { return (preset && Array.isArray(preset.stages) ? preset.stages : []).map(s => ({ id: uid('Э'), name: s.name, sum: s.sum, done: '', createdAt: now, updatedAt: now })); }
@@ -27860,6 +27937,7 @@ function payqrString(p, sum, purpose) {
   return parts.join('|');
 }
 function payqrAgr(f, c) {
+  if (f && f.agrFrom) return f.agrNo ? { no: f.agrNo, date: f.agrDate || '' } : null;
   if (!c) return null; const main = { no: c.agreementNo || '', date: c.agreementDate || '' }, ks = typeof caseClientList === 'function' ? caseClientList(c) : [];
   const gone = !!(f && f.client && typeof partyKey === 'function' && c._delItems && (c._delItems.participants || {})[partyKey(f.client)]) && !ks.some(x => partySame(x.name, f.client)); if (gone) return null;
   if (ks.length < 2 || !f || !f.client) return main.no ? main : null;
@@ -30588,8 +30666,9 @@ ${typeof helpFig === 'function' ? helpFig('docdiff') : ''}
 <p>Если вопрос (или заявку онлайн-записи) программа получила, а записать на устройство не смогла — например, не хватило места, — на «Сегодня» появится строка «Вопрос с сайта получен, но не сохранён» с кнопкой «Повторить». Такой вопрос остаётся на сервере и придёт снова при следующей проверке; освободите место на устройстве и нажмите «Повторить».</p>` },
   { id: 'money', title: 'Финансы, отчёты, калькуляторы', html: `
 <h3 id="help-money-fin">Счета и деньги по делу</h3>
-<p>«Финансы»: счета (фиксированная сумма, почасовая оплата, гонорар успеха, абонентская плата), оплата из строки счёта, рассрочка, расходы, «Платежи» за период с итогом и «Выписка для печати». «К оплате» вверху — весь долг на сегодня, за всё время, а не за год. В «Отчётах» у должников с одинаковым именем рядом — номер дела или телефон. В графике рассрочки платёж отмечается оплаченным по внесённой сумме: всё равно, записан он кнопкой «Оплата» или «Оплачен» в графике и на каком устройстве. Отмеченная «Оплачен» строка закрывается именно она, остальные оплаты идут по порядку графика.</p>
-<p id="help-time"><b>Время по делу.</b> «Создать» → «Время» или карточка дела → «Добавить» → «Время»: дело, дата, часы, что сделано; после заседания время записывается там же, где итог. Время, которое ещё не вошло в счёт, видно в «Финансах» строкой «Не выставлено по времени»: «Показать» → «Выставить счёт» — почасовой счёт с готовым числом часов; после сохранения эти записи отмечаются «в счёте». Если счёт уже выставлен иначе — «Уже в счёте». Сумма считается по точным минутам: 20 минут при ставке 3 000 ₽ — 1 000 ₽; если число часов в форме исправить, счёт считается по исправленному. Счёт помнит, какие записи времени в него вошли: в документах по делу каждая запись считается по ставке своего счёта, строки — с копейками, «Итого» — их сумма. Расход, отмеченный «Уже возмещено», в заявление о взыскании расходов не попадает.</p>
+<p>«Финансы»: счета (фиксированная сумма, почасовая оплата, гонорар успеха, абонентская плата), оплата из строки счёта, рассрочка, расходы, «Платежи» за период с итогом и «Выписка для печати». «К оплате» вверху — весь долг на сегодня, за всё время, а не за год. В «Отчётах» у должников с одинаковым именем рядом — номер дела или телефон. В графике рассрочки платёж отмечается оплаченным по внесённой сумме: всё равно, записан он кнопкой «Оплата» или «Оплачен» в графике и на каком устройстве. Отмеченная «Оплачен» строка закрывается именно она, остальные оплаты идут по порядку графика. Увеличили сумму счёта после рассрочки — оплаченные строки остаются оплаченными, а о прибавке программа скажет отдельно. «Выписка для печати» учитывает выбранного на экране ответственного.</p>
+<p id="help-fin-over"><b>Долг и переплата</b> (с версии 444). Долг считается по каждому счёту: переплата по одному не уменьшает долг по другому. В карточке дела, «Итог по счетам», переплата стоит отдельной строкой. Условный гонорар успеха в «Выставлено» и в долг не входит, пока вы его не выставили.</p>
+<p id="help-time"><b>Время по делу.</b> «Создать» → «Время» или карточка дела → «Добавить» → «Время»: дело, дата, часы, что сделано; после заседания время записывается там же, где итог. Время, которое ещё не вошло в счёт, видно в «Финансах» строкой «Не выставлено по времени»: «Показать» → «Выставить счёт» — почасовой счёт с готовым числом часов; после сохранения эти записи отмечаются «в счёте». Выставляете меньше часов, чем записано, — программа предупредит: снимите в форме галочку «Отметить записи времени «в счёте»» и отметьте нужные записи сами. Удалили счёт — его время снова «не выставлено»; вернули из корзины — снова «в счёте». Если одно и то же время вошло в два счета (их выставили на разных устройствах), в карточке счёта появится предупреждение — лишний счёт удалите. Если счёт уже выставлен иначе — «Уже в счёте». Сумма считается по точным минутам: 20 минут при ставке 3 000 ₽ — 1 000 ₽; если число часов в форме исправить, счёт считается по исправленному. Счёт помнит, какие записи времени в него вошли: в документах по делу каждая запись считается по ставке своего счёта, строки — с копейками, «Итого» — их сумма. Расход, отмеченный «Уже возмещено», в заявление о взыскании расходов не попадает.</p>
 <p><b>Абонентская плата.</b> Когда подходит дата следующего счёта, в «Финансах» появляется строка «Пора выставить абонентскую плату»: нажмите на неё — счёт за следующий месяц создастся.</p>
 <p><b>Номер счёта.</b> Новому счёту программа сама ставит номер «12/2026» — следующий в году, по дате выставления; в поле «Номер счёта» его можно исправить или стереть. Если такой номер уже есть, программа предупредит. Если два устройства до обмена выдали счетам один номер, после обмена в карточке счёта появится предупреждение «Номер … есть ещё у одного счёта» — исправьте номер у одного из них. Номер виден в заголовке карточки счёта («Счёт № 12/2026 от 06.12.2026»), в списках, поиске и назначении платежа QR. У счетов, выставленных раньше, номера нет — впишите его по кнопке «Изменить».</p>
 <p>Деньги по делу — группа «Деньги: счета, расходы, деньги доверителя» в карточке дела, там три разные вещи. <b>Счёт</b> — гонорар по соглашению: что начислено доверителю и что оплачено («Выставить счёт» в группе; оплата — в карточке счёта или на экране «Финансы»). Аванс, оплата отдельного действия и окончательный расчёт — это платежи по одному счёту: при любой схеме (аванс и остаток после решения, оплата каждого действия, вся сумма в конце) выставьте счёт на гонорар по соглашению и записывайте каждое поступление как платёж; долг по счёту — то, что доверитель ещё должен. Отчёты «Получено» и «Доход» считают именно оплаты счетов — по дате платежа. <b>Этапы работ</b> в карточке счёта («Добавить этап»: название, сумма, «Выполнен») показывают, какая часть оплаченного отработана: «не отработано» — оплачено сверх выполненных этапов, такой аванс при расторжении соглашения возвращается; счета с неотработанным авансом — фильтр «Не отработано» на экране «Финансы», итог — в отчёте «Финансы» → «Неотработанные авансы». У абонентской платы «Счёт за следующий месяц» переносит этапы шаблоном — названия и суммы, не выполненные: новый месяц начинается с нуля отработанного. <b>Деньги доверителя на расходы</b> — суммы, которые доверитель передаёт вперёд на госпошлину, экспертизу и подобное: «Внести», а по мере трат — «Списать» (за что — в назначении); остаток по делу виден там же, списание больше остатка программа записывает только после второго нажатия «Сохранить»; в отчёты эти деньги не входят — это не гонорар. <b>Расход</b> — ваши затраты по делу («Записать расход»), с отметкой «к возмещению». Все операции с деньгами по делу видны в ленте дела по фильтру «Деньги»; остатки денег доверителей по всем делам — «Финансы» → «Деньги на расходы».</p>
@@ -30604,7 +30683,7 @@ ${typeof helpFig === 'function' ? helpFig('prices') : ''}
 ${typeof helpFig === 'function' ? helpFig('invoice') : ''}
 <p><b>QR для оплаты</b> — кнопка в карточке неоплаченного счёта (у оплаченного счёта программа QR не составляет и пишет, что счёт оплачен и остатка к оплате нет). Программа рисует QR-код платежа по реквизитам (ГОСТ Р 56042-2014): доверитель сканирует его в приложении своего банка («Оплата по QR» или «Платёж по реквизитам») — получатель, сумма и назначение подставятся, оплату подтверждает он сам; посредников и комиссии сервиса нет. Сумма (по умолчанию — остаток долга) и назначение правятся в листе. «Печать счёта с QR» — счёт на бумагу или в PDF; «Картинка для отправки» — файл PNG для мессенджера. Реквизиты вносятся один раз: «Реквизиты адвоката» → группа «Для оплаты по QR» (получатель, ИНН, расчётный счёт, банк, БИК, корреспондентский счёт); программа сверяет счёт с БИК по контрольной цифре. Приложения банков читают такие коды по-разному — перед первой отправкой доверителю отсканируйте код своим телефоном.</p>
 ${typeof helpFig === 'function' ? helpFig('payqr') : ''}
-<p id="help-pay-agr"><b>Несколько доверителей в деле</b> (с версии 440). В счёте и в назначении платежа стоит соглашение того доверителя, которому выставлен счёт. Если номера его соглашения в деле нет, соглашение не указывается: впишите номер в карточке дела у этого доверителя.</p>
+<p id="help-pay-agr"><b>Несколько доверителей в деле</b> (с версии 440). В счёте и в назначении платежа стоит соглашение того доверителя, которому выставлен счёт. Если номера его соглашения в деле нет, соглашение не указывается: впишите номер в карточке дела у этого доверителя. Счёт без плательщика по такому делу не попадает в долг ни одному из доверителей: в карточке доверителя программа скажет, сколько таких счетов, — откройте счёт и укажите плательщика. В соглашение и акт идут счета того доверителя, с которым составляется документ. У счёта, перешедшего из присоединённого дела, остаётся прежний номер соглашения.</p>
 <p><b>QR для оплаты госпошлины.</b> «Калькуляторы» → «Госпошлина в суд» → «QR для оплаты»: код для приложения банка доверителя с реквизитами получателя госпошлины (Казначейство России (ФНС России), единый казначейский счёт), КБК по виду суда (общей юрисдикции и мировые — 18210803010011050110, арбитражные — 18210801000011050110) и ОКТМО суда. ОКТМО берётся из карточки суда (поле «ОКТМО (для госпошлины)», его пишут на сайте суда в «Реквизитах для уплаты госпошлины»); если дело выбрано, а ОКТМО в карточке нет, — впишите его в листе и нажмите «ОКТМО — в карточку суда». «Печать» — лист с реквизитами и кодом, «Картинка для отправки» — файл PNG, «Скопировать реквизиты» — текстом. То же без расчёта — строкой «Реквизиты госпошлины» в карточке дела. Реквизиты получателя — по сведениям на 08.07.2026; перед выдачей доверителю сверьте с сайтом суда.</p>
 <h3 id="help-money-rep">Отчёты</h3>
 <p>«Отчёты»: дела, деньги, нагрузка и обращения за месяц, квартал, год или свой период. У каждого блока указано, за какой он срок.</p>
@@ -34181,7 +34260,7 @@ const feeKbkOk = s => /^\d{20}$/.test(payqrDigits(s));
 const feeqrWarnOff = () => feeOktmoOk(FEEQR.oktmo) && feeKbkOk(FEEQR.kbk) && !FEEQR.note;
 function feeqrRows(o) {
   const p = FEE_PAYEE;
-  return [['Получатель', p.payee], ['ИНН', p.inn], ['КПП', p.kpp], ['Казначейский счёт', p.rs], ['Единый казначейский счёт', p.ks], ['Банк получателя', p.bank], ['БИК', p.bik], ['КБК', o.kbk], ['ОКТМО', o.oktmo], ['Сумма', Number(o.sum) > 0 ? fmtMoney(o.sum) : ''], ['Назначение платежа', o.purpose]];
+  return [['Получатель', p.payee], ['ИНН', p.inn], ['КПП', p.kpp], ['Казначейский счёт', p.rs], ['Единый казначейский счёт', p.ks], ['Банк получателя', p.bank], ['БИК', p.bik], ['КБК', o.kbk], ['ОКТМО', o.oktmo], ['Сумма', Number(o.sum) > 0 ? fmtMoney(o.sum) : ''], ['Назначение платежа', payqrClean(o.purpose).slice(0, 210)]];
 }
 function feeqrRowsHtml() { return feeqrRows(FEEQR).map(([k, v]) => v ? `<div><span class="muted">${esc(k)}</span><span>${esc(v)}</span></div>` : '').join(''); }
 function feeqrSheet(title, top, sub) {
@@ -34332,7 +34411,7 @@ async function feeqrFromSite(fresh) {
 }
 function feeqrSync() {
   if (!FEEQR) return;
-  FEEQR.sum = Number(String(fv('feeqr-sum') || '').replace(/\s/g, '').replace(',', '.')) || 0; FEEQR.oktmo = payqrDigits(fv('feeqr-oktmo')); FEEQR.kbk = payqrDigits(fv('feeqr-kbk')); FEEQR.purpose = fv('feeqr-purpose');
+  FEEQR.sum = r2(Number(String(fv('feeqr-sum') || '').replace(/\s/g, '').replace(',', '.')) || 0); FEEQR.oktmo = payqrDigits(fv('feeqr-oktmo')); FEEQR.kbk = payqrDigits(fv('feeqr-kbk')); FEEQR.purpose = fv('feeqr-purpose');
   FEEQR.str = feeqrString(FEEQR);
   const box = document.getElementById('feeqr-img'); if (box) { try { box.innerHTML = payqrSvgOf(FEEQR.str); } catch (e) { logErr('feeqr:svg', e); box.textContent = 'Слишком длинное назначение платежа'; } }
   const w = document.getElementById('feeqr-warn'); if (w) { w.hidden = feeqrWarnOff(); w.textContent = feeqrWarnText(); }
@@ -34675,6 +34754,7 @@ function caseJoinRec(r, a, pmap) {
   if (o.proceedingId && pmap[o.proceedingId]) o.proceedingId = pmap[o.proceedingId];
   return o;
 }
+function caseJoinBill(st, r, o, b) { if (st !== 'finance' || r.agrFrom || typeof payqrAgr !== 'function') return o; const g = payqrAgr(r, b); return { ...o, agrFrom: b.id, agrNo: g ? String(g.no) : '', agrDate: g ? g.date || '' : '' }; }
 function caseJoinModel(a, b, now) {
   const t = now || Date.now();
   if (!a || !b || a._deleted || b._deleted) return { error: 'Дело не найдено' };
@@ -34794,7 +34874,7 @@ function caseUnjoinModel(a, b, now) {
 }
 function caseUnjoinMoves(a, b, L, rows, now) {
   const out = [], counts = {}, seen = new Set(), all = new Map((rows.hearings || []).filter(Boolean).map(h => [h.id, h])), mine = new Set((L.recs || []).filter(r => r[0] === 'hearings').map(r => r[1]));
-  const known = cjProcs(b, L), link = (r, num, pid) => { const o = { ...r, caseId: b.id, caseNum: num || b.number || '' }; delete o.joinedFrom; if (r.proceedingId && r.proceedingId === (L.pmap || {})[pid]) o.proceedingId = pid; return cjOwnProc(o, pid, known); };
+  const known = cjProcs(b, L), link = (r, num, pid) => { const o = { ...r, caseId: b.id, caseNum: num || b.number || '' }; delete o.joinedFrom; if (o.agrFrom === b.id) for (const k of ['agrFrom', 'agrNo', 'agrDate']) delete o[k]; if (r.proceedingId && r.proceedingId === (L.pmap || {})[pid]) o.proceedingId = pid; return cjOwnProc(o, pid, known); };
   const live = (r, from) => { const o = { ...from, id: r.id, createdAt: r.createdAt, _upd: r._upd, _ch: r._ch, _restoredAt: Math.max(Number(now) || 0, Number(r._deletedAt || 0) + 1) }; for (const k of ['_deleted', '_deletedAt', '_deletedWith', 'mergedInto', 'mergedIds']) delete o[k]; if (r.mergedIds) o.mergedIds = r.mergedIds; if (r.createdAt === undefined) delete o.createdAt; if (r._ch === undefined) delete o._ch; return o; };
   const add = (st, o, quiet) => { if (seen.has(st + '|' + o.id)) return; seen.add(st + '|' + o.id); out.push([st, o]); if (!quiet && !o._deleted) counts[st] = (counts[st] || 0) + 1; };
   const last = h => { let k = all.get(h.mergedInto); for (let n = 0; k && k._deleted && k.mergedInto && n < 9; n++) k = all.get(k.mergedInto); return k; }, toB = {}, toA = {};
@@ -34848,7 +34928,7 @@ function caseJoinMoves(a, b, d, numFree, pmap) {
     for (const r of d[st] || []) {
       if (!caseJoinOwns(r, b, numFree)) continue;
       if (st === 'caseEvents' && typeof CASE_MERGE_FIELDS === 'object' && CASE_MERGE_FIELDS[r.field]) continue;
-      out.push([st, caseJoinRec(r, a, pmap)]); counts[st] = (counts[st] || 0) + 1;
+      out.push([st, caseJoinBill(st, r, caseJoinRec(r, a, pmap), b)]); counts[st] = (counts[st] || 0) + 1;
     }
   }
   return { list: out, counts };
@@ -34901,7 +34981,7 @@ async function caseJoinRun(aId, bId) {
   const ev = (c, to) => ({ id: uid('СБ'), caseId: c.id, caseNum: c.number || '', ts: t, field: 'join', from: '', to, source: 'card' });
   const evA = ev(a, 'присоединено дело ' + (b.number || '') + (b.client ? ' (' + b.client + ')' : '') + (parts.length ? ': ' + parts.join(', ') : ''));
   const evB = ev(b, 'объединено с делом ' + (a.number || '') + (a.client ? ' (' + a.client + ')' : ''));
-  const patch = st => cur => caseJoinOwns(cur, b, numFree) && !(st === 'caseEvents' && typeof CASE_MERGE_FIELDS === 'object' && CASE_MERGE_FIELDS[cur.field]) ? caseJoinRec(cur, a, m.pmap) : null;
+  const patch = st => cur => caseJoinOwns(cur, b, numFree) && !(st === 'caseEvents' && typeof CASE_MERGE_FIELDS === 'object' && CASE_MERGE_FIELDS[cur.field]) ? caseJoinBill(st, cur, caseJoinRec(cur, a, m.pmap), b) : null;
   const wasOf = {}; for (const st of Object.keys(d)) for (const r of d[st] || []) if (r) wasOf[st + '|' + r.id] = r;
   m.b.joinUndo.recs = mv.list.map(([st, r]) => { const w = wasOf[st + '|' + r.id] || {}; return [st, r.id, w.caseNum || '', w.proceedingId || '']; });
   const batch = [['cases', m.a], ['cases', m.b], ...mv.list.map(([st, r]) => [st, r, patch(st)]), ['caseEvents', evA], ['caseEvents', evB]];
