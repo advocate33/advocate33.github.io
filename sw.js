@@ -14,7 +14,7 @@
 
    При выходе новой версии приложения поднимите число в CACHE.
 */
-const CACHE = 'crm-main-v282'; // новая версия: свой кэш, область /next/
+const CACHE = 'crm-main-v284'; // новая версия: свой кэш, область /next/
 const CACHE_PREFIX = CACHE.replace(/\d+$/, ''); // crm-next-v… в /next/, crm-main-v… на основном адресе: удаляем только СВОИ старые кэши — чужие на том же сайте не трогаем
 
 // Базовый адрес каталога, где лежит SW (работает и в подпапке, и в корне)
@@ -108,7 +108,8 @@ self.addEventListener('fetch', (e) => {
   }
 
   e.respondWith((async () => {
-    const cached = await caches.match(req);
+    // сборка 446 (аудит 5): только свой кэш — у страниц того же домена (/old/) свои
+    const cached = await (await caches.open(CACHE)).match(req);
     const network = fetch(req)
       .then((resp) => {
         if (resp && resp.ok) {
