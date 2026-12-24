@@ -14,7 +14,7 @@
 
    При выходе новой версии приложения поднимите число в CACHE.
 */
-const CACHE = 'crm-main-v296'; // новая версия: свой кэш, область /next/
+const CACHE = 'crm-main-v298'; // новая версия: свой кэш, область /next/
 const CACHE_PREFIX = CACHE.replace(/\d+$/, ''); // crm-next-v… в /next/, crm-main-v… на основном адресе: удаляем только СВОИ старые кэши — чужие на том же сайте не трогаем
 
 // Базовый адрес каталога, где лежит SW (работает и в подпапке, и в корне)
@@ -90,13 +90,13 @@ self.addEventListener('fetch', (e) => {
         const resp = await fetch(req);
         // Стартовой в кэше становится только сама программа (урок 39): другая страница в /next/ её не подменит
         if (resp && resp.ok && sameOrigin && (url.pathname === BASE || url.pathname === BASE + 'index.html')) {
-          const c = await caches.open(CACHE);
-          c.put(BASE, resp.clone()).catch(() => {});
-          c.put(BASE + 'index.html', resp.clone()).catch(() => {});
+          // сборка 461 (аудит 544, № 3): недоступный кэш браузера не мешает отдать страницу, полученную из сети
+          const one = resp.clone(), two = resp.clone();
+          caches.open(CACHE).then((c) => Promise.all([c.put(BASE, one), c.put(BASE + 'index.html', two)])).catch(() => {});
         }
         return resp;
       } catch (err) {
-        const cached = await cachedStart();
+        const cached = await cachedStart().catch(() => undefined);
         if (cached) return cached;
         return new Response(
           '<!doctype html><meta charset="utf-8"><body style="font-family:sans-serif;padding:24px;color:#333">Приложение ещё не закэшировано для офлайна. Откройте его один раз при наличии интернета.</body>',
@@ -109,11 +109,12 @@ self.addEventListener('fetch', (e) => {
 
   e.respondWith((async () => {
     // сборка 446 (аудит 5): только свой кэш — у страниц того же домена (/old/) свои
-    const cached = await (await caches.open(CACHE)).match(req);
+    const cached = await caches.open(CACHE).then((c) => c.match(req)).catch(() => undefined);
     const network = fetch(req)
       .then((resp) => {
         if (resp && resp.ok) {
-          caches.open(CACHE).then((c) => c.put(req, resp.clone())).catch(() => {});
+          const copy = resp.clone();
+          caches.open(CACHE).then((c) => c.put(req, copy)).catch(() => {});
         }
         return resp;
       })
