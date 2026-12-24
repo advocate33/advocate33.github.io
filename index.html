@@ -10,8 +10,8 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Санегор">
 <link rel="manifest" id="manifest-placeholder">
-<meta name="build" content="24.12.2026 16:04 · d65b0c7d">
-<meta name="build-no" content="476">
+<meta name="build" content="24.12.2026 16:50 · 45ac871f">
+<meta name="build-no" content="477">
 <meta name="theme-color" content="#172c48">
 <title>Санегор</title>
 <style>
@@ -5070,6 +5070,7 @@ async function nxEarlySweep() {
   return n;
 }
 async function nxFlowSweep() {
+  if (typeof caseCloseSweep === 'function' && await caseCloseSweep() && typeof refreshCasesCache === 'function') await refreshCasesCache();
   const hsAll = await getAll('hearings'), hsOf = typeof stageHearingsBy === 'function' ? stageHearingsBy(hsAll) : () => hsAll; let n = 0;
   for (const c of await getAll('cases')) {
     if (!c || c._deleted || c.archived || c.status === 'Завершено' || c.stage === 'Исполнение') continue;
@@ -5774,6 +5775,35 @@ if (typeof put === 'function') {
   };
 }
 let CLOSE_PICK = {};
+function caseStageBefore(c) {
+  const ev = (Array.isArray(c.history) ? c.history : []).filter(e => e && e.field === 'stage' && e.to === 'Завершено' && e.from && e.from !== 'Завершено').sort((a, b) => Number(a.at || 0) - Number(b.at || 0)).pop();
+  if (ev) return ev.from;
+  const e = typeof caseStageEvidence === 'function' ? caseStageEvidence(Object.assign({}, c, { stage: '', status: 'В работе' }), []) : null;
+  return (e && e.stage) || 'Первая инстанция';
+}
+function caseCloseSync(c, prev, today) {
+  const F = 'Завершено', p = prev || {}, st = c.status === F, sg = c.stage === F;
+  if ((st && p.status !== F) || (sg && p.stage !== F)) { c.status = F; c.closedAt = c.closedAt || today; return 'closed'; }
+  const back = (p.status === F && !st) || (p.stage === F && !sg && p.status === F); if (!back) return '';
+  if (st) c.status = 'В работе';
+  if (sg) c.stage = caseStageBefore(c);
+  c.closedAt = ''; return 'opened';
+}
+function caseHalfOpen(c) {
+  if (!c || c._deleted || c.archived || c.stage !== 'Завершено' || !c.status || c.status === 'Завершено') return false;
+  const ev = (Array.isArray(c.history) ? c.history : []).filter(e => e && e.field === 'status').sort((a, b) => Number(a.at || 0) - Number(b.at || 0)).pop();
+  return !!ev && ev.from === 'Завершено' && ev.to === c.status;
+}
+async function caseCloseSweep() {
+  let n = 0;
+  for (const c of await getAll('cases')) {
+    if (!caseHalfOpen(c)) continue;
+    let to = '';
+    const ok = await put('cases', { id: c.id }, { mutate: rec => { if (!caseHalfOpen(rec)) return false; to = rec.stage = caseStageBefore(rec); rec.closedAt = ''; } });
+    if (ok && to) { n++; addCaseHistoryEvent(c, 'stage', 'Завершено', to, 'auto'); }
+  }
+  return n;
+}
 function closePickKeep() { CLOSE_PICK = {}; for (const k of ['stage-outcome', 'stage-crim-basis']) { const el = document.getElementById(k); if (el) CLOSE_PICK[k] = el.value; } }
 async function caseStageSet(id, stage, confirmed) {
   const c = await getOne('cases', id); if (!c) { toast('Дело не найдено', true); return; }
@@ -6109,7 +6139,7 @@ function srvFwdMark(fromSlot) {
 function srvMergeResume() {
   if (typeof _sec === 'object' && _sec && _sec.pending) return;
   if (localStorage.getItem('crm_next_merging_fs') && typeof fsyncUsed === 'function' && fsyncUsed()) { localStorage.setItem('crm_next_fwd_fs', '1'); localStorage.setItem('crm_next_fwd_fs_seq', String(Number(localStorage.getItem('crm_next_fwd_fs_seq') || 0) + 1)); }
-  for (const [k, from] of [['crm_next_merging', 0], ['crm_next_merging_s2', 1], ['crm_next_merging_fs', 'fs']]) if (localStorage.getItem(k)) { srvFwdMark(from); localStorage.removeItem(k); }
+  for (const [k, from] of [['crm_next_merging', 0], ['crm_next_merging_s2', 1], ['crm_next_merging_fs', 'fs'], ['crm_next_merging_file', -1]]) if (localStorage.getItem(k)) { if (from === -1) localStorage.setItem('crm_next_file_broken', '1'); srvFwdMark(from); localStorage.removeItem(k); }
   for (const s of [0, 1]) { const k = 'crm_next_delta_wait' + (s ? '_s2' : ''), v = localStorage.getItem(k); if (v === null) continue; const D = s ? SRVDB2 : SRVDB; if (Number(v) < Number(D.ver || 0)) D.ver = Number(v); localStorage.removeItem(k); }
 }
 function syncMergeBaseForFile() { const b = [srvKey('crm_merge_base', 0), srvKey('crm_merge_base', 1), 'crm_merge_base_fs'].map(k => Number(localStorage.getItem(k) || 0)).filter(Boolean); return b.length ? Math.min(...b) : 0; }
@@ -8459,8 +8489,20 @@ function backupExtraCounts(parsed) {
   for (const rows of Object.values((parsed && parsed.data) || {})) if (Array.isArray(rows)) for (const r of rows) if (r && r._deleted) dels++;
   return { inbox: n('crm_inbox'), dels };
 }
+function backupSettingsNew(incoming) {
+  if (!incoming || typeof incoming !== 'object' || typeof SYNC_SETTINGS_KEYS === 'undefined') return 0;
+  const own = ['crm_purged', 'crm_inbox', 'crm_inbox_del', 'crm_lost_devices', 'crm_devreg'], theirs = Number(incoming._upd || 0), mine = Number(localStorage.getItem('crm_settings_upd') || 0), fresher = !(theirs <= mine && mine > 0);
+  const tSt = incoming._stamps && typeof incoming._stamps === 'object' && !Array.isArray(incoming._stamps) ? incoming._stamps : null;
+  let mySt = {}; try { mySt = settingsStampsRefresh() || {}; } catch (e) { logErr('backup:stamps', e); }
+  return SYNC_SETTINGS_KEYS.filter(k => {
+    if (own.includes(k)) return false; const lv = localStorage.getItem(k), mn = Number(mySt[k] || 0);
+    if (tSt) { const t = Number(tSt[k] || 0), tv = incoming[k] === undefined ? null : incoming[k]; return tv !== lv && (t > mn || (!mn && !t && (fresher || lv === null))); }
+    return fresher ? incoming[k] !== undefined && incoming[k] !== lv : typeof incoming[k] === 'string' && lv === null && !(mn > 0);
+  }).length;
+}
+function backupHasWork(m) { return !!(m.added + m.updated + (m.inboxNew || 0) + (m.willPurge || 0) + (m.settingsNew || 0) || (m.srv && m.srv.state === 'connect')); }
 async function backupPreviewModel(text, pass) {
-  let head; try { head = JSON.parse(text); } catch (e) { return { error: 'Это не файл копии программы: его не удалось прочитать' }; }
+  let head; try { head = JSON.parse(text); } catch (e) { return { error: /^\s*\{/.test(text) && /"(_fmt|_ver|_exportedAt)"/.test(String(text).slice(0, 2000)) ? 'Файл копии неполный или повреждён — скачайте или скопируйте его ещё раз' : 'Это не файл копии программы: его не удалось прочитать' }; }
   let parsed = head, encrypted = false;
   if (head && head._fmt === ENC_FMT) {
     encrypted = true;
@@ -8480,7 +8522,7 @@ async function backupPreviewModel(text, pass) {
   if (block === 'blobs') { try { safe = await backupSafePrepare({ parsed: checked.parsed, verify }); const sd = await mergeIncoming(JSON.parse(JSON.stringify(safe.plan)), false, backupMergeOpts({ dryRun: true })); safe.added = sd.added; safe.updated = sd.updated; safe.skipped = sd.skipped; } catch (e) { logErr('backup:safe-preview', e); safe = null; } }
   let restore = null; try { restore = backupRestoreReport(checked.parsed.data); } catch (e) { logErr('backup:restore-report', e); }
   const srv = backupSrvModel(checked.parsed, encrypted, typeof SRV === 'object' ? SRV : null, typeof drillOn === 'function' && drillOn());
-  return { ok: true, srv, losses: checked.losses || [], stampsFixed: checked.stampsFixed || 0, encrypted, parsed: checked.parsed, exportedAt: checked.parsed._exportedAt || 0, per, restore, added: dry.added, updated: dry.updated, skipped: dry.skipped, willPurge: dry.willPurge || 0, inboxNew: dry.inboxNew || 0, conflicts: dry.conflicts || 0, files, verify, block, safe };
+  return { ok: true, srv, losses: checked.losses || [], stampsFixed: checked.stampsFixed || 0, encrypted, parsed: checked.parsed, exportedAt: checked.parsed._exportedAt || 0, per, restore, added: dry.added, updated: dry.updated, skipped: dry.skipped, willPurge: dry.willPurge || 0, inboxNew: dry.inboxNew || 0, settingsNew: backupSettingsNew(checked.parsed.settings), conflicts: dry.conflicts || 0, files, verify, block, safe };
 }
 function backupBlockOf(v) {
   if (!v || v.none) return '';
@@ -8592,7 +8634,7 @@ function backupRemindModel(now, st) {
   if (!st || !(st.cases > 0)) return null;
   const last = backupLastOut(now, st), days = last ? Math.floor((now - last[1]) / 864e5) : null;
   if (last && days < BACKUP_NAG_DAYS) return null;
-  if (Number(st.hiddenAt) > 0 && now - Number(st.hiddenAt) < BACKUP_NAG_HIDE_DAYS * 864e5) return null;
+  if (Number(st.hiddenAt) > 0 && Number(st.hiddenAt) <= now + 60000 && now - Number(st.hiddenAt) < BACKUP_NAG_HIDE_DAYS * 864e5) return null;
   return { never: !last, days, how: last ? last[0] : '', at: last ? last[1] : 0 };
 }
 function backupRemindState() {
@@ -8600,8 +8642,21 @@ function backupRemindState() {
   let synced = false; try { synced = typeof nextLocalChanges === 'function' && !!(SRV && SRV.url) && !nextLocalChanges(); } catch (e) { logErr('backup:nag-sync', e); }
   return { syncAt: synced ? n('crm_srvdb_lastpull') : 0, backupAt: n('crm_next_backup_at'), pushAt: n('crm_next_push_at'), pushAt2: n('crm_next_push_at_s2'), fsAt: Math.max(n('crm_fsync_write_at'), n('crm_fsync_put_at')), legacyAt: n('crm_last_backup'), hiddenAt: n(BACKUP_NAG_KEY) };
 }
-async function backupRemindTop() { try { const cases = (await getAll('cases')).length; const m = cases >= 20 ? backupRemindModel(Date.now(), { ...backupRemindState(), cases }) : null; return !!(m && m.never); } catch (e) { logErr('backup:top', e); return false; } }
+const FILE_MERGING = 'crm_next_merging_file', FILE_BROKEN = 'crm_next_file_broken';
+function backupBroken() { return !!(localStorage.getItem(FILE_BROKEN) || (localStorage.getItem(FILE_MERGING) && !(typeof NEXT_SYNC === 'object' && NEXT_SYNC.busy))); }
+function fileMergeMark(how) {
+  if (how === 'start') { localStorage.setItem(FILE_MERGING, '1'); return; }
+  if (how === 'error' && localStorage.getItem(FILE_MERGING) && typeof srvFwdMark === 'function') srvFwdMark(-1);
+  localStorage.removeItem(FILE_MERGING); if (how === 'done') localStorage.removeItem(FILE_BROKEN);
+}
+function backupBrokenHide() { localStorage.removeItem(FILE_BROKEN); localStorage.removeItem(FILE_MERGING); nav('today'); }
+function backupBrokenBox() {
+  return `<section class="panel t-backup" id="backup-broken"><div class="panel-title"><h2>Загрузка копии прервана</h2><div class="panel-tools"><button type="button" class="text-button" id="backup-broken-hide" onclick="backupBrokenHide()">Скрыть</button></div></div>
+    <div class="lic-body"><p class="small">Программа закрылась, пока объединяла базу с файлом копии: часть записей из файла могла не попасть в базу. Загрузите тот же файл ещё раз — добавится только недостающее, двойных записей не будет.</p><div class="form-actions" style="margin:8px 0 0"><button type="button" class="button small-btn" id="backup-broken-open" onclick="openBackupSheet()">${icon('hard-drive', 'icon-sm')}Загрузить файл ещё раз</button></div></div></section>`;
+}
+async function backupRemindTop() { if (backupBroken()) return true; try { const cases = (await getAll('cases')).length; const m = cases >= 20 ? backupRemindModel(Date.now(), { ...backupRemindState(), cases }) : null; return !!(m && m.never); } catch (e) { logErr('backup:top', e); return false; } }
 async function backupRemindBox() {
+  if (backupBroken()) return backupBrokenBox();
   let cases = 0; try { cases = (await getAll('cases')).length; } catch (e) { logErr('backup:nag', e); return ''; }
   const m = backupRemindModel(Date.now(), { ...backupRemindState(), cases }); if (!m) return '';
   const title = m.never ? 'Копия базы ещё не сохранялась' : 'Копии базы нет ' + m.days + ' ' + plural(m.days, 'день', 'дня', 'дней');
@@ -8647,7 +8702,7 @@ async function backupSaveNow(noFiles, share) {
     if (!how) { fErr('Браузер не дал сохранить файл. Попробуйте в другом браузере или на компьютере'); return null; }
     if (how === 'cancel') { toast(fileDeskApp() ? 'Окно сохранения закрыто — копия не сохранена' : 'Отправка отменена — копия не передана'); return { name, bytes: text.length, how }; }
     if (how === 'again') { const g = document.getElementById('bk-share-go'); if (g) g.hidden = false; fErr('Копия готова. Нажмите «Открыть меню «Поделиться»» — браузер открывает меню только сразу после нажатия'); return { name, bytes: text.length, how }; }
-    localStorage.setItem('crm_next_backup_at', String(Date.now()));
+    try { localStorage.setItem('crm_next_backup_at', String(Date.now())); } catch (e) { logErr('backup:saved-at', e); }
     const filesText = files && files.total ? ` Документов: ${files.total}, файлов в копии: ${files.have}` + (files.failed ? `, не хватает: ${files.failed} (${[...new Set(files.why)].join('; ')})` : '') + '.' : '';
     const sizeNote = backupSizeNote(text.length), status = st.text.charAt(0).toUpperCase() + st.text.slice(1) + '.' + (sizeNote ? ' ' + sizeNote + '.' : '');
     const el = document.getElementById('bk-files'); if (el) el.textContent = (filesText.trim() + ' ' + status).trim();
@@ -8671,14 +8726,14 @@ async function backupCheckFile() {
   toast('Проверяю файл…');
   const m = await backupPreviewModel(text, fv('bk-pass'));
   if (m.error) { fErr(m.error); return m; }
-  fErr(''); BACKUP_PENDING = m; localStorage.setItem('crm_next_backup_checked', String(Date.now()));
+  fErr(''); BACKUP_PENDING = m; try { localStorage.setItem('crm_next_backup_checked', String(Date.now())); } catch (e) { logErr('backup:checked-at', e); }
   const filesNote = m.files && m.files.text ? ' ' + m.files.text.charAt(0).toUpperCase() + m.files.text.slice(1) + '.' : (m.files === null ? ' Полнота копии по файлам документов не записана (копия прежней программы или старого выпуска).' : '');
   const bigNote = file.size > BACKUP_WARN ? ` Файл большой — ${backupMb(file.size)} МБ: объединение займёт несколько минут.` : '';
-  if (box) box.innerHTML = `${backupLossHtml(m)}${m.verify && !m.verify.none && !m.verify.ok ? `<div class="info-box warning" id="bk-sums" role="alert">${esc(backupVerifyText(m.verify))}</div>` : ''}<div class="info-box${m.files && m.files.state === 'partial' ? ' warning' : ''}" id="bk-result">Файл проверен, в базу ещё ничего не записано. ${m.exportedAt ? 'Копия создана ' + esc(new Date(m.exportedAt).toLocaleString('ru-RU')) + '. ' : ''}Добавится записей: ${m.added}, обновится: ${m.updated}, без изменений: ${m.skipped}${m.inboxNew ? '; новых быстрых записей: ' + m.inboxNew : ''}${m.conflicts ? '; правились и здесь, и в файле: ' + m.conflicts : ''}.${m.willPurge ? ' <b>Будет стёрто на этом устройстве: ' + m.willPurge + '</b> — в копии эти записи отмечены удалёнными окончательно.' : ''}${esc(filesNote)}${esc(bigNote)}${m.verify && (m.verify.none || m.verify.ok || m.verify.error) ? ' ' + esc(backupVerifyText(m.verify, m.files)) : ''}</div>
+  if (box) box.innerHTML = `${backupLossHtml(m)}${m.verify && !m.verify.none && !m.verify.ok ? `<div class="info-box warning" id="bk-sums" role="alert">${esc(backupVerifyText(m.verify))}</div>` : ''}<div class="info-box${m.files && m.files.state === 'partial' ? ' warning' : ''}" id="bk-result">Файл проверен, в базу ещё ничего не записано. ${m.exportedAt ? 'Копия создана ' + esc(new Date(m.exportedAt).toLocaleString('ru-RU')) + '. ' : ''}Добавится записей: ${m.added}, обновится: ${m.updated}, без изменений: ${m.skipped}${m.inboxNew ? '; новых быстрых записей: ' + m.inboxNew : ''}${m.settingsNew ? '; изменится настроек и реквизитов: ' + m.settingsNew : ''}${m.conflicts ? '; правились и здесь, и в файле: ' + m.conflicts : ''}.${m.willPurge ? ' <b>Будет стёрто на этом устройстве: ' + m.willPurge + '</b> — в копии эти записи отмечены удалёнными окончательно.' : ''}${esc(filesNote)}${esc(bigNote)}${m.verify && (m.verify.none || m.verify.ok || m.verify.error) ? ' ' + esc(backupVerifyText(m.verify, m.files)) : ''}</div>
     <div class="list-rows">${m.per.map(r => `<div><span>${esc(r.title)}</span><span class="muted num">${r.count}</span></div>`).join('')}</div>
     ${m.restore ? `<div class="info-box${m.restore.orphanTotal || m.restore.docMissing ? ' warning' : ''}" id="bk-restore">${esc(backupRestoreText(m.restore))}</div>` : ''}
     ${m.block === 'all' ? '' : backupSrvHtml(m.srv)}
-    <div class="form-actions">${m.block === 'all' ? '<span class="small muted">Объединение и возврат к этой копии закрыты — см. предупреждение выше.</span>' : m.block === 'blobs' ? `${m.safe ? `<p class="small" id="bk-safe-plan">Без повреждённых файлов добавится записей: ${m.safe.added}, обновится: ${m.safe.updated}${esc(backupSafeNote(m.safe))}.</p>` : ''}<button type="button" class="button primary" id="bk-apply-safe" onclick="backupApply('safe')">${icon('check')}Объединить без повреждённых файлов</button>` : m.added + m.updated + (m.inboxNew || 0) ? `<button type="button" class="button primary" id="bk-apply" onclick="backupApply()">${icon('check')}Объединить с базой</button>` : '<span class="small muted">В базе уже есть всё, что есть в файле.</span>'}${typeof openFileRollback === 'function' && !m.block ? `<button type="button" class="button" id="bk-rollback" onclick="openFileRollback()">${icon('rotate-ccw')}Вернуть базу к копии…</button>` : ''}</div>
+    <div class="form-actions">${m.block === 'all' ? '<span class="small muted">Объединение и возврат к этой копии закрыты — см. предупреждение выше.</span>' : m.block === 'blobs' ? `${m.safe ? `<p class="small" id="bk-safe-plan">Без повреждённых файлов добавится записей: ${m.safe.added}, обновится: ${m.safe.updated}${esc(backupSafeNote(m.safe))}.</p>` : ''}<button type="button" class="button primary" id="bk-apply-safe" onclick="backupApply('safe')">${icon('check')}Объединить без повреждённых файлов</button>` : backupHasWork(m) ? `<button type="button" class="button primary" id="bk-apply" onclick="backupApply()">${icon('check')}Объединить с базой</button>` : '<span class="small muted">В базе уже есть всё, что есть в файле.</span>'}${typeof openFileRollback === 'function' && !m.block ? `<button type="button" class="button" id="bk-rollback" onclick="openFileRollback()">${icon('rotate-ccw')}Вернуть базу к копии…</button>` : ''}</div>
     ${typeof openFileRollback === 'function' && !m.block ? '<p class="small muted">«Объединить» добавляет и обновляет: более новые записи из копии заменят здешние. «Вернуть базу к копии…» покажет, что изменилось после копии, и вернёт выбранное к её состоянию — в том числе правки, сделанные позже.</p>' : ''}`;
   return m;
 }
@@ -8692,12 +8747,14 @@ async function backupApply(mode) {
   const b = document.getElementById('bk-apply'); if (b) { if (b.disabled) return null; b.disabled = true; }
   const srvNow = m.srv && m.srv.state === 'connect' ? backupSrvModel(m.parsed, m.encrypted, SRV, typeof drillOn === 'function' && drillOn()) : null;
   const srvBox = document.getElementById('bk-srv'), allowSrv = !!(srvNow && srvNow.state === 'connect' && srvBox && srvBox.checked);
+  if (typeof fileMergeMark === 'function') fileMergeMark('start');
   if (typeof NEXT_SYNC === 'object') { NEXT_SYNC.busy = true; if (typeof syncStatusRender === 'function') syncStatusRender(); }
   try {
     if (typeof premergeSave === 'function') await premergeSave('объединение с копией из файла');
     const src = safe ? JSON.parse(JSON.stringify(safe.plan)) : m.parsed;
     const r = await mergeIncoming(allowSrv ? backupNoPin(src) : src, allowSrv, backupMergeOpts({ allowLoss: true }));
     if ((r.added || r.updated || r.settingsChanged || r.purgedMerged) && typeof srvFwdMark === 'function') srvFwdMark(-1);
+    if (typeof fileMergeMark === 'function') fileMergeMark(r.failed ? 'part' : 'done');
     if (r.failed) { fErr((typeof mergeFailText === 'function' ? mergeFailText(r, 'Не записано записей: ' + r.failed) : 'Не записано записей: ' + r.failed).replace(/^./, ch => ch.toUpperCase()) + ' — повторите загрузку файла'); if (b) b.disabled = false; return r; }
     let srvText = '';
     if (allowSrv) { try { r.srv = await backupSrvConnect(m.parsed); srvText = r.srv.text; } catch (e) { logErr('backup:srv', e); r.srv = { ok: false }; srvText = ' Сервер из копии не подключён: ' + String((e && e.message) || e).slice(0, 100) + '.'; } }
@@ -8705,10 +8762,12 @@ async function backupApply(mode) {
     try { await loadRefs(); await refreshCasesCache(); } catch (e) { logErr('backup:refresh', e); }
     try { if (typeof hearingDedupe === 'function') await hearingDedupe(); } catch (e) { logErr('backup:heardup', e); }
     try { if (typeof deadlineDedupe === 'function') await deadlineDedupe(); } catch (e) { logErr('backup:dldup', e); }
-    toast('Из файла: добавлено ' + r.added + ', обновлено ' + r.updated + (m.inboxNew ? ', быстрых записей: ' + m.inboxNew : '') + (safe ? backupSafeNote(safe) : '') + srvText, !!(safe && safe.noLocal) || !!(r.srv && !r.srv.ok));
+    toast('Из файла: добавлено ' + r.added + ', обновлено ' + r.updated + (m.inboxNew ? ', быстрых записей: ' + m.inboxNew : '') + (r.settingsChanged ? ', настройки обновлены' : '') + (safe ? backupSafeNote(safe) : '') + srvText, !!(safe && safe.noLocal) || !!(r.srv && !r.srv.ok));
     closeSheet(); if (UI.ready) nav(UI.screen);
     return r;
-  } catch (e) { logErr('backup:apply', e); fErr('Загрузка не выполнена: ' + String((e && e.message) || e).slice(0, 100)); if (b) b.disabled = false; return null; }
+  } catch (e) {
+    if (typeof fileMergeMark === 'function') fileMergeMark('error');
+    logErr('backup:apply', e); fErr('Загрузка не выполнена: ' + String((e && e.message) || e).slice(0, 100)); if (b) b.disabled = false; return null; }
   finally { if (typeof NEXT_SYNC === 'object') { NEXT_SYNC.busy = false; if (typeof syncStatusRender === 'function') syncStatusRender(); } }
 }
 async function srvSnapshotSave(ver) {
@@ -18455,6 +18514,7 @@ async function saveCaseForm(id) {
   if (r.obj.kind === 'Уголовное' && !document.getElementById('cx-tabs') && document.getElementById('cf-crimAgencyNum')) for (const k of ['crimAgencyNum', 'crimAgencyKind', 'agency', 'crimInvestigator']) r.obj[k] = fv('cf-' + k);
   if (r.obj.kind === 'КоАП' && !document.getElementById('cx-tabs') && document.getElementById('cf-koapProtocolNo')) for (const [k, id] of [['koapProtocolNo', 'cf-koapProtocolNo'], ['koapProtocolDate', 'cf-koapProtocolDate'], ['koapProtocolBy', 'cf-koapProtocolBy'], ['koapBodyKind', 'cf-koapBodyKind'], ['agency', 'cf-koapAgency']]) r.obj[k] = fv(id);
   if (typeof caseCrimStageFromForm === 'function') caseCrimStageFromForm(r.obj, prev, crimPickCheck);
+  if (typeof caseCloseSync === 'function') caseCloseSync(r.obj, prev, todayISO());
   if (document.getElementById('cf-resp')) r.obj.resp = fv('cf-resp');
   if (document.getElementById('cf-docsPath') || document.getElementById('cf-docsUrl')) { const dv = caseDocsInput(fv('cf-docsPath'), fv('cf-docsUrl')); if (dv.error) { fErr(dv.error); return; } r.obj.docsPath = dv.path; r.obj.docsUrl = dv.url; }
   if (typeof mosCourtForm === 'function') mosCourtForm(r.obj, prev);
@@ -25554,9 +25614,9 @@ function reportsModel(d, from, to, opts) {
   const caseOf = x => (x.caseId ? byId[x.caseId] : x.caseNum ? byNum[x.caseNum] : null) || null, caseKey = (x, none) => { const c = caseOf(x); return c ? 'id\n' + c.id : x.caseNum || none; };
   const caseRow = k => { const c = k.startsWith('id\n') ? byId[k.slice(3)] : null; return { num: c ? c.number || REP_NO_CASE : k, client: c ? c.client || '' : '', caseId: c ? c.id : '' }; };
   const fromISO = localISO(from), toISO = localISO(to), inP = iso => !!iso && String(iso).slice(0, 10) >= fromISO && String(iso).slice(0, 10) <= toISO;
-  const done = cases.filter(c => repClosedInRange(c, from, to));
   const live = to >= (opts.now || new Date()), statusAt = c => { const s = repStatusAt(c, to); return live && c.archived && s !== 'Завершено' ? null : s; };
   const active = cases.filter(c => { const s = statusAt(c); return s && s !== 'Завершено'; });
+  const done = cases.filter(c => repClosedInRange(c, from, to) && statusAt(c) === 'Завершено');
   const period = [...new Set([...active, ...done])], withNo = period.filter(c => String(c.courtNo || '').trim()).length;
   const claimed = done.reduce((a, c) => a + Number(c.amount || 0), 0), recovered = done.reduce((a, c) => a + Number(c.recovered || 0), 0);
   const statuses0 = (typeof REF === 'object' && REF && Array.isArray(REF.caseStatus) ? REF.caseStatus : ['Новое', 'В работе', 'Ожидание', 'Завершено']);
@@ -27747,7 +27807,7 @@ function tplDeclName(w, g, ci) {
   return w;
 }
 function tplDeclPatr(w, g, ci) {
-  if (g === 'm' && /ич$/i.test(w)) return tplEnd(w, 0, ['а', 'у', 'а', 'ем', 'е'], ci);
+  if (g === 'm' && /ич$/i.test(w)) return tplEnd(w, 0, ['а', 'у', 'а', /^(ильич|кузьмич|лукич|фомич)$/i.test(w) ? 'ом' : 'ем', 'е'], ci);
   if (g === 'f' && /на$/i.test(w)) return tplEnd(w, 1, ['ы', 'е', 'у', 'ой', 'е'], ci);
   return w;
 }
@@ -27757,6 +27817,7 @@ function tplDeclSurname(w, g, ci) {
   if (/(ых|их|ко|о|е|э|и|у|ю)$/.test(l) || /\./.test(l)) return w;
   if (g === 'm') {
     if (/(ов|ев|ёв|ин|ын)$/.test(l)) return tplEnd(w, 0, ['а', 'у', 'а', 'ым', 'е'], ci);
+    if (/[аеёиоуыэюя].*ич$/.test(l)) return tplEnd(w, 0, ['а', 'у', 'а', 'ем', 'е'], ci);
     if (/^[^аеёиоуыэюя]*ой$/.test(l)) return tplEnd(w, 1, ['я', 'ю', 'я', 'ем', 'е'], ci);
     if (/[аеёиоуыэюя].*[гкх]ий$/.test(l)) return tplEnd(w, 2, ['ого', 'ому', 'ого', 'им', 'ом'], ci);
     if (/[аеёиоуыэюя].*[нжшщч]ий$/.test(l)) return tplEnd(w, 2, ['его', 'ему', 'его', 'им', 'ем'], ci);
@@ -27787,6 +27848,12 @@ function tplGenderOf(full) { const p = tplFioParts(full); return p ? p.g : 'm'; 
 function tplDeclineFIO(full, kase) {
   const ci = TPL_CASE_IDX[String(kase || '').toLowerCase()], str = String(full || '').trim().replace(/\s+/g, ' ');
   if (ci === undefined || !str) return str;
+  const ip = /^(ИП|индивидуальный предприниматель)\s+(\S.*)$/i.exec(str);
+  if (ip) {
+    if (!tplFioParts(ip[2])) return str;
+    const w = ip[1].length === 2 ? ip[1] : ip[1].slice(0, 12) + ['ого', 'ому', 'ого', 'ым', 'ом'][ci] + ' предпринимател' + ['я', 'ю', 'я', 'ем', 'е'][ci];
+    return w + ' ' + tplDeclineFIO(ip[2], kase);
+  }
   const p = tplFioParts(str); if (!p) return str;
   const out = [tplDeclSurname(p.f, p.g, ci), tplDeclName(p.i, p.g, ci)];
   if (p.swapped) out.reverse();
@@ -28264,21 +28331,21 @@ const TPL_BUILTIN = [
       'Руководствуясь {{НормаОзнакомления}},', '', 'ПРОШУ:', '',
       'ознакомить представителя {{ПоложениеДоверителя:род|доверителя}} — адвоката {{АдвокатКратко:род}} с материалами дела № {{НомерВТекущемСуде}} в полном объёме, с правом снятия копий, в том числе с помощью технических средств.', '',
       '?О дате и времени ознакомления прошу сообщить по телефону {{ТелефонАдвоката}}.', '', TPL_SIGN_REP].join('\n') },
-  { key: 'motivcopy', title: 'Заявление (ходатайство) о выдаче копии мотивированного решения', sub: 'в суд по делу, после изготовления решения', kinds: ['case'], cat: 'Процессуальный документ', to: 'court',
+  { key: 'motivcopy', title: 'Заявление (ходатайство) о выдаче копии мотивированного решения', sub: 'в суд по делу, после изготовления решения', kinds: ['case'], notFor: ['Уголовное', 'КоАП'], cat: 'Процессуальный документ', to: 'court',
     hint: 'По формам КонсультантПлюс (сентябрь — ноябрь 2026): суд общей юрисдикции — ч. 1 ст. 35, ст. 214 ГПК РФ (копия — не позднее 5 дней после принятия или составления решения); арбитражный суд — ходатайство, ч. 1 ст. 177 АПК РФ (копия на бумаге — в 5 дней со дня поступления ходатайства; утверждённой формы нет); КАС — ст. 182 КАС РФ. У мирового судьи и в упрощённом производстве мотивированное решение составляется по заявлению — шаблон «Заявление о составлении мотивированного решения».',
     body: [TPL_HEAD_COURT, '', '# {{ВидОбращения|ЗАЯВЛЕНИЕ}}', '## о выдаче копии мотивированного решения суда', '',
       '{{ДатаРешения}} судом принято решение по делу № {{НомерВСуде}}, в котором {{Доверитель}} участвует в качестве {{ПоложениеДоверителя:род}}. До настоящего времени копия мотивированного решения не получена.', '',
       'На основании изложенного и в соответствии с {{НормаКопииРешения}}', '', 'ПРОШУ:', '',
       'выдать представителю {{ПоложениеДоверителя:род|доверителя}} — адвокату {{АдвокатКратко:дат}} копию мотивированного решения суда от {{ДатаРешения}} по делу № {{НомерВСуде}} [УКАЗАТЬ: под расписку или почтовым отправлением по адресу; в арбитражном суде — на бумажном носителе].', '',
       'Приложение: [УКАЗАТЬ: ордер или доверенность представителя].', '', TPL_SIGN_FIRST].join('\n') },
-  { key: 'motivmake', title: 'Заявление о составлении мотивированного решения', sub: 'мировой судья, упрощённое производство', kinds: ['case'], cat: 'Процессуальный документ', to: 'court',
+  { key: 'motivmake', title: 'Заявление о составлении мотивированного решения', sub: 'мировой судья, упрощённое производство', kinds: ['case'], notFor: ['Уголовное', 'КоАП'], cat: 'Процессуальный документ', to: 'court',
     hint: 'По формам КонсультантПлюс (сентябрь 2026): мировой судья — ч. 4 ст. 199 ГПК РФ (заявление — 3 дня со дня объявления резолютивной части, если участвовали в заседании, 15 дней — если нет; решение — в 10 дней); упрощённое производство в суде общей юрисдикции — ст. 35, ч. 2–4 ст. 232.4 ГПК РФ (заявление — 5 дней со дня подписания резолютивной части, решение — в 10 дней); в арбитражном суде — ст. 41, ч. 2 ст. 229 АПК РФ (заявление — 5 дней со дня размещения решения, решение — в 5 дней). Срок смотрите в сроках дела.',
     body: [TPL_HEAD_COURT, '', '# ЗАЯВЛЕНИЕ', '## о составлении мотивированного решения суда', '',
       '{{ДатаРешения}} по делу № {{НомерВСуде}}, в котором {{Доверитель}} участвует в качестве {{ПоложениеДоверителя:род}}, судом принята резолютивная часть решения [УКАЗАТЬ: если дело рассмотрено в порядке упрощённого производства — так и написать].', '',
       'На основании изложенного и руководствуясь {{НормаСоставленияМотивированного|[УКАЗАТЬ: ч. 4 ст. 199 ГПК РФ — мировой судья; ст. 35, ч. 2–4 ст. 232.4 ГПК РФ или ст. 41, ч. 2 ст. 229 АПК РФ — упрощённое производство]}},', '', 'ПРОШУ:', '',
       'составить мотивированное решение суда по делу № {{НомерВСуде}}. Копию решения прошу [УКАЗАТЬ: выдать представителю на руки или направить почтовым отправлением по адресу].', '',
       'Приложение: [УКАЗАТЬ: ордер или доверенность представителя].', '', TPL_SIGN_FIRST].join('\n') },
-  { key: 'zaochcancel', title: 'Заявление об отмене заочного решения', sub: 'ответчика — в суд, принявший решение', kinds: ['case'], cat: 'Процессуальный документ', to: 'court',
+  { key: 'zaochcancel', title: 'Заявление об отмене заочного решения', sub: 'ответчика — в суд, принявший решение', kinds: ['case'], notFor: ['Уголовное', 'КоАП', 'Арбитраж', 'КАС'], cat: 'Процессуальный документ', to: 'court',
     hint: 'Только гражданские дела: в АПК и КАС заочного решения нет. Подаёт ответчик в суд, принявший заочное решение, в течение 7 дней со дня вручения ему копии решения (ч. 1 ст. 237 ГПК РФ); срок — в сроках дела от даты «Копия вручена ответчику». Содержание — ст. 238 ГПК РФ, копии — по числу лиц, участвующих в деле (ч. 2 ст. 238). Решение отменяется, если неявка — по уважительной причине, о которой нельзя было своевременно сообщить суду, и есть обстоятельства и доказательства, которые могут повлиять на решение (ст. 242). Госпошлина — 1 500 руб. (пп. 12 п. 1 ст. 333.19 НК РФ). Сверено с consultant.ru 27.11.2026 (ГПК и НК — ред. от 04.08.2026).',
     body: [TPL_HEAD_COURT, '', '# ЗАЯВЛЕНИЕ', '## об отмене заочного решения суда', '',
       '{{ДатаРешения}} судом по делу № {{НомерВСуде}}, в котором {{Доверитель}} участвует в качестве {{ПоложениеДоверителя:род}}, принято заочное решение, которым [УКАЗАТЬ: что постановил суд].', '',
@@ -28303,7 +28370,7 @@ const TPL_BUILTIN = [
       'На основании изложенного, руководствуясь {{НормаАпелляции}},', '', 'ПРОШУ:', '',
       'решение суда от {{ДатаРешения}} по делу № {{НомерВСуде}} отменить [УКАЗАТЬ: полностью или в части] и принять по делу новое решение, которым [УКАЗАТЬ: требования].', '',
       'Приложение:', '1. Документ, подтверждающий уплату государственной пошлины.', '2. Документ, подтверждающий направление или вручение копий жалобы другим лицам, участвующим в деле.', '3. Документ, подтверждающий полномочия представителя.', '4. [УКАЗАТЬ: иные документы или удалите строку].', '', TPL_SIGN_REP].join('\n') },
-  { key: 'expenses', title: 'Заявление о взыскании судебных расходов', sub: 'по расходам дела «к взысканию»', kinds: ['case'], cat: 'Процессуальный документ', to: 'court',
+  { key: 'expenses', title: 'Заявление о взыскании судебных расходов', sub: 'по расходам дела «к взысканию»', kinds: ['case'], notFor: ['Уголовное', 'КоАП'], cat: 'Процессуальный документ', to: 'court',
     hint: 'Срок подачи — три месяца со дня вступления в законную силу последнего судебного акта, которым закончилось рассмотрение дела (ч. 1 ст. 103.1 ГПК РФ, ч. 2 ст. 112 АПК РФ, ч. 1 ст. 114.1 КАС РФ).',
     body: [TPL_HEAD_PARTS, '', '# ЗАЯВЛЕНИЕ', '## о взыскании судебных расходов', '',
       'В производстве суда находилось дело № {{НомерВСуде}}, в котором {{Доверитель}} участвовал(а) в качестве {{ПоложениеДоверителя:род}}.', '',
@@ -28512,6 +28579,17 @@ function tplUserTo(body) {
   const m = /\{\{\s*(?:(Суд|АдресСуда|ТекущийСуд|АдресТекущегоСуда|СудАпелляции|АдресСудаАпелляции)|Оппонент|ПротивнаяСторона|ПолноеНаименованиеОппонента|АдресОппонента|РеквизитыОппонента)\s*[:|}]/.exec(String(body || '').split('\n').filter(x => x.trim()).slice(0, 6).join('\n'));
   return !m ? '' : m[1] ? 'court' : 'opp';
 }
+function tplIsDefence(kind, role) {
+  const r = String(role || '').trim().toLowerCase().replace(/ё/g, 'е');
+  return (kind === 'Уголовное' && /^(подозреваем|обвиняем|подсудим|осужденн|оправданн|лицо,? в отношении)/.test(r)) || (kind === 'КоАП' && /^(лицо,? в отношении|привлекаем|лицо,? привлекаем)/.test(r));
+}
+function tplDefence(body, kind, role) {
+  if (!tplIsDefence(kind, role)) return body;
+  const adv = typeof profAdv !== 'function' || profAdv();
+  let b = String(body || '').split('Представитель — ').join('Защитник — ').split('Представитель {{ПоложениеДоверителя').join('Защитник {{ПоложениеДоверителя').split('ознакомить представителя {{').join('ознакомить защитника {{');
+  if (adv) b = b.split('[УКАЗАТЬ: доверенности от … № … или ордеру № … от …]').join('[УКАЗАТЬ: ордеру № … от …]');
+  return b;
+}
 async function tplResolve(ref) {
   const r = String(ref || '');
   if (r.startsWith('b:')) { const b = tplBuiltins().find(t => t.key === r.slice(2)); return b ? { title: b.title, body: b.body, cat: b.cat, to: b.to, hint: b.hint || '', builtin: b.key } : null; }
@@ -28522,6 +28600,7 @@ async function openDocTplDoc(kind, id, ref, mode) {
   const ctx = await tplLoadCtx(kind, id); if (!ctx) { toast('Запись не найдена', true); return null; }
   const tpl = await tplResolve(ref); if (!tpl) { toast('Шаблон не найден', true); return null; }
   const M = tplFieldsModel(ctx); M.today = ctx.today;
+  if (tpl.builtin && ctx.c) tpl.body = tplDefence(tpl.body, ctx.c.kind, M.P['ПоложениеДоверителя']);
   const name = (tpl.title + (ctx.owner ? ' ' + ctx.owner : '')).replace(/\s+/g, ' ').trim().slice(0, 120) || 'Документ';
   const file = name.replace(/[\/\\:*?"<>|]+/g, '_');
   DOCTPL = { kind, id, ref, ctx, M, tpl, name, file, savedId: '', savedKey: '', lastXml: '' };
@@ -32048,11 +32127,11 @@ ${typeof helpFig === 'function' ? helpFig('navset') : ''}
 <p><b>«Назад» в листах.</b> Лист, открытый из другого листа (например, «Настройки» → «Свой сервер в Яндекс Облаке» или пункт карточки дела), открывается поверх него: слева от заголовка появляется стрелка «←». Стрелка, крестик «×», клавиша Esc и кнопка «Назад» телефона возвращают в прежний лист, а не на главный экран; последний лист они закрывают. Настройки и карточка дела при возврате показывают свежее состояние. Перейти в раздел сразу — кнопкой раздела внизу или в боковой панели.</p>
 <h3>Забыли PIN-код</h3>
 <p id="help-pin-tries">Число попыток ввести PIN-код ограничено: после нескольких неверных программа делает паузу. С версии 446 это действует и в листах «Защиты входа», а не только на экране входа.</p>
-<p>На экране входа — «Забыли PIN-код?». PIN-код хранится только защищённым хэшем, восстановить его нельзя. Если был включён обмен (свой сервер или файл в облаке) или есть резервная копия, данные не потеряны. На этом устройстве удалите данные программы: в браузере — данные сайта программы в настройках браузера; в приложении для Android — Настройки телефона → Приложения → «Санегор» (в версиях до 1.33 — «CRM Адвоката») → Хранилище → «Очистить данные». Затем откройте программу, подключите обмен заново (нужен пароль шифрования) или загрузите копию и задайте новый PIN-код. Без обмена и без копии данные, которые были только на этом устройстве, не вернуть.</p>
+<p>На экране входа — «Забыли PIN-код?». PIN-код хранится только защищённым хэшем, восстановить его нельзя. Если был включён обмен (свой сервер или файл в облаке) или есть резервная копия, данные не потеряны. На этом устройстве удалите данные программы: в браузере — данные сайта программы в настройках браузера; в приложении для Android — Настройки телефона → Приложения → «Санегор» (в версиях до 1.33 — «CRM Адвоката») → Хранилище → «Очистить данные»; в приложении для компьютера — закройте программу, нажмите Win+R, введите <span class="mono">%LOCALAPPDATA%\ru.crmadvokat.desktop</span> и удалите в открывшейся папке папку EBWebView: в ней вся база этого компьютера. Затем откройте программу, подключите обмен заново (нужен пароль шифрования) или загрузите копию и задайте новый PIN-код. Без обмена и без копии данные, которые были только на этом устройстве, не вернуть.</p>
 <h3>Новый телефон или компьютер</h3>
 <p>На новом устройстве откройте программу, примите соглашение и вставьте пропуск (Настройки → «Лицензия»). Затем «Синхронизация» → тот же способ обмена, что на прежнем устройстве: «Подключить телефон или планшет» (QR-код с прежнего устройства), свой сервер (адрес и код сервера, пароль шифрования) или «Файл в облаке». Пароль шифрования лучше брать не короче 12 знаков — при более коротком программа предупредит под полем, но сохранить не помешает. Без обмена — на прежнем устройстве «Настройки → Копии базы → Сохранить копию», на новом — «Настройки → Копии базы → Загрузить из файла» → «Проверить файл»: переносятся дела, доверители, деньги и общие настройки (прайс, чек-листы); тема и размер текста — настройки самого устройства. PIN-код задаётся на каждом устройстве свой. Прежнее устройство, которое потеряно, — «Пометить утерянным» (раздел «Синхронизация и свой сервер» → «Утерянное устройство»).</p>
 <p id="help-keysync"><b>Ключи сервисов на новом устройстве.</b> Подключите устройство к своему серверу по QR-коду или откройте «Файл в облаке» — ключи DaData и Checko, пропуск и подключение сбора из судов придут сами вместе с базой. Через «Файл в облаке» придёт и подключение к личному серверу: адрес, код и пароль шифрования. Ключи Почты и Telegram лежат на сервере, вводить их снова не нужно. Обмен после подключения включается сам. Вручную — PIN-код, а при подключении по QR-коду ещё пароль шифрования. На каждом устройстве своими остаются тема, размер текста, уведомления и календарь телефона. Пропуск действует лишь на оплаченном числе устройств: каждое новое подтверждает сервер лицензий, а лишнее работает без лицензии, пока вы не отвяжете другое («Лицензия» → «Устройства»). Удалённый ключ удаляется только на этом устройстве.</p>
-<p id="help-backup-srv"><b>Сервер из копии.</b> Копия с паролем хранит и подключение к личному серверу. Если на новом устройстве сервера ещё нет, после «Проверить файл» стоит галочка «Подключить сервер из копии»: вместе с записями переносятся адрес и код сервера, пароль шифрования базы, коллектор судов, пропуск и ключи сервисов; сразу после объединения программа проверит связь и напишет итог. Снимите галочку — подключение останется прежним. Если здесь уже подключён другой сервер, он не меняется: перейти на сервер из копии — «Синхронизация» → «Отключить сервер», затем загрузите файл снова. В учебной базе сервер из копии не подключается.</p>
+<p id="help-backup-srv"><b>Сервер из копии.</b> Копия с паролем хранит и подключение к личному серверу. Если на новом устройстве сервера ещё нет, после «Проверить файл» стоит галочка «Подключить сервер из копии»: вместе с записями переносятся адрес и код сервера, пароль шифрования базы, коллектор судов, пропуск и ключи сервисов; сразу после объединения программа проверит связь и напишет итог. Снимите галочку — подключение останется прежним. Если здесь уже подключён другой сервер, он не меняется: перейти на сервер из копии — «Синхронизация» → «Отключить сервер», затем загрузите файл снова. В учебной базе сервер из копии не подключается. Кнопка «Объединить с базой» есть и тогда, когда новых записей в файле нет, а подключить сервер, перенести настройки и реквизиты или стереть окончательно удалённое нужно (с версии 477). Программу закрыли посреди объединения — на «Сегодня» появится «Загрузка копии прервана»: загрузите тот же файл ещё раз, двойных записей не будет.</p>
 <p><b>Реквизиты адвоката</b> (Настройки → «Реквизиты адвоката»): ФИО, регистрационный номер и реестр, адвокатское образование и палата, адрес для документов, телефон, почта, город составления — подставляются в документы по шаблонам (поля {{Адвокат}}, {{АдвокатКратко}}, {{АдвокатскоеОбразование}}, {{АдвокатскаяПалата}} и другие); общие для всех устройств.</p>
 <h3>Справочники</h3>
 <p>Суды, судьи, виды и категории дел, услуги, роли участников, категории расходов — «Справочники» (боковая панель или «Ещё»). В новой, пустой базе списки судов, судей и юристов начинаются пустыми — заполняйте их своими значениями (суды подтягиваются и из дел); в базе, где уже есть дела, списки остаются как были. Поле «Дело» в формах заседания, задачи, встречи, счёта, расхода, отправления, ордера, денег на расходы, калькулятора и в карточке события суда — строка с поиском: вводите часть номера, фамилию доверителя или противной стороны, суд, № в суде — и выбирайте из списка (стрелки и Enter с клавиатуры; пустая строка — без дела). Значение можно добавить прямо из формы («Добавить … в справочник») или в списке: «Добавить», «Переименовать» (новое написание подставится во все дела и заседания; совпало с существующим — списки объединятся; справочник и записи меняются вместе: при сбое не изменится ничего), «Удалить» (записи не изменятся). Виды дел «Гражданское», «Арбитраж», «КАС», «Уголовное» и «КоАП» не переименовываются и не удаляются: по ним программа выбирает кодекс и сроки. У суда есть карточка — адрес, телефон, сайт, почта, часы работы, заметка (добавочный, как пройти), откуда контакты и когда проверены; у судьи — суд, кабинет, секретарь, помощник, телефоны: они показываются в «Контактах суда» по делу. «Нерабочие дни» — производственный календарь для расчёта сроков: праздники по ст. 112 ТК РФ программа учитывает сама, а переносы выходных по постановлению Правительства загружает с сайта программы (календарь собирается из двух источников и публикуется, только если они совпали); там же видно, откуда взят каждый год, есть «Проверить сейчас», и можно вписать свои даты — они важнее календаря. Для года без постановления расчёт предварительный — об этом сказано в паспорте срока, в калькуляторе и на «Сегодня». «Проверка данных» ищет дубли доверителей, записи со ссылкой на удалённое дело, записи, привязанные сразу к двум делам, переплаты, сроки без даты, а также следы прежних выпусков и обмена в самих записях: «Удалено без даты удаления» (записи нет в «Корзине»), «Версия записи из будущего» (часы устройства спешили — проверьте дату и время на устройствах), «Окончательно удалено, но осталось в базе» (удаление повторится при обмене), «Два срока с одним номером в деле», «Удалённый срок остался в деле», «Дата не в формате ГГГГ-ММ-ДД», «Файлы документов без версии» (сколько места заняли) — и ничего не меняет сама: у записи, привязанной к двум делам, вы выбираете верное дело. Если номер дела изменить в форме дела, его задачи, заседания, счета и доверенности переходят на новый номер сами.</p>
@@ -32169,7 +32248,7 @@ ${typeof helpFig === 'function' ? helpFig('nextstep') : ''}
 <p><b>Хронология дела</b> (кнопка «Хронология» в карточке дела) — таблица «дата — событие — подробности» из ленты дела: заседания и их итоги, сроки, события с сайта суда, переписка, заметки, а по выбору — задачи, деньги и журнал. Сначала отмечены строки суда, переписки и заметок, которые уже наступили; отметку можно снять или поставить у любой строки, а нажатие на группу («Суд», «Деньги»…) отмечает или снимает все её строки. «Скачать .docx» — файл для Word (приложение к пояснениям, отчёт доверителю, передача дела коллеге); «Печать или PDF» — окно печати.</p>
 ${typeof helpFig === 'function' ? helpFig('chrono') : ''}
 <p><b>Стадия</b> меняется нажатием на плашку в карточке. Она поднимается и сама, когда в деле появляются данные более высокой инстанции: номер или ссылка апелляции, кассации, Верховного Суда, заседание в апелляционном или кассационном суде. Если стадию вернули вручную, по тем же данным она не поднимается. Дела, где данные выше стадии, перечислены на «Сегодня» с кнопкой «Поднять».</p>
-<p><b>Исход дела</b> — поле на вкладке «Соглашение» полной формы дела: «В пользу доверителя», «Частично…», «Не в пользу…», «Мировое соглашение», «Прекращено, без рассмотрения», «Иное». Когда дело завершается (статус «Завершено» в форме или плашка стадии «Завершено»), пустое поле заполняется само — по результатам инстанций и роли доверителя: удовлетворение иска для истца — в его пользу, для ответчика — нет; полная отмена в апелляции или кассации переворачивает исход, «Отменено частично» и «Изменено» — частично, «направлено на новое рассмотрение» — исход не выводится. В журнале дела появляется строка «Исход дела»; поле можно поменять. «Отчёты» → «Дела»: «Результаты завершённых дел» (по полю, а без него — тем же выводом), «Длительность завершённых дел» — в среднем от принятия поручения до завершения, по видам; «Отчёты» → «Обращения»: воронка «обращение → консультация → дело». Если дело возвращали в работу и итог инстанций изменился, вопрос «Завершить дело?» скажет, что прежний исход с ним расходится (с версии 476).</p>
+<p><b>Исход дела</b> — поле на вкладке «Соглашение» полной формы дела: «В пользу доверителя», «Частично…», «Не в пользу…», «Мировое соглашение», «Прекращено, без рассмотрения», «Иное». Когда дело завершается (статус «Завершено» в форме или плашка стадии «Завершено»), пустое поле заполняется само — по результатам инстанций и роли доверителя: удовлетворение иска для истца — в его пользу, для ответчика — нет; полная отмена в апелляции или кассации переворачивает исход, «Отменено частично» и «Изменено» — частично, «направлено на новое рассмотрение» — исход не выводится. В журнале дела появляется строка «Исход дела»; поле можно поменять. «Отчёты» → «Дела»: «Результаты завершённых дел» (по полю, а без него — тем же выводом), «Длительность завершённых дел» — в среднем от принятия поручения до завершения, по видам; «Отчёты» → «Обращения»: воронка «обращение → консультация → дело». Если дело возвращали в работу и итог инстанций изменился, вопрос «Завершить дело?» скажет, что прежний исход с ним расходится (с версии 476). Вернуть дело в работу можно и плашкой другой стадии, и полем «Статус» в форме: дата завершения убирается, стадия становится прежней, сроки снова напоминают (с версии 477).</p>
 <p id="help-close-left"><b>Что осталось перед завершением дела</b> (с версии 434). Нажмите плашку «Завершено» в карточке дела: до кнопки «Завершить дело» программа покажет списком, что осталось, — долг по счетам, условный гонорар, неизрасходованные деньги доверителя, незакрытые сроки и задачи, заседание без итога, неподписанный акт оказанных услуг, невозвращённые подлинники. Нажмите на строку — откроется запись, «←» вернёт в список. Завершить дело можно и с остатком: это напоминание, а не запрет. Если дело завершают в форме («Изменить» → стадия или статус «Завершено»), то же перечисляется в предупреждении: второе «Сохранить» записывает.</p>
 <p><b>Исход уголовного дела</b>. У уголовного дела в поле «Исход дела» свой список: «Обвинительный приговор», «Оправдательный приговор», «Прекращено по реабилитирующему основанию», «Прекращено по нереабилитирующему основанию», «Иное». В вопросе «Завершить дело?» (плашка стадии «Завершено») и на вкладке «Суд» полной формы есть поле «Основание прекращения»: реабилитирующие — п. 1, 2, 5, 6 ч. 1 ст. 24, п. 1, 4, 5 ч. 1 ст. 27 УПК, отказ обвинителя от обвинения (ч. 2 ст. 133 УПК); нереабилитирующие — давность, смерть, п. 7 ч. 1 ст. 24, амнистия, ст. 25, 25.1, 28, 28.1, 28.2 УПК. Выбранное основание сразу ставит исход «Прекращено по …». Без поля исход выводится сам: по основанию прекращения, затем по результату в суде (оправдательный, обвинительный); если приговор отменён или изменён вышестоящим судом — не выводится. В «Отчётах» оправдание и реабилитирующее прекращение считаются в пользу доверителя, нереабилитирующее — частично, обвинительный приговор — не в пользу.</p>
 <h3 id="help-cases-susp">Приостановление дела</h3>
@@ -32313,7 +32392,7 @@ ${typeof helpFig === 'function' ? helpFig('appealflow') : ''}
 <p><b>Заочное решение</b> (гражданские дела). В листе «После заседания» быстрый итог «Заочное решение» записывает дату решения и отметку «Решение заочное» (вкладка «Заочное решение» в «Изменить» → «Все поля»). Сроки считаются по гл. 22 ГПК РФ: напоминание «Копия заочного решения ответчику — срок суда» (3 рабочих дня, ч. 1 ст. 236); пока не указана дата «Копия вручена ответчику» — напоминание указать её, сроков обжалования нет (они считаются от вручения). Доверитель — ответчик: «Заявление об отмене заочного решения» — 7 рабочих дней со дня вручения (ч. 1 ст. 237); после отказа в отмене — апелляция в течение месяца со дня определения (ч. 2 ст. 237). Доверитель — истец или другое лицо: апелляция — месяц по истечении 7 рабочих дней ответчика, а если ответчик подал заявление — месяц со дня определения об отказе. Подано заявление — напоминание «Суд рассматривает заявление об отмене» (10 рабочих дней, ст. 240). «Отменено — рассмотрение возобновлено» — сроки заочного решения снимаются (пометка «Правило больше не применяется»), новое решение считается обычным порядком. Лист и судебные расходы — от вступления заочного решения в силу (ч. 1 ст. 244). В арбитражных, административных, уголовных делах и делах об АП заочного решения нет — кнопки и вкладки там нет. Заявление ответчика — шаблон <b>«Заявление об отмене заочного решения»</b> («Документ по шаблону» в карточке дела): суд, кто подаёт, уважительная причина неявки с доказательствами, обстоятельства, которые могут повлиять на решение, просьба отменить решение и возобновить рассмотрение, приложения (ст. 238, 242 ГПК РФ); копии — по числу лиц, участвующих в деле; госпошлина — 1 500 руб. (пп. 12 п. 1 ст. 333.19 НК РФ). Дата вручения копии подставляется сама. В апелляционной жалобе на заочное решение после отказа в отмене появляется строка об определении об отказе (ч. 2 ст. 237 ГПК РФ). В «Подсказках по делу» и на «Сегодня»: ответчику — «Следующий шаг: получить копию заочного решения», после даты вручения — «подать заявление об отмене заочного решения» с кнопкой «Заявление»; если копию вручили позже, строка остаётся 90 дней со вручения (с версии 473); истцу — «узнать дату вручения копии заочного решения ответчику» (без неё срок апелляции не посчитать). Мониторинг суда узнаёт строки движения дела о заявлении об отмене, об отказе в отмене и об отмене заочного решения и записывает даты в поля «Заявление об отмене подано» и «Определение по заявлению (дата)» с итогом; формулировки сайтов судов сверяются по мере появления — если строка не узнана, впишите дату сами. В демонстрации (Настройки → «О программе» → «Посмотреть пример») есть дело с заочным решением и его сроками.</p>
 ${typeof helpFig === 'function' ? helpFig('zaoch') : ''}
 <h3 id="help-cases-docs">Документы по делу</h3>
-<p><b>Документы</b> (кнопка в карточке дела; у доверителя и обращения — «Документ по шаблону») — претензия, ходатайство, заявление об ознакомлении с материалами дела, заявление о выдаче копии мотивированного решения, заявление о составлении мотивированного решения (мировой судья, упрощённое производство), апелляционная жалоба, заявление о взыскании судебных расходов, заявление (ходатайство) о выдаче исполнительного листа, сопроводительное письмо, акт об оказании юридической помощи, соглашение и доверенность, а также свои шаблоны. Сведения подставляются из дела, доверителя, участников, расходов, учёта времени и реквизитов адвоката («Настройки» → «Реквизиты адвоката»); ФИО и процессуальное положение склоняются. В своих шаблонах есть фильтры ({{СуммаИска:прописью}}, {{ДатаРешения:словами}}, {{Дата:плюс_дней 10}}, {{Доверитель:кратко}}), условия ({{#если Оппонент}} … {{#иначе}} … {{/если}}) и повторы по спискам дела ({{#каждый расходы}} {{№}}. {{категория}} — {{сумма}} {{/каждый}}; списки: расходы, платежи, заседания, работы, участники, истцы, ответчики, третьи_лица); «Проверить шаблон» в форме находит незакрытые блоки и незнакомые поля, прежние версии своего шаблона хранятся в его форме («Вернуть»). Чего нет в данных — на этом месте «[УКАЗАТЬ: …]» с жёлтой отметкой, вверху листа — перечень того, что заполнить до подписания. Нормы подставляются по виду дела (ГПК, АПК, КАС) — проверьте их по действующей редакции. Текст правится прямо в листе; дальше — «Скачать .docx» (Word и редакторы на телефоне), «Печать или PDF», «В документы дела» и «Отправление с этим документом» (запись в «Переписке» с адресатом и приложенным файлом). Свои шаблоны — «Настройки» → «Шаблоны документов»: готовый шаблон можно взять копией и поправить.</p>
+<p><b>Документы</b> (кнопка в карточке дела; у доверителя и обращения — «Документ по шаблону») — претензия, ходатайство, заявление об ознакомлении с материалами дела, заявление о выдаче копии мотивированного решения, заявление о составлении мотивированного решения (мировой судья, упрощённое производство), апелляционная жалоба, заявление о взыскании судебных расходов, заявление (ходатайство) о выдаче исполнительного листа, сопроводительное письмо, акт об оказании юридической помощи, соглашение и доверенность, а также свои шаблоны. Сведения подставляются из дела, доверителя, участников, расходов, учёта времени и реквизитов адвоката («Настройки» → «Реквизиты адвоката»); ФИО и процессуальное положение склоняются. В своих шаблонах есть фильтры ({{СуммаИска:прописью}}, {{ДатаРешения:словами}}, {{Дата:плюс_дней 10}}, {{Доверитель:кратко}}), условия ({{#если Оппонент}} … {{#иначе}} … {{/если}}) и повторы по спискам дела ({{#каждый расходы}} {{№}}. {{категория}} — {{сумма}} {{/каждый}}; списки: расходы, платежи, заседания, работы, участники, истцы, ответчики, третьи_лица); «Проверить шаблон» в форме находит незакрытые блоки и незнакомые поля, прежние версии своего шаблона хранятся в его форме («Вернуть»). Чего нет в данных — на этом месте «[УКАЗАТЬ: …]» с жёлтой отметкой, вверху листа — перечень того, что заполнить до подписания. Нормы подставляются по виду дела (ГПК, АПК, КАС) — проверьте их по действующей редакции. Текст правится прямо в листе; дальше — «Скачать .docx» (Word и редакторы на телефоне), «Печать или PDF», «В документы дела» и «Отправление с этим документом» (запись в «Переписке» с адресатом и приложенным файлом). Свои шаблоны — «Настройки» → «Шаблоны документов»: готовый шаблон можно взять копией и поправить. По уголовному делу и делу об АП в готовых шаблонах адвокат подозреваемого, обвиняемого, подсудимого, осуждённого и лица, в отношении которого ведётся производство, назван защитником, а его полномочия — ордером; потерпевшего — представителем. Слово берётся из роли доверителя в деле (с версии 477). Заявления о мотивированном решении, об отмене заочного решения и о судебных расходах по этим делам не предлагаются.</p>
 <p id="help-tpl-parts"><b>Реквизиты сторон в документах.</b> В апелляционной жалобе, заявлении о судебных расходах и заявлении об исполнительном листе шапка собирается сама: каждый участник дела — с процессуальным положением, адресом, ИНН, ОГРН и КПП; у доверителя-гражданина — ещё дата и место рождения, а если ИНН нет — паспорт. Сначала истцы, затем ответчики и третьи лица; представители и свидетели не печатаются. Нет адреса — на его месте «[УКАЗАТЬ: адрес]». Дополнить сведения — «Заполнить по ИНН» в карточке дела. В своём шаблоне всё это вставляет одно поле {{ШапкаУчастниковДела}}; {{ДругиеУчастникиДела}} — то же без ваших доверителей. По противной стороне есть и отдельные поля: {{ПолноеНаименованиеОппонента}}, {{КППОппонента}}, {{РуководительОппонента}}, {{РеквизитыОппонента}}.</p>
 <p><b>Папка документов</b> — путь к папке дела на компьютере и ссылка на папку в облаке. Задаётся в форме дела (группа «Папка документов», видна сразу) или кнопкой «Папка документов» в карточке дела — она есть всегда. Папку называете и раскладываете как удобно. В приложении для компьютера: «Выбрать папку» открывает окно Windows, в карточке — список файлов папки (файл открывается программой, назначенной в Windows), «Открыть папку» — проводник, «Создать папку» — если её ещё нет. В браузере путь копируется — вставьте его в адресную строку проводника.</p>
 <p><b>Фото → PDF.</b> Карточка дела → «Фото → PDF»: «Снять страницу» (камера телефона; в приложении для Android — с версии 1.30, прежние открывали галерею) или «Выбрать фото» (несколько сразу); страницы можно повернуть, переставить стрелками и убрать. Лишние края (стол, пальцы, соседний лист) — кнопка ✂ «Обрезать края» у страницы: под ней появляются четыре ползунка «Сверху», «Снизу», «Слева», «Справа» (до 45 % каждый) и снимок, на котором срезаемые края затемнены; в строке страницы — «края обрезаны». «Без обрезки» возвращает снимок целиком, «Готово» закрывает ползунки; поворот страницы поворачивает и обрезку. «Сохранить PDF в дело» собирает один PDF (каждая страница уменьшается до 1600 точек и обрезается, лист A4 по ориентации снимка) и кладёт его в документы дела с выбранным видом. После сохранения — «Поделиться PDF»: телефон предложит, куда отправить файл (Яндекс Диск, Telegram, почта); сама программа ничего не отправляет. В приложении для Android сначала спросит, открыть файл или отправить. Где такого меню нет — «Скачать PDF». Та же кнопка — у любого PDF в «Документах» дела: нажмите документ, она рядом с «Открыть файл». Если во время загрузки снимков открыть «Фото → PDF» другого дела, загрузка останавливается — снимки одного дела не попадают в другое. Пока выбранные фото ещё загружаются, «Сохранить PDF в дело» отвечает «Подождите: ещё загружаются выбранные фото» — PDF собирается со всеми выбранными страницами.</p>
@@ -33430,7 +33509,7 @@ function lockEl() {
     + '<button type="button" class="text-button" id="lock-forgot" aria-expanded="false" onclick="lockForgotToggle()">Забыли PIN-код?</button><div class="lock-forgot-text" id="lockForgotText" hidden>'
     + '<p>PIN-код хранится только защищённым хэшем — восстановить или подсказать его программа не может.</p>'
     + '<p>Если был включён обмен (свой сервер или файл в облаке) или есть резервная копия, данные не потеряны: на другом устройстве программа открывается своим PIN-кодом. '
-    + 'Чтобы снова работать на этом устройстве, удалите данные программы на нём: в браузере — данные сайта программы в настройках браузера; в приложении для Android — Настройки телефона → Приложения → «Санегор» (в версиях до 1.33 — «CRM Адвоката») → Хранилище → «Очистить данные». '
+    + 'Чтобы снова работать на этом устройстве, удалите данные программы на нём: в браузере — данные сайта программы в настройках браузера; в приложении для Android — Настройки телефона → Приложения → «Санегор» (в версиях до 1.33 — «CRM Адвоката») → Хранилище → «Очистить данные»; в приложении для компьютера — закройте программу, нажмите Win+R, введите %LOCALAPPDATA%\\ru.crmadvokat.desktop и удалите в открывшейся папке папку EBWebView. '
     + 'Затем откройте программу, подключите обмен заново (нужен пароль шифрования) или загрузите копию и задайте новый PIN-код.</p>'
     + '<p>Без обмена и без копии данные, которые были только на этом устройстве, после удаления не вернуть.</p></div></div>';
   d.addEventListener('cancel', e => e.preventDefault());
@@ -40549,6 +40628,12 @@ async function kpfSave() {
 }
 
 // ▼▼▼ next/boot.js
+function nextStartError(e) {
+  const n = String((e && e.name) || ''), t = String((e && e.message) || e || '').slice(0, 160);
+  if (n === 'VersionError') return 'Данные на этом устройстве записаны более новой версией программы. Обновите программу: закройте её и откройте снова при включённом интернете. Данные не тронуты.';
+  if (n === 'QuotaExceededError') return 'На устройстве не хватает места — база не открылась. Освободите место и нажмите «Повторить». Данные сайта программы не удаляйте: в них база.';
+  return 'База на этом устройстве не открылась. Закройте другие вкладки программы, проверьте свободное место, перезапустите браузер или приложение и нажмите «Повторить». Данные сайта программы не удаляйте: в них база. Подробность для поддержки: ' + (n ? n + ' — ' : '') + t;
+}
 const NEXT_BOOT = {
   stopped: false, touched: 0,
   say(msg, warn) { // остановка до запуска интерфейса — отдельный экран с причиной; обычные сообщения — через toast
@@ -40568,7 +40653,7 @@ const NEXT_BOOT = {
     try { if (typeof demoBanner === 'function') demoBanner(); } catch (e) { logErr('demo:bar', e); }
     try { if (typeof drillBanner === 'function') drillBanner(); } catch (e) { logErr('drill:bar', e); }
     nav('today');
-    try { await dataInit(); } catch (e) { logErr('next:init', e); this.say('Сбой запуска слоя данных: ' + ((e && e.message) || e), true); return; }
+    try { await dataInit(); } catch (e) { logErr('next:init', e); this.say(nextStartError(e), true); return; }
     try { if (typeof nextMigrateFromNext === 'function') await nextMigrateFromNext(); } catch (e) { logErr('next:migrate', e); }
     try { if (typeof demoSeed === 'function') await demoSeed(); } catch (e) { logErr('demo:seed', e); }
     try { await refreshCasesCache(); } catch (e) { logErr('next:cases-cache', e); }
