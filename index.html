@@ -10,8 +10,8 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Санегор">
 <link rel="manifest" id="manifest-placeholder">
-<meta name="build" content="24.12.2026 05:41 · 2fae3e95">
-<meta name="build-no" content="464">
+<meta name="build" content="24.12.2026 06:33 · e8dd000d">
+<meta name="build-no" content="467">
 <meta name="theme-color" content="#172c48">
 <title>Санегор</title>
 <style>
@@ -7108,27 +7108,30 @@ function srvRemindComplaintItem(e, caseById, today, full) {
   return { id: 'c:' + e.id, date, title: (i.back ? backWord + ' ' : 'Подана ') + i.kindLabel + ' по делу ' + (c.number || e.caseNum || '') + (e.date ? ' от ' + fmtDate(e.date) : '') + ' — с сайта суда', text: tail.join(' · ').slice(0, 200) };
 }
 async function srvRemindBuild(nowTs) {
+  const read = typeof getAllRaw === 'function' ? async s => (await getAllRaw(s)).filter(x => x && !x._deleted) : getAll;
   const now = nowTs || Date.now(), horizon = now + 14 * 864e5, out = [], today = srvRemindISO(now), full = srvRemindFull(), overdue = [];
   const isPlanned = h => h && h.status !== 'Проведено' && h.status !== 'Отменено' && h.status !== 'Дата прошла';
-  const cases = await getAll('cases'); const active = cases.filter(c => c && !c._deleted && !c.archived && c.status !== 'Завершено' && c.stage !== 'Завершено');
+  const cases = await read('cases'); const active = cases.filter(c => c && !c._deleted && !c.archived && c.status !== 'Завершено' && c.stage !== 'Завершено');
   active.forEach(c => (c.deadlines || []).forEach(dl => { if (!dl || dl.done || !dl.date || (typeof dlStopped === 'function' && dlStopped(c, dl))) return; const t = parseLocalDate(dl.date); if (!t || t.getTime() < now - 864e5 || t.getTime() > horizon) return;
     const ctl = typeof dlIsControl === 'function' ? dlIsControl(dl) : dl.kind === 'control';
     out.push({ id: 'd:' + c.id + ':' + dl.date + ':' + (full ? String(dl.title || '').slice(0, 20) : String(dl.id || '')), date: dl.date, title: full ? (ctl ? 'Можно действовать: ' : 'Срок: ') + (dl.title || 'срок') : (ctl ? 'Напоминание по делу ' : 'Срок по делу ') + (c.number || ''), text: [c.number, dl.confirmedAt || (typeof dlIsControl === 'function' ? dlIsControl(dl) : dl.kind === 'control') ? '' : 'не подтверждён'].filter(Boolean).join(' · ') }); }));
-  const hsAll = await getAll('hearings');
+  const hsAll = await read('hearings');
   (typeof hearingsAt === 'function' ? hearingsAt(hsAll, cases) : hsAll).forEach(h => { if (!h || h._deleted || !h.date || !isPlanned(h)) return; const t = parseLocalDate(h.date); if (!t || t.getTime() < now - 864e5 || t.getTime() > horizon) return;
     out.push({ id: 'h:' + h.id, date: h.date, time: h.time || '', title: `Заседание ${h.caseNum || ''}`.trim(), text: [h.court, h.room ? 'зал ' + h.room : '', typeof courtTimeText === 'function' ? courtTimeText(h) : ''].filter(Boolean).join(', ') }); });
-  (await getAll('tasks')).forEach(t => { if (!t || t._deleted || t.done || !/^\d{4}-\d{2}-\d{2}$/.test(t.due || '')) return; const d = parseLocalDate(t.due); if (!d || d.getTime() > horizon) return;
+  (await read('tasks')).forEach(t => { if (!t || t._deleted || t.done || !/^\d{4}-\d{2}-\d{2}$/.test(t.due || '')) return; const d = parseLocalDate(t.due); if (!d || d.getTime() > horizon) return;
     (t.due < today ? overdue : out).push(srvRemindTaskItem(t, full)); });
-  if (typeof poaUntil === 'function') { let poa = []; try { poa = await getAll('poa'); } catch (e) { logErr('remind:poa', e); }
+  if (typeof poaUntil === 'function') { const poa = await read('poa');
     poa.forEach(p => srvRemindPoaItems(p, today, srvRemindISO(horizon), full).forEach(x => out.push(x))); }
-  if (typeof crmComplaintInfo === 'function') { let ev = []; try { ev = await getAll('monitorEvents'); } catch (e) { logErr('remind:complaint', e); }
+  if (typeof crmComplaintInfo === 'function') { const ev = await read('monitorEvents');
     const byId = new Map(active.map(c => [c.id, c])); ev.forEach(e => { const x = srvRemindComplaintItem(e, byId, today, full); if (x) out.push(x); }); }
-  if (typeof weekSummaryModel === 'function') { try { const wi = weekRemindItem(weekSummaryModel({ cases, tasks: await getAll('tasks'), finance: await getAll('finance') }, today, 0), today); if (wi) out.push(wi); } catch (e) { logErr('remind:week', e); } }
+  if (typeof weekSummaryModel === 'function') { const wd = { cases, tasks: await read('tasks'), finance: await read('finance') }; try { const wi = weekRemindItem(weekSummaryModel(wd, today, 0), today); if (wi) out.push(wi); } catch (e) { logErr('remind:week', e); } }
   if (typeof taxcalRemindItems === 'function') { try { taxcalRemindItems(today).forEach(x => out.push(x)); } catch (e) { logErr('remind:tax', e); } }
   const byDate = (a, b) => (a.date + (a.time || '')).localeCompare(b.date + (b.time || ''));
   return out.sort(byDate).slice(0, 300).concat(overdue.sort((a, b) => byDate(b, a)).slice(0, SRV_REMIND_OVERDUE_MAX).sort(byDate));
 }
-async function srvRemindSend(items) {
+let SRV_REMIND_Q = Promise.resolve();
+function srvRemindSend(items) { const r = SRV_REMIND_Q.then(() => srvRemindSendOne(items)); SRV_REMIND_Q = r.catch(e => logErr('remind:queue', e)); return r; }
+async function srvRemindSendOne(items) {
   if (!(SRV.url && SRV.secret)) return { ok: false, error: 'сначала подключите личный сервер («Синхронизация», шаг 1)' };
   NEXT_REMIND.on = true;
   try { const j = await srvCall('remindput', { items }); return j && j.ok ? j : { ok: false, error: j && j.error === 'unknown_action' ? 'сервер старой версии — напоминания есть с версии 177, обновите сервер' : nextSrvError(j) }; }
@@ -7137,7 +7140,9 @@ async function srvRemindSend(items) {
 }
 async function srvRemindSync(silent) {
   if (!srvRemindOn()) return null;
-  const j = await srvRemindSend(await srvRemindBuild());
+  let items = null, j; try { items = await srvRemindBuild(); } catch (e) { logErr('remind:build', e); }
+  if (!srvRemindOn()) return null;
+  j = items ? await srvRemindSend(items) : { ok: false, error: 'записи на этом устройстве не прочитались — на сервере остался прежний список' };
   if (!j.ok) { localStorage.setItem('crm_next_remind_err', JSON.stringify({ at: Date.now(), msg: j.error })); if (!silent) toast('Напоминания не переданы: ' + j.error, true); return j; }
   localStorage.setItem('crm_srv_remind_at', String(Date.now())); localStorage.setItem('crm_next_remind_n', String(j.n || 0)); localStorage.setItem('crm_next_remind_tg', j.telegram ? '1' : '0'); localStorage.removeItem('crm_next_remind_err');
   if (!silent) toast(`На сервер передано напоминаний: ${j.n}${j.telegram ? '' : ' · у сервера не заданы бот и чат Telegram (шаг 2 листа)'}`);
@@ -7145,6 +7150,10 @@ async function srvRemindSync(silent) {
 }
 function srvRemindTouch() { if (!srvRemindOn() || !(SRV.url && SRV.secret)) return; clearTimeout(SRV_REMIND_TIMER); SRV_REMIND_TIMER = setTimeout(() => srvRemindSync(true).catch(e => logErr('remind:touch', e)), 8000); }
 { const srvdbTouchAuto = srvdbTouch; srvdbTouch = function () { srvdbTouchAuto(); srvRemindTouch(); }; }
+function srvRemindStart() {
+  srvRemindTouch();
+  setInterval(() => { if (Date.now() - Number(localStorage.getItem('crm_srv_remind_at') || 0) > 12 * 3600e3) srvRemindTouch(); }, 3600e3);
+}
 async function srvRemindToggle(on) {
   if (on) {
     localStorage.setItem('crm_srv_remind', '1'); if (typeof bumpSettings === 'function') bumpSettings();
@@ -7366,7 +7375,7 @@ function calFeedModel(data, today, anon, opt) {
   const from = hist && opt.from < today ? opt.from : today;
   const future = d => calFeedIso(d) && d >= from, marks = !!(hist && opt.marks), mk = (kind, x) => (hist ? calFeedMark(kind, x, today, marks) : ['', '']);
   const out = [], emoji = typeof calFeedEmoji === 'function' && calFeedEmoji();
-  const name = (st, x, old, end) => { const n = calFeedNames(x, anon), r = { summary: st[0] + (emoji ? n.icon : n.word) + (end || '') }; if (opt && opt.names) r.names = [n.icon, n.word].concat(old || []); return r; };
+  const name = (st, x, old, end) => { const n = calFeedNames(x, anon), r = { summary: st[0] + (emoji ? n.icon : n.word) + (end || '') }; if (opt && opt.names) r.names = [n.icon, n.word].concat(end ? [n.icon + end, n.word + end] : [], old || []); return r; };
   (data.hearings || []).forEach(h => {
     if (!h || h._deleted || !future(h.date) || (hist ? h.status === 'Отменено' : CALF_DONE.includes(h.status))) return;
     const c = caseOf(h), num = numOf(h, c), court = typeof hearingCourtOf === 'function' ? hearingCourtOf(h, c || {}) : (h.court || ''), client = c && c.client;
@@ -7688,7 +7697,8 @@ async function devcalSync(force, nowTs) {
     let perm = false; try { perm = !!AndroidApp.calPermitted(); } catch (e) { logErr('devcal:perm', e); }
     if (!perm) return devcalFail('нет разрешения на календарь — нажмите «Разрешить доступ к календарю»');
     const tz = typeof tzId === 'function' ? tzId() : 'Europe/Moscow', w = devcalWindow(nowTs || Date.now(), tz);
-    const data = {}; for (const st of ['cases', 'hearings', 'tasks', 'meetings']) data[st] = await getAll(st);
+    const read = typeof getAllRaw === 'function' ? async s => (await getAllRaw(s)).filter(x => x && !x._deleted) : getAll;
+    const data = {}; for (const st of ['cases', 'hearings', 'tasks', 'meetings']) data[st] = await read(st);
     if (typeof hearingsAt === 'function') data.hearings = hearingsAt(data.hearings, data.cases); // O-10: next/courttz.js
     const events = devcalEvents(calFeedModel(data, w.today, typeof calFeedAnon === 'function' && calFeedAnon(), { from: w.from }), tz);
     const st = await devcalCall(id => AndroidApp.calState(id, String(cal.id)), 60000);
@@ -7929,6 +7939,7 @@ function devrAlarmsFit(list, max) {
   return { list: s.slice().sort((a, b) => rank(a) - rank(b) || a.at - b.at).slice(0, max).sort((a, b) => a.at - b.at), cut: s.length - max };
 }
 async function devrAlarmsBuild(nowTs, opt) {
+  const read = typeof getAllRaw === 'function' ? async s => (await getAllRaw(s)).filter(x => x && !x._deleted) : getAll;
   const now = nowTs || Date.now(), horizon = now + 30 * 864e5, out = [], past = [], lead = devrLead(), plan = (opt && opt.plan) || {}, seen = {};
   const push = (id, ts, title, text) => { if (ts === null || ts > horizon) return; if (ts <= now) { if (now - ts < DEVR_PAST_MS) past.push({ id, at: ts, title, text }); return; } out.push({ id, at: ts, title, text }); };
   const late = (key, date, time, ev, title, text) => {
@@ -7936,16 +7947,16 @@ async function devrAlarmsBuild(nowTs, opt) {
     if (out.some(x => x.id === key || x.id.startsWith(key + ':'))) { seen[key] = sig; return; }
     const at = was[0] === sig ? Number(was[1]) || 0 : opt && opt.first ? 0 : now + 15000; seen[key] = at ? sig + '@' + at : sig; if (at) push(key + ':now', at, title(at), text);
   };
-  const cases = await getAll('cases'), byNum = {}; cases.forEach(c => { if (c && c.number) byNum[c.number] = c; });
-  const hsAll = await getAll('hearings');
+  const cases = await read('cases'), byNum = {}; cases.forEach(c => { if (c && c.number) byNum[c.number] = c; });
+  const hsAll = await read('hearings');
   (typeof hearingsAt === 'function' ? hearingsAt(hsAll, cases) : hsAll).filter(devrPlanned).forEach(h => { const c = byNum[h.caseNum], text = [h.caseNum, c ? c.client : '', [h.court, h.room ? 'зал ' + h.room : '', typeof courtTimeText === 'function' ? courtTimeText(h) : ''].filter(Boolean).join(', ')].filter(Boolean).join(' · ');
     devrHearLeads(h, lead).forEach(m => push('h:' + h.id + ':' + m, devrAt(h.date, h.time, m), m >= 1440 || !/^\d{1,2}:\d{2}/.test(h.time || '') ? `Заседание ${m > 60 ? 'завтра' : 'сегодня'}${devrHearWhen(h)}` : `Заседание через ${devrLeadText(m)}${h.time ? ' (' + h.time + ')' : ''}`, text));
     const timed = /^\d{1,2}:\d{2}/.test(h.time || ''), ev = devrAt(h.date, timed ? h.time : '23:59', 0);
     if (devrHearLeads(h, lead).length) late('h:' + h.id, h.date, h.time, ev, at => (timed ? `Заседание через ${devrLeftText(ev - at)} (${h.time})` : 'Заседание сегодня' + devrHearWhen(h)), text); });
   cases.filter(c => c && !c.archived && c.status !== 'Завершено' && c.stage !== 'Завершено').forEach(c => (c.deadlines || []).forEach(dl => { if (!dl || dl.done || !dl.date || (typeof dlStopped === 'function' && dlStopped(c, dl))) return;
     lead.d.forEach(m => push('d:' + c.id + ':' + dl.date + ':' + String(dl.id || dl.title || '').slice(0, 40) + ':' + m, devrAt(dl.date, '09:00', m), devrDlTitle(dl, m > 0 ? devrLeadText(m) : ''), [c.number, c.client].filter(Boolean).join(' · '))); }));
-  (await getAll('tasks')).forEach(x => { if (!x || x.done || !x.due) return; push('t:' + x.id, devrAt(x.due, x.time || '09:00', 0), 'Задача: ' + (x.title || 'без названия'), [x.caseNum, x.note].filter(Boolean).join(' · ')); });
-  (await getAll('meetings')).forEach(mt => { if (!devrMeetingLive(mt)) return; push('m:' + mt.id, devrAt(mt.date, mt.time, 120), 'Встреча через 2 ч' + (mt.time ? ' (' + mt.time + ')' : ''), [mt.with, mt.place].filter(Boolean).join(' · '));
+  (await read('tasks')).forEach(x => { if (!x || x.done || !x.due) return; push('t:' + x.id, devrAt(x.due, x.time || '09:00', 0), 'Задача: ' + (x.title || 'без названия'), [x.caseNum, x.note].filter(Boolean).join(' · ')); });
+  (await read('meetings')).forEach(mt => { if (!devrMeetingLive(mt)) return; push('m:' + mt.id, devrAt(mt.date, mt.time, 120), 'Встреча через 2 ч' + (mt.time ? ' (' + mt.time + ')' : ''), [mt.with, mt.place].filter(Boolean).join(' · '));
     const ev = devrAt(mt.date, mt.time, 0); if (mt.time) late('m:' + mt.id, mt.date, mt.time, ev, at => 'Встреча через ' + devrLeftText(ev - at) + ' (' + mt.time + ')', [mt.with, mt.place].filter(Boolean).join(' · ')); });
   if (devrHideOn()) out.concat(past).forEach(x => { x.title = devrPlain(x.id, x.title); x.text = DEVR_HIDE_TEXT; });
   const fit = devrAlarmsFit(out, DEVR_ALARM_MAX); if (opt) { opt.cut = fit.cut; if (opt.plan) { Object.keys(plan).forEach(k => delete plan[k]); Object.assign(plan, seen); } }
@@ -11639,7 +11650,7 @@ async function monLinksSync(force) {
   const cfg = crmCollectorSrvCfg();
   if (!cfg.url || !cfg.secret) return { skipped: true, why: 'коллектор не настроен' };
   if (typeof monColIsBridge === 'function' && monColIsBridge(cfg.url, SRV.url)) return { skipped: true, why: 'в поле коллектора адрес сервера' };
-  if (MON_AUTO.linksBusy) return { skipped: true, why: 'уже отправляется' };
+  if (MON_AUTO.linksBusy) { MON_AUTO.linksAgain = true; return { skipped: true, why: 'уже отправляется' }; }
   MON_AUTO.linksBusy = true;
   try {
     const p = await monLinksPackQuiet(cfg.url);
@@ -11651,7 +11662,7 @@ async function monLinksSync(force) {
     if (!p.count && r && r.j && /ожидается выгрузка CRM/.test(String(r.j.error || ''))) { const msg = 'дел со ссылками не осталось, а коллектор этой версии не принимает пустой перечень и продолжит обходить прежние дела — обновите коллектор до 3.18'; monLinksNote(false, msg); logErr('monitor:links', new Error(msg)); return { skipped: true, why: msg, failed: true }; }
     const why = r && typeof crmCollectorWhy === 'function' ? (crmCollectorWhy(r) || {}).text : ''; const msg = why || (r && (r.err || (r.j && r.j.error))) || 'коллектор не ответил';
     monLinksNote(false, msg); logErr('monitor:links', new Error(msg)); return { skipped: true, why: msg, failed: true };
-  } finally { MON_AUTO.linksBusy = false; }
+  } finally { MON_AUTO.linksBusy = false; if (MON_AUTO.linksAgain) { MON_AUTO.linksAgain = false; monLinksTouch(); } }
 }
 async function monLinksSendNow() {
   const b = document.querySelector('#mon-links-bad button'); if (b) b.disabled = true; toast('Отправляю список дел коллектору…');
@@ -12404,6 +12415,24 @@ function kadCardRows(parsed, c, link, todayIso) {
     title: `Судебное заседание ${fmtDate(h.date)}${h.time ? ' в ' + h.time : ''}${h.room ? ', зал ' + h.room : ''}`, raw: `${c.number ? c.number + ' · ' : ''}${hst}\n${url}\n${h.text || ''}`.trim() });
   return rows;
 }
+async function kadHearGone(caseId, parsed, rows, ics, link) {
+  const H = parsed && parsed.hearing, today = todayISO(), ids = new Set(rows.filter(r => r.eventType === 'hearing').map(r => r.externalId)); if (!ids.size) return 0;
+  const no = crmMonNorm(parsed.card.number || (link && link.number) || ''), hst = parsed.stage || (link && link.stage) || '', at = Date.now(); let n = 0;
+  const list = ics && Array.isArray(ics.events) && ics.events.length < 60 ? ics.events.filter(e => /заседани/i.test(String(e && e.summary || ''))).map(e => kadIcsTime(e, ics.tzOffset)).filter(Boolean) : [];
+  const full = !!H && list.some(t => t.date === H.date), inIcs = (d, t) => list.some(x => x.date === d && (!t || !x.time || x.time === t));
+  const evs = await getAllRaw('monitorEvents'), cs = await getOne('cases', caseId);
+  if (H && evs.some(e => e && !e._deleted && e.eventType === 'hearing' && e.date === H.date && ids.has(e.externalId) && e.caseId && e.caseId !== caseId)) return 0;
+  for (const e of evs) {
+    if (!e || e._deleted || e.eventType !== 'hearing' || e.caseId !== caseId || !/^kad\|/.test(String(e.externalId || '')) || crmMonNorm(e.courtNo) !== no) continue;
+    if (ids.has(e.externalId)) { if (e.gone) { delete e.gone; e.goneBack = at; await put('monitorEvents', e); n++; } continue; }
+    if (e.gone || !H || !e.date || e.date <= today || e.date <= crmMonDayOf(e, cs, today)) continue;
+    const est = crmMonStageOf(e), t = (/\|(\d{1,2}:\d{2})\|h$/.exec(e.externalId) || [])[1] || ''; if (hst && est !== hst) continue;
+    if (e.date === H.date && (!t || !H.time || t === H.time)) continue;
+    if (!(e.date < H.date || (e.date === H.date && t < H.time)) && !(full && !inIcs(e.date, t))) continue;
+    e.gone = at; await put('monitorEvents', e); n++;
+  }
+  return n;
+}
 async function kadCardApply(caseId, summary, link) {
   const parsed = kadCardParse(summary && summary.card); if (!parsed) return null;
   const c = await getOne('cases', caseId); if (!c) return { error: 'Дело не найдено' };
@@ -12411,8 +12440,10 @@ async function kadCardApply(caseId, summary, link) {
   const calRows = kadEventsRows(parsed, summary && summary.extra && summary.extra.events, c, link, todayISO(), new Set(icsRows.map(r => r.date))).concat(icsRows);
   const rows = kadCardRows(parsed, c, link, todayISO()).concat(calRows); if (!rows.length) return { done: [], diff: [], hearing: null, sideNames: parsed.sideNames, nothing: true };
   const before = JSON.parse(JSON.stringify(c)), evBefore = new Set((await getAllRaw('monitorEvents')).filter(x => !x._deleted).map(x => x.externalId));
+  let goneN = 0; try { goneN = await kadHearGone(caseId, parsed, rows, summary && summary.extra && summary.extra.days && summary.extra.days.ics, link); } catch (e) { logErr('kad:gone', e); }
   const norm = await crmMonNormalizeRows(rows, 'Карточка КАД');
   await crmMonPersist(norm, { quiet: true, cardAgain: true, byHand: caseId });
+  if (goneN && crmMonAutoOn()) { try { await crmMonAutoApply([]); } catch (e) { logErr('kad:gone:apply', e); } }
   const after = await getOne('cases', caseId), evAfter = (await getAllRaw('monitorEvents')).filter(x => !x._deleted);
   const FIELDS = [['courtNo', 'номер дела в суде'], ['courtNoApp', 'номер дела в суде (апелляция)'], ['courtNoCass', 'номер дела в суде (кассация)'], ['judge', 'судья'], ['judgeApp', 'судья (апелляция)'], ['judgeCass', 'судья (кассация)'],
     ['court', 'суд'], ['courtApp', 'суд (апелляция)'], ['courtCass', 'суд (кассация)'], ['i1FilingDate', 'дата поступления'], ['courtCategory', 'категория'],
@@ -12499,7 +12530,7 @@ function kadActOf(e) {
     if (/^решени/.test(type)) return /мотивированн|полн\S* текст|в полном объеме/.test(res) ? 'fullDecision' : 'decision';
     return '';
   }
-  const fin = /постановлени/.test(type) || /^(оставить|отменить|изменить)(\s|,|$)/.test(res);
+  const fin = /постановлени/.test(type) || (/^(оставить|отменить|изменить)(\s|,|$)/.test(res) && (/без изменени/.test(res) || !/^оставить\s.*без (движения|рассмотрения)/.test(res)));
   if (gr === 2) return fin ? 'appeal' : '';
   if (gr === 3 || gr === 5) return fin ? 'cass' : '';
   return '';
@@ -12522,7 +12553,7 @@ function kadIcsRows(parsed, ics, c, link) {
     const t = kadIcsTime(e, ics.tzOffset); if (!t || (t.date === next && (!t.time || !nextTime || t.time === nextTime))) continue;
     const jm = sm.match(/Судья\s+(.+)$/u), cm = sm.match(/\sв\s+(.+?)\.\s*(?:Судья|$)/u);
     const court = cm ? cm[1].replace(/^АС\s+/u, 'Арбитражный суд ').trim() : ((parsed && parsed.card.court) || '');
-    const st = /ААС/.test(court) || /апелляционн/i.test(court) ? 'Апелляция' : /округа/i.test(court) ? 'Кассация' : ((link && link.stage) || 'Первая инстанция');
+    const st = /ААС/.test(court) || /апелляционн/i.test(court) ? 'Апелляция' : /округа/i.test(court.replace(/автономн\S*\s+округа/gi, '')) ? 'Кассация' : ((link && link.stage) || 'Первая инстанция');
     const loc = kadIcsLoc(e.location), rm = loc.match(/№\s*([0-9]{1,4}[А-Яа-яA-Za-zЁё]?)/) || loc.match(/^(?:судебн\S*\s+)?зал[аеу]?\s*([0-9]{1,4}[А-Яа-яЁё]?)/i), room = rm ? rm[1] : '';
     const id = `kad|${no || c.number || url}|${t.date}|${t.time || '-'}|h`; if (seen.has(id)) continue; seen.add(id);
     rows.push({ externalId: id, date: t.date, eventType: 'hearing', courtNo: no, caseUid: '', judge: jm ? jm[1].trim() : '', source: src, crmNumber: c.number || '', court,
@@ -13584,6 +13615,10 @@ function calImpRecOf(rec, d) {
   if (!Array.isArray(list)) return null;
   const r = list.find(x => x && x.id === id && !x._deleted); return r ? { st: 'same', store, id, r } : null;
 }
+function calImpRecWhen(s, d) {
+  if (s.dl && /^deadline:/.test(s.rec || '')) { const c = ((d || {}).cases || []).find(x => x && x.id === s.rec.slice(9)), dl = c && (c.deadlines || []).find(x => x && x.id === s.dl); return dl && dl.date ? { d: dl.date, t: '' } : null; }
+  const r = calImpRecOf(s.rec, d), dd = r && (r.r.date || r.r.due); return dd ? { d: dd, t: r.r.time || '' } : null;
+}
 function calImpOpenFn(store, id) {
   return store === 'hearings' ? `openHearingForm('${jsq(id)}')` : store === 'meetings' ? `openMeetingForm('${jsq(id)}')` : store === 'tasks' ? `openTaskForm('${jsq(id)}')` : store === 'cases' || store === 'deadline' ? `openCaseSheet('${jsq(id)}')` : 'openCalImportSheet()';
 }
@@ -13626,6 +13661,17 @@ function calImpPlan(events, ctx) {
   const patch = (key, p, text) => { const x = byKey[key]; if (!x) return false; const u = upd[x.id] || (upd[x.id] = { cal: {} }); Object.assign(u.cal, p); if (text) u.text = text; return true; };
   const fp = (dd, tt, ss) => dd + '|' + (tt || '') + '|' + calImpNorm(ss), byFp = {};
   Object.keys(seen).forEach(k => { const s = seen[k]; if (s && (s.st === 'done' || s.st === 'skip') && s.d && !calImpSrcsOf(s).includes(src)) byFp[fp(s.d, s.t, s.s)] = k; });
+  let ownNames = null; const bare = new Set(cases.reduce((a, c) => a.concat(calImpNorm(c && c.number), calImpNorm(c && c.courtNo)), [''])), ownKey = (dd, tt, nm) => (bare.has(calImpNorm(nm)) ? dd + '|' + (tt || '') + '|=' + String(nm).trim() : fp(dd, tt, nm));
+  const plain = new Set(['заседание', 'встреча', 'задача', 'срок', 'напоминание', 'можно действовать']);
+  const ownCopy = e => {
+    if (typeof calFeedModel !== 'function') return null;
+    if (!ownNames) { ownNames = new Map(); const st = { hearing: 'hearings', meeting: 'meetings', task: 'tasks' };
+      for (const anon of [false, true]) for (const x of calFeedModel(d, ctx.today, anon, { from: ctx.today, names: true })) {
+        const id = String(x.uid).replace(/@crm-advocate$/, ''), own = st[x.kind] ? st[x.kind] + ':' + id : 'deadline:' + ((cases.find(c => c && c.id && id.startsWith('dl-' + c.id + '-')) || {}).id || '');
+        const cs = st[x.kind] ? null : cases.find(c => c && c.id && id.startsWith('dl-' + c.id + '-'));
+        for (const nm of x.names || []) { const q = calImpNorm(nm); if (!q || plain.has(q) || (bare.has(q) && !/[^\s0-9a-zа-яё.,\/№()-]/i.test(nm))) continue; const k = ownKey(x.date, x.time, nm); if (!ownNames.has(k)) ownNames.set(k, { rec: own, dl: cs ? id.slice(('dl-' + cs.id + '-').length) : '' }); } } }
+    return ownNames.get(ownKey(e.date, e.time, e.title)) || null;
+  };
   for (const e of events || []) {
     n.found++;
     let key = keyOf(e); present.add(key);
@@ -13647,6 +13693,10 @@ function calImpPlan(events, ctx) {
       const back = s.st === 'gone', mine0 = s.so && s.so[src], wasAbs = !!(mine0 && mine0.gone);
       if (back) { s.st = s.prev || 'skip'; delete s.prev; }
       if (wasAbs) { const o = Object.assign({}, mine0); delete o.gone; delete o.gA; s.so = Object.assign({}, s.so, { [src]: o }); }
+      if (s.st === 'done' && s.od) {
+        const w = calImpRecWhen(s, d), was = (ctx.notes || []).find(x => x && x.key === key);
+        if (w && w.d === s.d && w.t === (s.t || '')) { delete s.od; delete s.ot; if (!was || was.kind === 'moved') drop.push(key); }
+      }
       if (back || wasAbs) {
         const othersGone = Object.keys(s.so || {}).some(o => o !== src && s.so[o].gone);
         if (othersGone) { if (back) { if (s.st === 'done') { note(key, s, 'absent'); n.absent++; } else if (s.st === 'inbox' && patch(key, { gone: 0, absent: 1 })) n.absent++; } }
@@ -13704,6 +13754,8 @@ function calImpPlan(events, ctx) {
     const mt = calImpMatch(e, d, c, type);
     if (prim && mt && mt.st === 'same' && prim.rec === mt.store + ':' + mt.id) { mkAlias(); continue; }
     if (mt && mt.st === 'same') { seen[key] = { d: e.date, t: e.time, s: t1, p: p1, st: 'done', rec: mt.store + ':' + mt.id, src, at }; observe(seen[key], e); n.exists++; row.state = 'exists'; row.rec = calImpRecText(mt); rows.push(row); continue; }
+    const mine = ownCopy(e); if (mine && prim && prim.rec === mine.rec) { mkAlias(); continue; }
+    if (mine && !prim) { seen[key] = { d: e.date, t: e.time, s: t1, p: p1, st: 'done', rec: mine.rec, src, at }; if (mine.dl) seen[key].dl = mine.dl; observe(seen[key], e); n.exists++; row.state = 'exists'; const mr = calImpRecOf(mine.rec, d); if (mr) row.rec = calImpRecText(mr); rows.push(row); continue; }
     const nt = calImpNorm(e.title);
     const no1 = calImpNoOf(e), apart = k => (!!k.place && !!e.place && calImpNorm(k.place) !== calImpNorm(e.place)) || (!!k.caseId && !!c && k.caseId !== c.id) || (!!k.no && !!no1 && k.no !== no1);
     if (inbox.concat(add).some(x => x && x.cal && x.cal.due === e.date && (x.cal.time || '') === e.time && calImpNorm(x.cal.title) === nt && !apart(x.cal))) { n.dup++; row.state = 'dup'; rows.push(row); continue; }
@@ -13757,10 +13809,11 @@ function calImpApplyPlan(plan) {
   if (changed && typeof bumpSettings === 'function') bumpSettings();
   return changed;
 }
-function calImpLinked(key, store, id) {
+function calImpLinked(key, store, id, dl) {
   if (!key) return; const seen = calImpSeenLoad(), s = seen[key]; if (!s) return;
   const want = store ? { st: 'done', rec: store + ':' + id } : { st: 'inbox', rec: '' };
-  if (s.st === want.st && (s.rec || '') === want.rec) return;
+  if (s.st === want.st && (s.rec || '') === want.rec && (s.dl || '') === (dl || '')) return;
+  if (dl) s.dl = dl; else delete s.dl;
   s.st = want.st; if (want.rec) s.rec = want.rec; else delete s.rec;
   localStorage.setItem(CALIMP.keySeen, JSON.stringify(seen)); if (typeof bumpSettings === 'function') bumpSettings();
 }
@@ -13842,7 +13895,7 @@ function calImpSrcId(src) { return src.kind === 'dev' ? (src.sid || 'd' + String
 function calImpRand() {
   try { return Array.from(crypto.getRandomValues(new Uint8Array(8))).map(b => (b % 36).toString(36)).join(''); } catch (e) { /* штатно: нет crypto */ return Math.random().toString(36).slice(2, 10); }
 }
-async function calImpData() { const d = {}; for (const st of ['cases', 'hearings', 'tasks', 'meetings']) d[st] = await getAll(st); if (typeof hearingsAt === 'function') d.hearings = hearingsAt(d.hearings, d.cases); return d; }
+async function calImpData() { const read = typeof getAllRaw === 'function' ? async s => (await getAllRaw(s)).filter(x => x && !x._deleted) : getAll; const d = {}; for (const st of ['cases', 'hearings', 'tasks', 'meetings']) d[st] = await read(st); if (typeof hearingsAt === 'function') d.hearings = hearingsAt(d.hearings, d.cases); return d; }
 async function calImpRun(opt) {
   const o = opt || {}, src = o.src || calImpSrc(); if (!src) return { ok: false, error: 'источник не выбран' };
   if (CALIMP.busy) return { ok: false, busy: true, error: 'чтение календаря уже идёт' };
@@ -21238,7 +21291,7 @@ function partySame(a, b) {
 function caseOpponentOf(c) {
   if (!c) return null;
   const ps = (Array.isArray(c.participants) ? c.participants : []).filter(p => p && p.name && !String(p.role || '').startsWith('Доверитель') && !(typeof caseIsClientName === 'function' ? caseIsClientName(c, p.name) : partySame(p.name, c.client)));
-  if (c.opponent) return ps.find(p => partySame(p.name, c.opponent)) || { name: c.opponent, role: '' };
+  if (c.opponent) return ps.find(p => partyNameKey(p.name) === partyNameKey(c.opponent)) || ps.find(p => partySame(p.name, c.opponent)) || { name: c.opponent, role: '' };
   for (const r of [...new Set([...(CASE_OPP_ROLES[c.clientRole] || []), ...CASE_OPP_DEFAULT])].filter(r => r !== String(c.clientRole || ''))) { const p = ps.find(x => x.role === r); if (p) return p; }
   return null;
 }
@@ -24862,9 +24915,9 @@ function orderHearingItems(orders, hearings, caseOf, today) {
   });
   return out;
 }
-function orderSignText(c, orders, poa, today) {
+function orderSignText(c, orders, poa, today, inst) {
   if (!c || !(typeof profAdv !== 'function' || profAdv())) return ''; const m = orderCaseModel(c, orders);
-  const ks = orderClientsOf(c), k = ks.find(x => x.main) || ks[0], hit = k && m.t ? m.mine.find(o => orderCovers(o, m.t) && orderClientIs(o, k)) || null : m.hit; if (!hit) return '';
+  const ks = orderClientsOf(c), k = ks.find(x => x.main) || ks[0], t = inst && m.t ? { inst, pid: orderCurrentPid(c, inst) } : m.t, hit = k && t ? m.mine.find(o => orderCovers(o, t) && orderClientIs(o, k)) || null : inst && t ? m.mine.find(o => orderCovers(o, t)) || null : m.hit; if (!hit) return '';
   if (typeof poaForCase === 'function' && typeof poaValidOn === 'function' && poaForCase(poa, c).some(p => (!k || typeof poaClientIs !== 'function' || poaClientIs(p, k)) && poaValidOn(p, today))) return '';
   return 'ордеру № ' + (hit.num || '') + (hit.date ? ' от ' + fmtDate(hit.date) : '');
 }
@@ -25354,6 +25407,8 @@ const clcDays = (a, b) => Math.round((parseLocalDate(b) - parseLocalDate(a)) / 8
 const clcRub = n => Math.round(Number((n * 100).toPrecision(13))) / 100;
 const clcParse = v => { let s = String(v || '').replace(/\s/g, ''); if (s.includes(',') && s.includes('.')) s = s.lastIndexOf(',') > s.lastIndexOf('.') ? s.replace(/\./g, '') : s.replace(/,/g, ''); else if ((s.match(/\./g) || []).length > 1) s = s.replace(/\./g, ''); return Number(s.replace(',', '.')) || 0; };
 const clcNum = id => clcParse((document.getElementById(id) || {}).value);
+const clcMoneyOf = v => { const t = String(v || '').replace(/\s/g, '').replace(/(₽|р|руб|рублей|рубля|рубль)\.?$/i, ''); return clcParse(/^[1-9]\d{0,2}\.\d{3}$/.test(t) ? t.replace('.', '') : t); };
+const clcMoney = id => clcMoneyOf((document.getElementById(id) || {}).value);
 const fmtPart = n => new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 4 }).format(Number((Number(n) || 0).toPrecision(13)));
 const fmtNum = n => new Intl.NumberFormat('ru-RU').format(Math.round(Number(n) || 0));
 const calcRubText = n => Number(n || 0).toLocaleString('ru-RU', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -25495,7 +25550,7 @@ function sfRender() {
   const a = document.getElementById('sf-norm'); if (a) a.href = court === 'arb' ? 'https://www.consultant.ru/document/cons_doc_LAW_28165/fd44625defd599290366d418d3be13d277f1515d/' : 'https://www.consultant.ru/document/cons_doc_LAW_28165/1cfcdcc5936cbfc3ea52f964201a1bb6002be313/';
   sfCalc();
 }
-function sfCurrent() { return stateFeeCalc({ court: fv('sf-court'), item: fv('sf-item'), payer: fv('sf-payer'), amount: clcNum('sf-amount') }); }
+function sfCurrent() { return stateFeeCalc({ court: fv('sf-court'), item: fv('sf-item'), payer: fv('sf-payer'), amount: clcMoney('sf-amount') }); }
 function sfCalc() {
   const r = sfCurrent(), box = document.getElementById('sf-result'); if (!box) return;
   const wrap = document.getElementById('sf-amount-wrap'); if (wrap) wrap.hidden = !(r && r.needsAmount);
@@ -25524,7 +25579,7 @@ function calcStale(k, outId) { CALC_LAST[k] = null; const o = document.getElemen
 function c395Stale() { CALC_LAST.r395 = null; const o = document.getElementById('c395-out'); if (o && o.innerHTML) o.innerHTML = '<p class="small muted">Данные изменены — нажмите «Рассчитать»</p>'; }
 function c395Pays() {
   const pays = []; let bad = false;
-  document.querySelectorAll('#c395-pays .c395-pay').forEach(d => { const date = fv('c395-pd-' + d.dataset.n), raw = fv('c395-ps-' + d.dataset.n), sum = clcNum('c395-ps-' + d.dataset.n); if (!date && !raw) return; if (!date || !(sum > 0)) bad = true; else pays.push({ date, sum }); });
+  document.querySelectorAll('#c395-pays .c395-pay').forEach(d => { const date = fv('c395-pd-' + d.dataset.n), raw = fv('c395-ps-' + d.dataset.n), sum = clcMoney('c395-ps-' + d.dataset.n); if (!date && !raw) return; if (!date || !(sum > 0)) bad = true; else pays.push({ date, sum }); });
   return bad ? null : pays.sort((a, b) => a.date.localeCompare(b.date));
 }
 function openCalc395Sheet() {
@@ -25538,7 +25593,7 @@ function openCalc395Sheet() {
     <div class="form-actions"><button type="button" class="button primary" id="c395-go" onclick="runCalc395()">${icon('calculator')}Рассчитать</button></div><div id="c395-out" role="status"></div>`, sheetIsOpen() ? true : undefined);
 }
 function runCalc395() {
-  const sum = clcNum('c395-sum'), from = fv('c395-from'), to = fv('c395-to'), out = document.getElementById('c395-out'), no = t => { out.innerHTML = `<p class="small muted">${t}</p>`; };
+  const sum = clcMoney('c395-sum'), from = fv('c395-from'), to = fv('c395-to'), out = document.getElementById('c395-out'), no = t => { out.innerHTML = `<p class="small muted">${t}</p>`; };
   CALC_LAST.r395 = null;
   if (!(sum > 0) || !from || !to) return no('Укажите сумму долга и обе даты');
   if (to < from) return no('Дата «по» раньше даты «с» — поменяйте даты местами');
@@ -25565,13 +25620,13 @@ function openCalcPenaltySheet(mode) {
     <div class="form-actions"><button type="button" class="button primary" id="cp-go" onclick="runCalcPenalty()">${icon('calculator')}Рассчитать</button></div><div id="cp-out" role="status"></div>`, sheetIsOpen() ? true : undefined);
 }
 function runCalcPenalty() {
-  const sum = clcNum('cp-sum'), pct = clcNum('cp-pct'), from = fv('cp-from'), to = fv('cp-to'), out = document.getElementById('cp-out'), zpp = !!((document.getElementById('cp-in') || {}).dataset || {}).zpp, cap = clcNum('cp-cap') || (zpp ? sum : 0); CALC_LAST.pen = null;
+  const sum = clcMoney('cp-sum'), pct = clcNum('cp-pct'), from = fv('cp-from'), to = fv('cp-to'), out = document.getElementById('cp-out'), zpp = !!((document.getElementById('cp-in') || {}).dataset || {}).zpp, cap = clcMoney('cp-cap') || (zpp ? sum : 0); CALC_LAST.pen = null;
   if (!(sum > 0) || !(pct > 0) || !from || !to) { out.innerHTML = '<p class="small muted">Укажите сумму, процент и обе даты</p>'; return; }
   if (to < from) { out.innerHTML = '<p class="small muted">Дата «по» раньше даты «с» — поменяйте даты местами</p>'; return; }
-  if (String(fv('cp-cap') || '').trim() && !(clcNum('cp-cap') > 0)) { out.innerHTML = '<p class="small muted">«Не более» — число больше нуля или пусто</p>'; return; }
+  if (String(fv('cp-cap') || '').trim() && !(clcMoney('cp-cap') > 0)) { out.innerHTML = '<p class="small muted">«Не более» — число больше нуля или пусто</p>'; return; }
   const r = calcPenalty(sum, from, to, pct, cap); CALC_LAST.pen = r; CALC_LAST.penIn = { sum, from, to, pct, cap };
   const text = `${calcRubText(sum)} ₽ × ${String(pct).replace('.', ',')} % × ${r.days} дн. = ${calcRubText(r.total)} ₽${r.capped ? ' (ограничено)' : ''}`;
-  out.innerHTML = `<div class="info-box calc-result"><b class="calc-big" id="cp-total">${esc(calcRubText(r.total))} ₽</b><span class="small">${esc(text)}</span>${r.capped ? `<span class="small muted">${zpp && !clcNum('cp-cap') ? 'ограничено ценой — по договору уплачено другое, впишите в «Не более»' : 'ограничено суммой «не более»'}</span>` : ''}</div>
+  out.innerHTML = `<div class="info-box calc-result"><b class="calc-big" id="cp-total">${esc(calcRubText(r.total))} ₽</b><span class="small">${esc(text)}</span>${r.capped ? `<span class="small muted">${zpp && !clcMoney('cp-cap') ? 'ограничено ценой — по договору уплачено другое, впишите в «Не более»' : 'ограничено суммой «не более»'}</span>` : ''}</div>
     <div class="form-actions"><button type="button" class="button" onclick="calcCopy(${esc(JSON.stringify(text))}, 'Расчёт скопирован')">${icon('files')}Скопировать расчёт</button>${typeof calcDocButtons === 'function' ? calcDocButtons('pen') : ''}</div>`;
 }
 function openCalcIndexSheet() {
@@ -25580,7 +25635,7 @@ function openCalcIndexSheet() {
     <div class="form-actions"><button type="button" class="button primary" id="ci-go" onclick="runCalcIndex()">${icon('calculator')}Рассчитать</button><button type="button" class="button" onclick="openCpiSheet()">${icon('settings')}ИПЦ</button></div><div id="ci-out" role="status"></div>`, sheetIsOpen() ? true : undefined);
 }
 function runCalcIndex() {
-  const sum = clcNum('ci-sum'), from = fv('ci-from'), to = fv('ci-to'), out = document.getElementById('ci-out'); CALC_LAST.idx = null;
+  const sum = clcMoney('ci-sum'), from = fv('ci-from'), to = fv('ci-to'), out = document.getElementById('ci-out'); CALC_LAST.idx = null;
   if (!(sum > 0) || !from || !to) { out.innerHTML = '<p class="small muted">Укажите сумму и обе даты</p>'; return; }
   if (to < from) { out.innerHTML = '<p class="small muted">Дата «по» раньше даты «с» — поменяйте даты местами</p>'; return; }
   const r = calcIndex(sum, from, to); CALC_LAST.idx = r; CALC_LAST.idxIn = { sum, from, to };
@@ -25825,7 +25880,7 @@ async function inboxDirect(x, r, c) {
       INBOX_UNDO = { store: 'caseEvents', id: ev.id, item: x, text: 'Заметка записана в ленту дела ' + c.number };
     }
   } catch (e) { logErr('inbox:apply', e); toast('Не удалось записать: ' + ((e && e.message) || 'ошибка записи'), true); return false; }
-  if (x.cal && typeof calImpLinked === 'function') calImpLinked(x.cal.key, INBOX_UNDO.store, INBOX_UNDO.store === 'deadline' ? INBOX_UNDO.caseId : INBOX_UNDO.id);
+  if (x.cal && typeof calImpLinked === 'function') calImpLinked(x.cal.key, INBOX_UNDO.store, INBOX_UNDO.store === 'deadline' ? INBOX_UNDO.caseId : INBOX_UNDO.id, INBOX_UNDO.store === 'deadline' ? INBOX_UNDO.id : '');
   if (x.id) inboxRemove(x.id); else { const t = inboxEl('ib-text'); if (t) t.value = ''; }
   await refreshCasesCache(); toast(INBOX_UNDO.text); return true;
 }
@@ -27338,7 +27393,9 @@ function tplDeclSurname(w, g, ci) {
   if (/(ых|их|ко|о|е|э|и|у|ю)$/.test(l) || /\./.test(l)) return w;
   if (g === 'm') {
     if (/(ов|ев|ёв|ин|ын)$/.test(l)) return tplEnd(w, 0, ['а', 'у', 'а', 'ым', 'е'], ci);
-    if (/(ский|цкий|ний)$/.test(l)) return tplEnd(w, 2, ['ого', 'ому', 'ого', 'им', 'ом'], ci);
+    if (/^[^аеёиоуыэюя]*ой$/.test(l)) return tplEnd(w, 1, ['я', 'ю', 'я', 'ем', 'е'], ci);
+    if (/[аеёиоуыэюя].*[гкх]ий$/.test(l)) return tplEnd(w, 2, ['ого', 'ому', 'ого', 'им', 'ом'], ci);
+    if (/[аеёиоуыэюя].*[нжшщч]ий$/.test(l)) return tplEnd(w, 2, ['его', 'ему', 'его', 'им', 'ем'], ci);
     if (/(ый|ой)$/.test(l)) return tplEnd(w, 2, ['ого', 'ому', 'ого', 'ым', 'ом'], ci);
     if (/а$/.test(l)) return /[гкхжшчщ]а$/.test(l) ? tplEnd(w, 1, ['и', 'е', 'у', 'ой', 'е'], ci) : tplEnd(w, 1, ['ы', 'е', 'у', 'ой', 'е'], ci);
     if (/я$/.test(l)) return tplEnd(w, 1, ['и', 'е', 'ю', 'ей', 'е'], ci);
@@ -27472,6 +27529,7 @@ const TPL_LABELS = {
   'EmailДоверителя': 'электронная почта доверителя', 'Паспорт': 'паспорт доверителя: серия и номер', 'ПаспортВыдан': 'кем и когда выдан паспорт',
   'ОрдерПодпись': 'ордер на текущую инстанцию: № и дата', 'НомерДела': 'номер дела', 'НомерВСуде': 'номер дела в суде', 'УИД': 'УИД дела', 'ВидДела': 'вид дела', 'Категория': 'категория дела', 'СтатусДела': 'статус дела', 'Предмет': 'предмет спора',
   'Суд': 'суд', 'АдресСуда': 'адрес суда', 'ТелефонСуда': 'телефон суда', 'Судья': 'судья', 'СудАпелляции': 'суд апелляционной инстанции', 'АдресСудаАпелляции': 'адрес суда апелляционной инстанции',
+  'ТекущийСуд': 'суд, где дело сейчас', 'АдресТекущегоСуда': 'адрес суда, где дело сейчас', 'НомерВТекущемСуде': 'номер дела в суде, где оно сейчас', 'ТекущийСудья': 'судья в суде, где дело сейчас', 'ОрдерПодписьПерваяИнстанция': 'ордер на первую инстанцию: № и дата',
   'ДатаРешения': 'дата решения', 'ДатаМотивированногоРешения': 'дата мотивированного решения', 'ДатаАпелляционногоОпределения': 'дата апелляционного определения',
   'ДатаВрученияЗаочногоРешения': 'дата вручения ответчику копии заочного решения', 'ДатаОпределенияОбОтказеВОтмене': 'дата определения об отказе в отмене заочного решения',
   'ДатаКассационногоОпределения': 'дата кассационного определения', 'ДатаПостановленияАП': 'дата постановления по делу об АП', 'ДатаВрученияПостановления': 'дата вручения постановления',
@@ -27495,7 +27553,7 @@ const TPL_LABELS = {
 const TPL_ROLE_KEYS = new Set(['ПоложениеДоверителя', 'ПоложениеУчастника', 'РольДоверителя', 'РольОппонента']);
 const TPL_NAME_KEYS = new Set(['Доверитель', 'Участник', 'Оппонент', 'ПротивнаяСторона', 'ПолноеНаименованиеОппонента', 'Адвокат', 'Представитель', 'Юрист', 'Пристав', 'Судья', 'ДолжностноеЛицо']);
 const TPL_FIELD_GROUPS = [
-  ['Дело и суд', ['НомерДела', 'НомерВСуде', 'УИД', 'ОрдерПодпись', 'ВидДела', 'Категория', 'Предмет', 'Суд', 'АдресСуда', 'ТелефонСуда', 'Судья', 'СудАпелляции', 'АдресСудаАпелляции', 'ДатаРегистрации', 'ДатаРешения', 'ДатаМотивированногоРешения', 'ДатаВрученияЗаочногоРешения', 'ДатаОпределенияОбОтказеВОтмене', 'ДатаАпелляционногоОпределения', 'ДатаКассационногоОпределения', 'ПравоохранительныйОрган', 'ДолжностноеЛицо', 'ДатаПостановленияАП', 'ДатаВрученияПостановления', 'НомерИП', 'ОСП', 'Пристав', 'ИсполнительныйДокумент', 'ДатаВозбужденияИП']],
+  ['Дело и суд', ['НомерДела', 'НомерВСуде', 'УИД', 'ОрдерПодпись', 'ВидДела', 'Категория', 'Предмет', 'Суд', 'АдресСуда', 'ТелефонСуда', 'Судья', 'ТекущийСуд', 'АдресТекущегоСуда', 'НомерВТекущемСуде', 'ТекущийСудья', 'СудАпелляции', 'АдресСудаАпелляции', 'ДатаРегистрации', 'ДатаРешения', 'ДатаМотивированногоРешения', 'ДатаВрученияЗаочногоРешения', 'ДатаОпределенияОбОтказеВОтмене', 'ДатаАпелляционногоОпределения', 'ДатаКассационногоОпределения', 'ПравоохранительныйОрган', 'ДолжностноеЛицо', 'ДатаПостановленияАП', 'ДатаВрученияПостановления', 'НомерИП', 'ОСП', 'Пристав', 'ИсполнительныйДокумент', 'ДатаВозбужденияИП']],
   ['Доверитель', ['Доверитель', 'ДоверительКратко', 'ПоложениеДоверителя', 'ТипУчастника', 'ДатаРождения', 'МестоРождения', 'Паспорт', 'ПаспортВыдан', 'АдресДоверителя', 'Индекс', 'АдресДоверителяПолный', 'ИНН', 'ТелефонДоверителя', 'EmailДоверителя']],
   ['Противная сторона', ['Оппонент', 'РольОппонента', 'АдресОппонента', 'ИННОппонента', 'ОГРНОппонента', 'ОГРНИПОппонента', 'КППОппонента', 'ПолноеНаименованиеОппонента', 'РуководительОппонента', 'РеквизитыОппонента']],
   ['Все участники дела', ['ШапкаУчастниковДела', 'ДругиеУчастникиДела', 'РеквизитыДоверителя', 'ОГРНДоверителя', 'ОГРНИПДоверителя', 'КППДоверителя']],
@@ -27520,8 +27578,9 @@ const tplAddrBare = (zip, addr) => { const z = String(zip || '').trim(), a = Str
 const tplAddrJoin = (zip, addr) => { const z = String(zip || '').trim(), a = String(addr || '').trim(); return a ? (z && !a.startsWith(z) ? z + ', ' + a : a) : ''; };
 const tplIsIp = ogrn => String(ogrn || '').replace(/\D/g, '').length === 15;
 function tplPartyIds(x) { const id = [x.inn ? 'ИНН ' + x.inn : '', x.ogrn ? (tplIsIp(x.ogrn) ? 'ОГРНИП ' : 'ОГРН ') + x.ogrn : '', x.kpp ? 'КПП ' + x.kpp : ''].filter(Boolean); return (id.length ? id : x.passport ? ['паспорт ' + x.passport] : []).join(', '); }
+function tplOppRoleOf(c) { const r = (typeof CASE_OPP_ROLES === 'object' && c && CASE_OPP_ROLES[c.clientRole]) || []; return r.length === 1 ? r[0] : ''; }
 function tplPartiesModel(c, cl, clients) {
-  const out = [], opp0 = typeof CASE_OPP_ROLES === 'object' && CASE_OPP_ROLES[c.clientRole] ? CASE_OPP_ROLES[c.clientRole][0] : '';
+  const out = [], opp0 = tplOppRoleOf(c);
   const add = (name, role, r, mine) => out.push({ name, role: role || '', mine: !!mine, full: tplOrgName(r.fullName || name), addr: tplAddrJoin(r.zip, r.addr), zip: r.zip || '', rawAddr: r.addr || '', inn: r.inn || '', ogrn: r.ogrn || '', kpp: r.kpp || '', head: r.head || '',
     birth: mine && !tplIsOrg(name) ? [r.birthDate ? 'дата рождения: ' + tplDate(r.birthDate) : '', r.birthPlace ? 'место рождения: ' + r.birthPlace : ''].filter(Boolean).join(', ') : '', passport: mine && !tplIsOrg(name) ? r.passport || '' : '' });
   const client = String(c.client || '').trim(); if (client) add(client, tplRoleNorm(c.clientRole) || tplRoleNorm(cl && cl.role), cl || {}, true);
@@ -27549,7 +27608,7 @@ function tplFieldsModel(d) {
   const client = String(c.client || cl.name || '').trim(), g = tplGenderOf(client);
   const norms = TPL_NORMS[TPL_KIND_CODE[c.kind] || ''] || {};
   const pos = tplRoleNorm(c.clientRole) || tplRoleNorm(cl.role);
-  const oppRole0 = tplRoleNorm(opp.role), oppRole = (/^противная сторона$/i.test(oppRole0) ? '' : oppRole0) || (typeof CASE_OPP_ROLES !== 'undefined' && CASE_OPP_ROLES[c.clientRole] ? CASE_OPP_ROLES[c.clientRole][0] : '') || oppRole0;
+  const oppRole0 = tplRoleNorm(opp.role), oppRole = (/^противная сторона$/i.test(oppRole0) ? '' : oppRole0) || tplOppRoleOf(c) || oppRole0;
   const exps = live(d.exps).filter(e => e.recoverable !== false && !e.recovered).sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')));
   const expTotal = exps.reduce((a, e) => a + (Number(e.amount) || 0), 0);
   const fin = live(d.fin), cls = typeof caseClientList === 'function' ? caseClientList(c) : [], bills = cls.length > 1 ? fin.filter(f => (f.clientId && cl.id ? f.clientId === cl.id : !!f.client && partySame(f.client, client))) : fin.filter(f => !(f.clientId && cl.id && f.clientId !== cl.id));
@@ -27569,6 +27628,8 @@ function tplFieldsModel(d) {
   const parties = tplPartiesModel(c, cl, d.clients), others = parties.filter(x => !x.mine), partyText = l => l.map(x => tplPartyLines(x).join('\n')).join('\n');
   const reqLine = x => [x.full, x.addr ? 'адрес: ' + x.addr : '', tplPartyIds(x)].filter(Boolean).join(', ');
   const apCourt = c.apCourt || c.courtApp || '';
+  const up = typeof caseStageUpper === 'function' && caseStageUpper(c), slot = up ? caseHeadSlot(c) : 'first';
+  const nowCourt = !up ? c.court || '' : slot === 'vs' ? 'Верховный Суд Российской Федерации' : slot === 'nz' ? 'Президиум Верховного Суда Российской Федерации' : hearingCourtOf({}, c) || (slot === 'appeal' && c.kind === 'КоАП' ? c.koapAppealTo || '' : '');
   const addrOf = (name, snap) => typeof courtAddrOf === 'function' ? courtAddrOf(name, snap) : (snap || '');
   const info = typeof courtInfoGet === 'function' && c.court ? (courtInfoGet(c.court) || {}) : {};
   const ipDoc = [c.ipDocType, c.ipDocNo, c.ipDocDate ? 'от ' + tplDate(c.ipDocDate) : '', c.ipDocIssuer ? 'выдан: ' + c.ipDocIssuer : ''].filter(Boolean).join(' ');
@@ -27581,6 +27642,7 @@ function tplFieldsModel(d) {
     'НомерДела': c.number || '', 'НомерВСуде': c.courtNo || '', 'УИД': c.caseUid || '', 'ВидДела': c.kind || '', 'Категория': c.category || '', 'СтатусДела': c.status || '', 'Предмет': c.subject || '',
     'Суд': c.court || '', 'АдресСуда': c.court ? addrOf(c.court, c.courtAddress) : (c.courtAddress || ''), 'ТелефонСуда': info.phone || '', 'Судья': c.judge || '',
     'СудАпелляции': apCourt, 'АдресСудаАпелляции': apCourt ? addrOf(apCourt, c.courtAddressApp) : (c.courtAddressApp || ''),
+    'ТекущийСуд': nowCourt, 'НомерВТекущемСуде': up ? caseHeadNoModel(c).no : c.courtNo || '', 'ТекущийСудья': up ? caseHeadJudge(c, null) : c.judge || '',
     'ДатаРешения': tplDate(c.i1DecisionDate), 'ДатаМотивированногоРешения': tplDate(c.i1DecisionFullDate), 'ДатаАпелляционногоОпределения': tplDate(c.apDecisionDate),
     'ДатаВрученияЗаочногоРешения': (c.i1Zaoch || c.i1Mode === 'Заочное решение') && TPL_KIND_CODE[c.kind] === 'ГПК' ? tplDate(c.i1ZaochServed) : '',
     'ДатаОпределенияОбОтказеВОтмене': (c.i1Zaoch || c.i1Mode === 'Заочное решение') && TPL_KIND_CODE[c.kind] === 'ГПК' && c.i1ZaochResult === 'Отказано в отмене' ? tplDate(c.i1ZaochRuling) : '',
@@ -27594,6 +27656,7 @@ function tplFieldsModel(d) {
     'ШапкаУчастниковДела': partyText(parties), 'ДругиеУчастникиДела': partyText(others), 'НормаИсполнительногоЛиста': norms.writ || '',
     'СоглашениеНомер': c.agreementNo || '', 'СоглашениеДата': tplDate(c.agreementDate),
     'ОрдерПодпись': typeof orderSignText === 'function' && c.id ? orderSignText(c, d.orders, d.poa, today) : '',
+    'ОрдерПодписьПерваяИнстанция': typeof orderSignText === 'function' && c.id ? orderSignText(c, d.orders, d.poa, today, up ? 'first' : '') : '',
     'СуммаИска': money(c.amount), 'СуммаИскаПрописью': words(c.amount), 'Госпошлина': money(c.stateFee),
     'СудебныеРасходы': money(expTotal), 'СудебныеРасходыПрописью': words(expTotal), 'СуммаУслуг': money(services), 'СуммаУслугПрописью': words(services), 'Вознаграждение': typeof priceFeeText === 'function' ? priceFeeText(bills) : '',
     'Адвокат': prof.name || '', 'АдвокатКратко': tplFioShort(prof.name || ''), 'РегНомерАдвоката': prof.reg || '', 'РеестрАдвокатов': prof.region || '',
@@ -27603,6 +27666,7 @@ function tplFieldsModel(d) {
     'НормаХодатайства': norms.motion || '', 'НормаОзнакомления': norms.acquaint || '', 'НормаАпелляции': norms.appeal || '', 'НормаРасходов': norms.expenses || '', 'НормаПолномочий': norms.powers || '',
     'НормаКопииРешения': tplMotivNorms(c).copy, 'НормаСоставленияМотивированного': tplMotivNorms(c).make, 'ВидОбращения': tplMotivNorms(c).word,
   };
+  P['АдресТекущегоСуда'] = !up ? P['АдресСуда'] : nowCourt ? addrOf(nowCourt, slot === 'appeal' ? c.courtAddressApp : slot === 'cass' ? c.courtAddressCass : '') : '';
   if (cl.nameGen) { P['Доверитель:род'] = cl.nameGen; P['Участник:род'] = cl.nameGen; }
   const partyBlock = (l, label) => { if (!l.length) return tplMissBlock(label); const miss = []; return { html: l.map(x => '<p class="tpl-head">' + tplPartyLines(x).map(s => esc(s).replace(/\[УКАЗАТЬ:[^\]]*\]/g, q => { miss.push('адрес — ' + x.name); return '<span class="tpl-miss">' + q + '</span>'; })).join('<br>') + '</p>').join(''), miss }; };
   const T = {
@@ -27674,7 +27738,8 @@ function tplLookup(M, raw) {
   let v = String(M.P[key] == null ? '' : M.P[key]).trim();
   if (v && kase) {
     if ((key + ':' + kase) in M.P) v = String(M.P[key + ':' + kase]);
-    else if (TPL_ROLE_KEYS.has(key)) v = tplRoleCase(v, kase, M.g);
+    else if (TPL_ROLE_KEYS.has(key)) v = tplRoleCase(v, kase, key === 'РольОппонента' ? tplGenderOf(M.P['Оппонент']) : M.g);
+    else if (/Кратко$/.test(key) && kase !== 'им') { const full = key.replace(/Кратко$/, ''); v = tplFioShort((full + ':' + kase) in M.P ? String(M.P[full + ':' + kase]) : tplDeclineFIO(M.P[full] || v, kase)); }
     else if (TPL_NAME_KEYS.has(key) && kase !== 'им') v = tplDeclineFIO(v, kase);
   }
   if (v) for (const [n, arg] of filters) v = tplApplyFilter(v, n, arg, M.today || (M.P['Дата'] ? tplIsoOf(M.P['Дата']) : ''));
@@ -27712,6 +27777,7 @@ function tplExpand(body, M) {
       if (list) list.forEach((it, i) => {
         const get = key => { const kk = String(key).trim().toLowerCase(); if (kk === '№') return { v: String(i + 1) }; return kk in it ? { v: String(it[kk]) } : null; };
         let t = tpl, g2 = 0; while (g2++ < 50) { const mi2 = innerIf.exec(t); if (!mi2) break; const q = TPL_IF_RE.exec(mi2[0]); t = t.slice(0, mi2.index) + (tplCond(q[1], M, get) ? q[2] : (q[3] || '')) + t.slice(mi2.index + mi2[0].length); }
+        t = t.split('\n').filter(l => !(/^\s*\?/.test(l) && [...l.matchAll(/\{\{\s*([а-яё_№]+)\s*(\|[^{}]*)?\}\}/gi)].some(x => { const kk = x[1].toLowerCase(); return !x[2] && kk in it && !String(it[kk] == null ? '' : it[kk]).trim(); }))).join('\n');
         out += t.replace(/\{\{\s*([а-яё_№]+)\s*(?:\|([^{}]*))?\s*\}\}/gi, (all, k, def) => { const kk = k.toLowerCase(); if (kk === '№') return String(i + 1); if (!(kk in it)) return all; const v = String(it[kk]).replace(/\{/g, '\uE000').replace(/\}/g, '\uE001'); return v || (def !== undefined ? def.trim() : TPL_ITEM_MUST.includes(kk) ? '[УКАЗАТЬ: ' + kk + ']' : ''); }) + sep; });
       else out = me[0].replace(/\{\{#каждый\s+[^{}]+\}\}|\{\{\/каждый\}\}/gi, '');
       s = s.slice(0, me.index) + (list ? out.replace(/\n$/, '') : out) + s.slice(me.index + me[0].length); continue;
@@ -27806,6 +27872,8 @@ const TPL_HEAD_COURT = ['> В {{Суд}}', '?> {{АдресСуда}}', '', '?> 
 const TPL_HEAD_PARTS = ['> В {{Суд}}', '?> {{АдресСуда}}', '', '?> Дело № {{НомерВСуде}}', '?> Судья {{Судья}}', '', '{{ШапкаУчастниковДела}}', '',
   '?> Представитель — адвокат {{Адвокат}}', '?> рег. № {{РегНомерАдвоката}} в реестре адвокатов {{РеестрАдвокатов}}', '?> адрес: {{АдресАдвоката}}', '?> тел. {{ТелефонАдвоката}}'].join('\n');
 const TPL_SIGN_REP = ['Представитель {{ПоложениеДоверителя:род|доверителя}}', 'по {{ОрдерПодпись|[УКАЗАТЬ: доверенности от … № … или ордеру № … от …]}}', 'адвокат ______________ {{АдвокатКратко}}', '{{Дата}}'].join('\n');
+const TPL_HEAD_NOW = TPL_HEAD_COURT.replace('{{Суд}}', '{{ТекущийСуд}}').replace('{{АдресСуда}}', '{{АдресТекущегоСуда}}').replace('{{НомерВСуде}}', '{{НомерВТекущемСуде}}').replace('{{Судья}}', '{{ТекущийСудья}}');
+const TPL_SIGN_FIRST = TPL_SIGN_REP.replace('{{ОрдерПодпись|', '{{ОрдерПодписьПерваяИнстанция|');
 const TPL_BUILTIN = [
   { key: 'pretension', title: 'Претензия', sub: 'контрагенту — до обращения в суд', kinds: ['case', 'client', 'lead'], cat: 'Переписка', to: 'opp',
     hint: 'Срок ответа на претензию по спорам, подсудным арбитражному суду, — тридцать календарных дней со дня направления претензии, если иные срок и (или) порядок не установлены законом или договором (ч. 5 ст. 4 АПК РФ). Для других споров срок и обязательность претензии — по закону или договору.',
@@ -27821,31 +27889,31 @@ const TPL_BUILTIN = [
       'Приложение: [УКАЗАТЬ: копии документов, подтверждающих требования].', '',
       '{{Доверитель}}', '______________ / {{ДоверительКратко}} /', '?Представитель — адвокат {{АдвокатКратко}}'].join('\n') },
   { key: 'motion', title: 'Ходатайство', sub: 'в суд по делу', kinds: ['case', 'lead'], cat: 'Процессуальный документ', to: 'court',
-    body: [TPL_HEAD_COURT, '', '# ХОДАТАЙСТВО', '## [УКАЗАТЬ: о чём — например, «об отложении судебного заседания»]', '',
-      'В производстве суда находится дело № {{НомерВСуде}}, в котором {{Доверитель}} участвует в качестве {{ПоложениеДоверителя:род}}.', '',
+    body: [TPL_HEAD_NOW, '', '# ХОДАТАЙСТВО', '## [УКАЗАТЬ: о чём — например, «об отложении судебного заседания»]', '',
+      'В производстве суда находится дело № {{НомерВТекущемСуде}}, в котором {{Доверитель}} участвует в качестве {{ПоложениеДоверителя:род}}.', '',
       '[УКАЗАТЬ: обстоятельства и причины ходатайства].', '',
       'Руководствуясь {{НормаХодатайства}},', '', 'ПРОШУ:', '', '[УКАЗАТЬ: просьба к суду].', '',
       'Приложение: [УКАЗАТЬ: перечень документов или «без приложений»].', '', TPL_SIGN_REP].join('\n') },
   { key: 'acquaint', title: 'Заявление об ознакомлении с материалами дела', sub: 'в суд по делу', kinds: ['case'], cat: 'Процессуальный документ', to: 'court',
-    body: [TPL_HEAD_COURT, '', '# ЗАЯВЛЕНИЕ', '## об ознакомлении с материалами дела', '',
-      'В производстве суда находится дело № {{НомерВСуде}}, в котором {{Доверитель}} участвует в качестве {{ПоложениеДоверителя:род}}.', '',
+    body: [TPL_HEAD_NOW, '', '# ЗАЯВЛЕНИЕ', '## об ознакомлении с материалами дела', '',
+      'В производстве суда находится дело № {{НомерВТекущемСуде}}, в котором {{Доверитель}} участвует в качестве {{ПоложениеДоверителя:род}}.', '',
       'Руководствуясь {{НормаОзнакомления}},', '', 'ПРОШУ:', '',
-      'ознакомить представителя {{ПоложениеДоверителя:род|доверителя}} — адвоката {{АдвокатКратко}} с материалами дела № {{НомерВСуде}} в полном объёме, с правом снятия копий, в том числе с помощью технических средств.', '',
+      'ознакомить представителя {{ПоложениеДоверителя:род|доверителя}} — адвоката {{АдвокатКратко:род}} с материалами дела № {{НомерВТекущемСуде}} в полном объёме, с правом снятия копий, в том числе с помощью технических средств.', '',
       '?О дате и времени ознакомления прошу сообщить по телефону {{ТелефонАдвоката}}.', '', TPL_SIGN_REP].join('\n') },
   { key: 'motivcopy', title: 'Заявление (ходатайство) о выдаче копии мотивированного решения', sub: 'в суд по делу, после изготовления решения', kinds: ['case'], cat: 'Процессуальный документ', to: 'court',
     hint: 'По формам КонсультантПлюс (сентябрь — ноябрь 2026): суд общей юрисдикции — ч. 1 ст. 35, ст. 214 ГПК РФ (копия — не позднее 5 дней после принятия или составления решения); арбитражный суд — ходатайство, ч. 1 ст. 177 АПК РФ (копия на бумаге — в 5 дней со дня поступления ходатайства; утверждённой формы нет); КАС — ст. 182 КАС РФ. У мирового судьи и в упрощённом производстве мотивированное решение составляется по заявлению — шаблон «Заявление о составлении мотивированного решения».',
     body: [TPL_HEAD_COURT, '', '# {{ВидОбращения|ЗАЯВЛЕНИЕ}}', '## о выдаче копии мотивированного решения суда', '',
       '{{ДатаРешения}} судом принято решение по делу № {{НомерВСуде}}, в котором {{Доверитель}} участвует в качестве {{ПоложениеДоверителя:род}}. До настоящего времени копия мотивированного решения не получена.', '',
       'На основании изложенного и в соответствии с {{НормаКопииРешения}}', '', 'ПРОШУ:', '',
-      'выдать представителю {{ПоложениеДоверителя:род|доверителя}} — адвокату {{АдвокатКратко}} копию мотивированного решения суда от {{ДатаРешения}} по делу № {{НомерВСуде}} [УКАЗАТЬ: под расписку или почтовым отправлением по адресу; в арбитражном суде — на бумажном носителе].', '',
-      'Приложение: [УКАЗАТЬ: ордер или доверенность представителя].', '', TPL_SIGN_REP].join('\n') },
+      'выдать представителю {{ПоложениеДоверителя:род|доверителя}} — адвокату {{АдвокатКратко:дат}} копию мотивированного решения суда от {{ДатаРешения}} по делу № {{НомерВСуде}} [УКАЗАТЬ: под расписку или почтовым отправлением по адресу; в арбитражном суде — на бумажном носителе].', '',
+      'Приложение: [УКАЗАТЬ: ордер или доверенность представителя].', '', TPL_SIGN_FIRST].join('\n') },
   { key: 'motivmake', title: 'Заявление о составлении мотивированного решения', sub: 'мировой судья, упрощённое производство', kinds: ['case'], cat: 'Процессуальный документ', to: 'court',
     hint: 'По формам КонсультантПлюс (сентябрь 2026): мировой судья — ч. 4 ст. 199 ГПК РФ (заявление — 3 дня со дня объявления резолютивной части, если участвовали в заседании, 15 дней — если нет; решение — в 10 дней); упрощённое производство в суде общей юрисдикции — ст. 35, ч. 2–4 ст. 232.4 ГПК РФ (заявление — 5 дней со дня подписания резолютивной части, решение — в 10 дней); в арбитражном суде — ст. 41, ч. 2 ст. 229 АПК РФ (заявление — 5 дней со дня размещения решения, решение — в 5 дней). Срок смотрите в сроках дела.',
     body: [TPL_HEAD_COURT, '', '# ЗАЯВЛЕНИЕ', '## о составлении мотивированного решения суда', '',
       '{{ДатаРешения}} по делу № {{НомерВСуде}}, в котором {{Доверитель}} участвует в качестве {{ПоложениеДоверителя:род}}, судом принята резолютивная часть решения [УКАЗАТЬ: если дело рассмотрено в порядке упрощённого производства — так и написать].', '',
       'На основании изложенного и руководствуясь {{НормаСоставленияМотивированного|[УКАЗАТЬ: ч. 4 ст. 199 ГПК РФ — мировой судья; ст. 35, ч. 2–4 ст. 232.4 ГПК РФ или ст. 41, ч. 2 ст. 229 АПК РФ — упрощённое производство]}},', '', 'ПРОШУ:', '',
       'составить мотивированное решение суда по делу № {{НомерВСуде}}. Копию решения прошу [УКАЗАТЬ: выдать представителю на руки или направить почтовым отправлением по адресу].', '',
-      'Приложение: [УКАЗАТЬ: ордер или доверенность представителя].', '', TPL_SIGN_REP].join('\n') },
+      'Приложение: [УКАЗАТЬ: ордер или доверенность представителя].', '', TPL_SIGN_FIRST].join('\n') },
   { key: 'zaochcancel', title: 'Заявление об отмене заочного решения', sub: 'ответчика — в суд, принявший решение', kinds: ['case'], cat: 'Процессуальный документ', to: 'court',
     hint: 'Только гражданские дела: в АПК и КАС заочного решения нет. Подаёт ответчик в суд, принявший заочное решение, в течение 7 дней со дня вручения ему копии решения (ч. 1 ст. 237 ГПК РФ); срок — в сроках дела от даты «Копия вручена ответчику». Содержание — ст. 238 ГПК РФ, копии — по числу лиц, участвующих в деле (ч. 2 ст. 238). Решение отменяется, если неявка — по уважительной причине, о которой нельзя было своевременно сообщить суду, и есть обстоятельства и доказательства, которые могут повлиять на решение (ст. 242). Госпошлина — 1 500 руб. (пп. 12 п. 1 ст. 333.19 НК РФ). Сверено с consultant.ru 27.11.2026 (ГПК и НК — ред. от 04.08.2026).',
     body: [TPL_HEAD_COURT, '', '# ЗАЯВЛЕНИЕ', '## об отмене заочного решения суда', '',
@@ -27856,8 +27924,8 @@ const TPL_BUILTIN = [
       'На основании изложенного, руководствуясь ст. 237, 238, 241, 242 ГПК РФ,', '', 'ПРОШУ:', '',
       'отменить заочное решение суда от {{ДатаРешения}} по делу № {{НомерВСуде}} и возобновить рассмотрение дела по существу.', '',
       'Приложение:', '1. Документ, подтверждающий уплату государственной пошлины.', '2. Доказательства уважительности причин неявки: [УКАЗАТЬ].', '3. Доказательства обстоятельств, которые могут повлиять на содержание решения: [УКАЗАТЬ].',
-      '4. Копии заявления по числу лиц, участвующих в деле.', '5. Документ, подтверждающий полномочия представителя.', '', TPL_SIGN_REP].join('\n') },
-  { key: 'appeal', title: 'Апелляционная жалоба', sub: 'на решение суда первой инстанции', kinds: ['case'], cat: 'Процессуальный документ', to: 'court',
+      '4. Копии заявления по числу лиц, участвующих в деле.', '5. Документ, подтверждающий полномочия представителя.', '', TPL_SIGN_FIRST].join('\n') },
+  { key: 'appeal', title: 'Апелляционная жалоба', sub: 'на решение суда первой инстанции', kinds: ['case'], notFor: ['Уголовное', 'КоАП'], cat: 'Процессуальный документ', to: 'court',
     hint: 'Жалоба подаётся через суд, принявший решение. Срок обжалования смотрите в сроках дела; требования к содержанию и приложениям — ст. 322 ГПК РФ, ст. 260 АПК РФ, ст. 299 КАС РФ.',
     body: ['> В {{СудАпелляции}}', '?> {{АдресСудаАпелляции}}', '> через {{Суд}}', '?> {{АдресСуда}}', '', '?> Дело № {{НомерВСуде}}', '',
       '> Апеллянт ({{ПоложениеДоверителя:им|лицо, участвующее в деле}}): {{Доверитель}}', '?> адрес: {{АдресДоверителяПолный}}', '?> ИНН {{ИНН}}', '?> ОГРН {{ОГРНДоверителя}}', '?> тел. {{ТелефонДоверителя}}', '',
@@ -27880,7 +27948,7 @@ const TPL_BUILTIN = [
       '?Всего судебных расходов: {{СудебныеРасходы}} ({{СудебныеРасходыПрописью}}).', '',
       'Руководствуясь {{НормаРасходов}},', '', 'ПРОШУ:', '',
       'взыскать с {{Оппонент:род}} в пользу {{Доверитель:род}} судебные расходы в размере {{СудебныеРасходы}}.', '',
-      'Приложение: документы, подтверждающие несение расходов, — [УКАЗАТЬ: перечень].', '', TPL_SIGN_REP].join('\n') },
+      'Приложение: документы, подтверждающие несение расходов, — [УКАЗАТЬ: перечень].', '', TPL_SIGN_FIRST].join('\n') },
   { key: 'writ', title: 'Заявление (ходатайство) о выдаче исполнительного листа', sub: 'взыскателя — после вступления решения в силу', kinds: ['case'], notFor: ['Уголовное', 'КоАП'], cat: 'Процессуальный документ', to: 'court',
     hint: 'Подаёт взыскатель в суд первой инстанции, в том числе когда решение изменил или принял вышестоящий суд (ч. 2 ст. 319 АПК РФ, ч. 1 ст. 353 КАС РФ). Лист выдаётся после вступления акта в законную силу, кроме немедленного исполнения: выданный раньше по ГПК РФ ничтожен (ч. 4 ст. 428 ГПК РФ). По КАС РФ в заявлении о взыскании денег обязательны сведения о должнике и взыскателе: для организации — наименование, адрес по ЕГРЮЛ, ИНН; для гражданина — дата и место рождения, место жительства и один из идентификаторов; чего вы не знаете о гражданине — просите суд истребовать (ч. 3.2 и 3.3 ст. 353 КАС РФ).',
     body: [TPL_HEAD_PARTS, '', '# {{ВидОбращения|ЗАЯВЛЕНИЕ}}', '## о выдаче исполнительного листа', '',
@@ -27889,9 +27957,9 @@ const TPL_BUILTIN = [
       'Судебный акт вступил в законную силу [УКАЗАТЬ: дата вступления в законную силу].', '',
       'На основании изложенного, руководствуясь {{НормаИсполнительногоЛиста}},', '', 'ПРОШУ:', '',
       '1. Выдать исполнительный лист по делу № {{НомерВСуде}} на [УКАЗАТЬ: взыскание суммы или иное исполнение — как в резолютивной части].', '2. [УКАЗАТЬ: направить исполнительный лист для исполнения в отделение судебных приставов или выдать представителю — либо удалите строку].', '',
-      'Приложение: [УКАЗАТЬ: документ, подтверждающий полномочия представителя; иные документы].', '', TPL_SIGN_REP].join('\n') },
+      'Приложение: [УКАЗАТЬ: документ, подтверждающий полномочия представителя; иные документы].', '', TPL_SIGN_FIRST].join('\n') },
   { key: 'cover', title: 'Сопроводительное письмо', sub: 'к документам в суд', kinds: ['case'], cat: 'Переписка', to: 'court',
-    body: [TPL_HEAD_COURT, '', '# СОПРОВОДИТЕЛЬНОЕ ПИСЬМО', '', 'По делу № {{НомерВСуде}} направляю следующие документы:', '',
+    body: [TPL_HEAD_NOW, '', '# СОПРОВОДИТЕЛЬНОЕ ПИСЬМО', '', 'По делу № {{НомерВТекущемСуде}} направляю следующие документы:', '',
       '1. [УКАЗАТЬ: документ] — на ___ л. в 1 экз.', '2. [УКАЗАТЬ: документ] — на ___ л. в 1 экз.', '', TPL_SIGN_REP].join('\n') },
   { key: 'act', title: 'Акт об оказании юридической помощи', sub: 'по учёту времени или счетам дела', kinds: ['case', 'client'], cat: 'Финансовый документ', to: '',
     hint: 'Стоимость — по учёту времени и ставке почасового счёта дела, иначе по сумме счетов дела.',
@@ -28060,7 +28128,7 @@ async function openDocTplPicker(kind, id) {
   return { builtins: bi.length, users: users.length };
 }
 const TPL_LAW = [[/^\?> рег\. № \{\{РегНомерАдвоката\}\}.*\n/gm, ''], [' (регистрационный номер {{РегНомерАдвоката}} в реестре адвокатов {{РеестрАдвокатов}})', ''], ['уполномочиваю адвоката {{Адвокат}}', 'уполномочиваю {{Адвокат:вин}}'],
-  ['— адвоката {{АдвокатКратко}}', '— {{Адвокат:род}}'], ['— адвокату {{АдвокатКратко}}', '— {{Адвокат:дат}}'], ['Представитель — адвокат ', 'Представитель — '], [/по \{\{ОрдерПодпись\|[^}]*\}\}/g, 'по доверенности [УКАЗАТЬ: от … № …]'],
+  ['— адвоката {{АдвокатКратко:род}}', '— {{Адвокат:род}}'], ['— адвокату {{АдвокатКратко:дат}}', '— {{Адвокат:дат}}'], ['Представитель — адвокат ', 'Представитель — '], [/по \{\{ОрдерПодпись[^|}]*\|[^}]*\}\}/g, 'по доверенности [УКАЗАТЬ: от … № …]'],
   ['\nадвокат ______________', '\n______________'], ['[УКАЗАТЬ: ордер или доверенность представителя]', '[УКАЗАТЬ: доверенность представителя]'], ['Адвокат {{Адвокат}} и {{Доверитель}}', 'Исполнитель {{Адвокат}} и {{Доверитель}}'], ['о том, что адвокат оказал(а)', 'о том, что исполнитель оказал(а)']];
 function tplBuiltins() {
   if (typeof profAdv !== 'function' || profAdv()) return TPL_BUILTIN;
@@ -28077,7 +28145,7 @@ const TPL_OPEN = new Map(); let TPL_OPEN_N = 0;
 function tplOpenKey(D) { if (!D.key) { D.key = 't' + (++TPL_OPEN_N); TPL_OPEN.set(D.key, D); if (TPL_OPEN.size > 12) TPL_OPEN.delete(TPL_OPEN.keys().next().value); } return D.key; }
 function tplCur() { const el = document.getElementById('tpl-doc') || document.getElementById('dtx-view'), k = el && el.dataset ? el.dataset.tplk : ''; if (k && TPL_OPEN.has(k)) DOCTPL = TPL_OPEN.get(k); return DOCTPL; }
 function tplUserTo(body) {
-  const m = /\{\{\s*(?:(Суд|АдресСуда|СудАпелляции|АдресСудаАпелляции)|Оппонент|ПротивнаяСторона|ПолноеНаименованиеОппонента|АдресОппонента|РеквизитыОппонента)\s*[:|}]/.exec(String(body || '').split('\n').filter(x => x.trim()).slice(0, 6).join('\n'));
+  const m = /\{\{\s*(?:(Суд|АдресСуда|ТекущийСуд|АдресТекущегоСуда|СудАпелляции|АдресСудаАпелляции)|Оппонент|ПротивнаяСторона|ПолноеНаименованиеОппонента|АдресОппонента|РеквизитыОппонента)\s*[:|}]/.exec(String(body || '').split('\n').filter(x => x.trim()).slice(0, 6).join('\n'));
   return !m ? '' : m[1] ? 'court' : 'opp';
 }
 async function tplResolve(ref) {
@@ -28168,7 +28236,8 @@ async function tplToMail() {
   const docId = await tplSaveDoc(true); if (!docId) return null;
   const c = D.ctx.c || {}, opp = D.ctx.opp || {};
   let to = '', toAddr = '', toZip = '';
-  if (D.tpl.to === 'court' && c.court) { to = c.court; toAddr = typeof courtAddrOf === 'function' ? courtAddrOf(c.court, c.courtAddress) : (c.courtAddress || ''); }
+  if (D.tpl.to === 'court' && /\{\{\s*ТекущийСуд\s*[:|}]/.test(String(D.tpl.body || ''))) { to = D.M.P['ТекущийСуд'] || ''; toAddr = to ? D.M.P['АдресТекущегоСуда'] || '' : ''; }
+  else if (D.tpl.to === 'court' && c.court) { to = c.court; toAddr = typeof courtAddrOf === 'function' ? courtAddrOf(c.court, c.courtAddress) : (c.courtAddress || ''); }
   else if (D.tpl.to === 'opp' && opp.name) { to = opp.name; toZip = opp.zip || ''; toAddr = tplAddrBare(toZip, opp.addr || (D.kind === 'case' ? tplNoteAddr(opp.note) : opp.note)); }
   const zm = /^\s*(\d{6})\s*,?\s*(.*)$/.exec(toAddr); if (!toZip && zm) { toZip = zm[1]; toAddr = zm[2]; }
   await openMailForm('', { caseNum: D.kind === 'case' ? (c.number || '') : '', title: D.tpl.title, to, toAddr, toZip, leadId: D.kind === 'lead' ? D.id : '', docId });
@@ -31731,6 +31800,7 @@ ${typeof helpFig === 'function' ? helpFig('chrono') : ''}
 <p><b>Исход дела</b> — поле на вкладке «Соглашение» полной формы дела: «В пользу доверителя», «Частично…», «Не в пользу…», «Мировое соглашение», «Прекращено, без рассмотрения», «Иное». Когда дело завершается (статус «Завершено» в форме или плашка стадии «Завершено»), пустое поле заполняется само — по результатам инстанций и роли доверителя: удовлетворение иска для истца — в его пользу, для ответчика — нет; полная отмена в апелляции или кассации переворачивает исход, «Отменено частично» и «Изменено» — частично, «направлено на новое рассмотрение» — исход не выводится. В журнале дела появляется строка «Исход дела»; поле можно поменять. «Отчёты» → «Дела»: «Результаты завершённых дел» (по полю, а без него — тем же выводом), «Длительность завершённых дел» — в среднем от принятия поручения до завершения, по видам; «Отчёты» → «Обращения»: воронка «обращение → консультация → дело».</p>
 <p id="help-close-left"><b>Что осталось перед завершением дела</b> (с версии 434). Нажмите плашку «Завершено» в карточке дела: до кнопки «Завершить дело» программа покажет списком, что осталось, — долг по счетам, условный гонорар, неизрасходованные деньги доверителя, незакрытые сроки и задачи, заседание без итога, неподписанный акт оказанных услуг, невозвращённые подлинники. Нажмите на строку — откроется запись, «←» вернёт в список. Завершить дело можно и с остатком: это напоминание, а не запрет. Если дело завершают в форме («Изменить» → стадия или статус «Завершено»), то же перечисляется в предупреждении: второе «Сохранить» записывает.</p>
 <p><b>Исход уголовного дела</b>. У уголовного дела в поле «Исход дела» свой список: «Обвинительный приговор», «Оправдательный приговор», «Прекращено по реабилитирующему основанию», «Прекращено по нереабилитирующему основанию», «Иное». В вопросе «Завершить дело?» (плашка стадии «Завершено») и на вкладке «Суд» полной формы есть поле «Основание прекращения»: реабилитирующие — п. 1, 2, 5, 6 ч. 1 ст. 24, п. 1, 4, 5 ч. 1 ст. 27 УПК, отказ обвинителя от обвинения (ч. 2 ст. 133 УПК); нереабилитирующие — давность, смерть, п. 7 ч. 1 ст. 24, амнистия, ст. 25, 25.1, 28, 28.1, 28.2 УПК. Выбранное основание сразу ставит исход «Прекращено по …». Без поля исход выводится сам: по основанию прекращения, затем по результату в суде (оправдательный, обвинительный); если приговор отменён или изменён вышестоящим судом — не выводится. В «Отчётах» оправдание и реабилитирующее прекращение считаются в пользу доверителя, нереабилитирующее — частично, обвинительный приговор — не в пользу.</p>
+<h3 id="help-cases-susp">Приостановление дела</h3>
 <p><b>Приостановление производства</b> (все виды дел). В карточке дела «Ещё» → «Приостановить производство»: дата и основание — список оснований по кодексу вида дела (УПК — ч. 1 ст. 208 и ч. 1 ст. 238; ГПК — ст. 215, 216; АПК — ст. 143, 144; КАС — ст. 190, 191), можно вписать своё; в КоАП общего основания нет — основание вписывается словами. Дело получает статус «Приостановлено» и остаётся в работе (в списке «В работе», сроки и заседания по нему видны как прежде); в карточке строка «Производство приостановлено с … — основание», в «Делах» — фильтр «Приостановлено». «Ещё» → «Возобновить производство» — укажите дату, с которой производство возобновлено; дело вернётся в прежний статус. Статус можно поставить и в форме дела.</p>
 <p id="help-susp-stop"><b>Пока производство приостановлено</b> (с версии 422), сроки по гражданскому и арбитражному делу, которые не истекли ко дню приостановления, стоят с пометкой «не идёт: производство приостановлено»: не считаются просроченными, не выходят на «Сегодня» и не присылают напоминаний. Возобновили производство — отметьте это в деле («Ещё» → «Возобновить производство»), иначе напоминаний о них не будет.</p>
 <p id="help-susp-terms"><b>Сроки после приостановления.</b> По гражданским и арбитражным делам процессуальные сроки, которые не истекли ко дню приостановления, на это время останавливаются и продолжаются со дня возобновления (ст. 110 ГПК РФ, ст. 116 АПК РФ). Когда производство возобновлено — вами или по строке сайта суда, — программа показывает по каждому такому сроку две даты: записанную и продлённую; «Продлить до …» или «Оставить …» выбираете вы. Вопрос стоит и на «Сегодня»: «Производство возобновлено — проверьте сроки». Остаток срока в рабочих днях отсчитывается рабочими днями, остальные — календарными; перенос с выходного — один раз, в самом конце, даже если приостановлений было несколько. По КАС РФ приостанавливается срок рассмотрения дела судом (ст. 94.1), в УПК РФ и КоАП РФ общей нормы для сроков сторон нет — в этих делах программа сроки не сдвигает и говорит об этом.</p>
@@ -31872,9 +31942,10 @@ ${typeof helpFig === 'function' ? helpFig('zaoch') : ''}
 <p id="help-tpl-parts"><b>Реквизиты сторон в документах.</b> В апелляционной жалобе, заявлении о судебных расходах и заявлении об исполнительном листе шапка собирается сама: каждый участник дела — с процессуальным положением, адресом, ИНН, ОГРН и КПП; у доверителя-гражданина — ещё дата и место рождения, а если ИНН нет — паспорт. Сначала истцы, затем ответчики и третьи лица; представители и свидетели не печатаются. Нет адреса — на его месте «[УКАЗАТЬ: адрес]». Дополнить сведения — «Заполнить по ИНН» в карточке дела. В своём шаблоне всё это вставляет одно поле {{ШапкаУчастниковДела}}; {{ДругиеУчастникиДела}} — то же без ваших доверителей. По противной стороне есть и отдельные поля: {{ПолноеНаименованиеОппонента}}, {{КППОппонента}}, {{РуководительОппонента}}, {{РеквизитыОппонента}}.</p>
 <p><b>Папка документов</b> — путь к папке дела на компьютере и ссылка на папку в облаке. Задаётся в форме дела (группа «Папка документов», видна сразу) или кнопкой «Папка документов» в карточке дела — она есть всегда. Папку называете и раскладываете как удобно. В приложении для компьютера: «Выбрать папку» открывает окно Windows, в карточке — список файлов папки (файл открывается программой, назначенной в Windows), «Открыть папку» — проводник, «Создать папку» — если её ещё нет. В браузере путь копируется — вставьте его в адресную строку проводника.</p>
 <p><b>Фото → PDF.</b> Карточка дела → «Фото → PDF»: «Снять страницу» (камера телефона; в приложении для Android — с версии 1.30, прежние открывали галерею) или «Выбрать фото» (несколько сразу); страницы можно повернуть, переставить стрелками и убрать. Лишние края (стол, пальцы, соседний лист) — кнопка ✂ «Обрезать края» у страницы: под ней появляются четыре ползунка «Сверху», «Снизу», «Слева», «Справа» (до 45 % каждый) и снимок, на котором срезаемые края затемнены; в строке страницы — «края обрезаны». «Без обрезки» возвращает снимок целиком, «Готово» закрывает ползунки; поворот страницы поворачивает и обрезку. «Сохранить PDF в дело» собирает один PDF (каждая страница уменьшается до 1600 точек и обрезается, лист A4 по ориентации снимка) и кладёт его в документы дела с выбранным видом. После сохранения — «Поделиться PDF»: телефон предложит, куда отправить файл (Яндекс Диск, Telegram, почта); сама программа ничего не отправляет. В приложении для Android сначала спросит, открыть файл или отправить. Где такого меню нет — «Скачать PDF». Та же кнопка — у любого PDF в «Документах» дела: нажмите документ, она рядом с «Открыть файл». Если во время загрузки снимков открыть «Фото → PDF» другого дела, загрузка останавливается — снимки одного дела не попадают в другое. Пока выбранные фото ещё загружаются, «Сохранить PDF в дело» отвечает «Подождите: ещё загружаются выбранные фото» — PDF собирается со всеми выбранными страницами.</p>
+<p id="help-tpl-now"><b>В какой суд документ</b> (с версии 465). Ходатайство, заявление об ознакомлении и сопроводительное письмо адресуются в суд той инстанции, где дело сейчас: оттуда же номер дела, судья и ордер. Дело в апелляции, а её суд в карточке не указан — на его месте «[УКАЗАТЬ: …]», суд первой инстанции не подставляется. Заявления о копии решения, о мотивированном решении, об отмене заочного решения, о судебных расходах и об исполнительном листе идут в суд первой инстанции — по ордеру на неё. В своих шаблонах для суда, где дело сейчас, — поля {{ТекущийСуд}}, {{АдресТекущегоСуда}}, {{НомерВТекущемСуде}}, {{ТекущийСудья}}; {{Суд}} — по-прежнему первая инстанция. Готовая апелляционная жалоба — для гражданских, арбитражных и административных дел по КАС; по уголовным делам и делам об административных правонарушениях она не предлагается.</p>
 <p id="help-tpl-check"><b>Чьи данные в документе</b> (с версии 455). Паспорт, адрес и платежи берутся только у того доверителя, который записан в деле. Если имя в деле и выбранная карточка не совпадают, реквизиты не подставляются — программа об этом скажет: «Изменить» → выберите доверителя из списка. Документ в суд без суда в карточке дела открывает отправление с пустым адресатом.</p>
 <p><b>Шаблон из своего файла Word.</b> Подготовьте в Word свой документ — с бланком, шрифтами, таблицами — и впишите поля: {{Суд}}, {{Доверитель:род}}, {{НомерВСуде}}. Затем «Настройки» → «Шаблоны документов» → «Из файла Word». Список полей и образец — кнопка «Поля для Word» там же. Шаблон появится среди своих в «Документах» дела: программа подставит данные, оформление останется вашим; в листе показан только текст. Файл — .docx до 200 КБ. Условия {{#если …}} работают, повторы {{#каждый …}} и готовые таблицы — нет.</p>
-<p id="help-tpl-kp"><b>Шаблон из своего КонсультантПлюс.</b> «Настройки» → «Шаблоны документов» → «Из КонсультантПлюс». Откройте форму в своём КонсультантПлюс, выделите её (Ctrl+A), скопируйте (Ctrl+C), вставьте в поле и нажмите «Найти пропуски» — либо выберите файл .docx. Программа покажет каждое место «____» с текстом вокруг и предложит поле: суд, дело, доверитель, противная сторона, их адреса и ИНН, дата. Если доверитель в форме — вторая сторона, выберите это в строке «Кто в этой форме ваш доверитель». Неузнанное останется отметкой «[УКАЗАТЬ: …]». «Сохранить шаблон» — и он среди своих в «Документах» дела. Образец, заполненный вымышленными данными, тоже подойдёт: шапка заменится полями, а имена, даты и суммы в самом тексте поправьте сами. Текст формы никуда не отправляется и хранится только в вашей базе.</p>
+<p id="help-tpl-kp"><b>Шаблон из своего КонсультантПлюс.</b> «Настройки» → «Шаблоны документов» → «Из КонсультантПлюс». Откройте форму в своём КонсультантПлюс, выделите её (Ctrl+A), скопируйте (Ctrl+C), вставьте в поле и нажмите «Найти пропуски» — либо выберите файл .docx. Программа покажет каждое место «____» с текстом вокруг и предложит поле: суд, дело, доверитель, противная сторона, их адреса и ИНН, дата. Если доверитель в форме — вторая сторона, выберите это в строке «Кто в этой форме ваш доверитель». С версии 467 узнаются и участники уголовных дел и дел по КоАП: защитник — это вы, обвиняемый, подсудимый, осуждённый, потерпевший, гражданский истец, лицо, в отношении которого ведётся производство. Неузнанное останется отметкой «[УКАЗАТЬ: …]». «Сохранить шаблон» — и он среди своих в «Документах» дела. Образец, заполненный вымышленными данными, тоже подойдёт: шапка заменится полями, а имена, даты и суммы в самом тексте поправьте сами. Текст формы никуда не отправляется и хранится только в вашей базе.</p>
 <p><b>Подача документов.</b> В карточке дела — список «Документы» (файлы писем и документы по шаблонам) с отметкой: «готов к подаче» или «подан …». Нажатие открывает лист документа: «Открыть файл», «Готов к подаче» и блок «Подача» — дата, способ (нарочно, Почта России, «Мой арбитр», ГАС «Правосудие», электронная почта суда, иное), куда подан, входящий номер. Если в деле есть открытые сроки, можно выбрать тот, под который готовился документ, и отметить его исполненным подачей (программа предлагает срок по названию документа; флажок можно снять). «Подано» записывает подачу в журнал дела. Документ по шаблону в суд (ходатайство, жалоба, заявление) при «В документы дела» сразу становится «готов к подаче»; со следующего дня на «Сегодня» — строка «Документ готов, не подан N дней» с кнопкой «Подано». «Снять отметку о подаче» возвращает документ в «готов к подаче» и снова открывает срок, который закрыла эта подача; если срок после подачи изменили (исполнили иначе, закрыли другим документом), программа его не трогает и говорит об этом. У поданного документа срок, закрытый подачей, остаётся в списке с пометкой «исполнен этой подачей»: правка входящего номера, даты или адресата связь не меняет; если выбрать другой срок или снять флажок, прежний срок снова в работе. Если при подаче срок записать не удалось, программа так и пишет: «Подача сохранена, но срок не отмечен исполненным». Два подходящих срока с одним названием (например, разных рассмотрений) программа не выбирает сама — выберите в списке; срок прежнего рассмотрения помечен «прежнее рассмотрение». Исправили дату подачи того же документа — дата исполнения срока, закрытого этой подачей, исправляется вместе с ней; если дату исполнения уже меняли в карточке срока, она остаётся, а программа так и пишет.</p>
 ${typeof helpFig === 'function' ? helpFig('filing') : ''}
 <p><b>Пакет в суд</b> («Документы» → «Пакет в суд» в деле): отметьте документы дела, которые прикладываются, расставьте порядок стрелками, при необходимости поправьте «копия» / «подлинник». Программа составит перечень «Приложения» с нумерацией (число листов — «[УКАЗАТЬ]»: страницы она не считает) и строкой о госпошлине, если сумма записана в деле, и «Опись вложения» для письма. «Скачать .docx» и «Печать». Перечень вставляется в ваш документ вручную — текст документа программа не меняет.</p>
@@ -31946,7 +32017,7 @@ ${typeof helpFig === 'function' ? helpFig('invoice') : ''}
 <p id="help-payqr-send"><b>Отправить QR доверителю</b> (с версии 448). В листе «QR для оплаты» → «Отправить доверителю»: 1) «Отправить картинку» (на компьютере — «Сохранить картинку») — QR-код и реквизиты одной картинкой; 2) текст с реквизитами и тем, как оплатить, — WhatsApp, Telegram, MAX, SMS, «Письмо» или «Скопировать текст». Доверитель платит со своего телефона, где бы он ни был: сохраняет картинку и в приложении банка в «Оплата по QR» загружает её из галереи. Программа сама ничего не отправляет: отправляете вы. «Отметить: отправил» — запись в ленте дела.</p>
 ${typeof helpFig === 'function' ? helpFig('payqr') : ''}
 <p id="help-pay-agr"><b>Несколько доверителей в деле</b> (с версии 440). В счёте и в назначении платежа стоит соглашение того доверителя, которому выставлен счёт. Если номера его соглашения в деле нет, соглашение не указывается: впишите номер в карточке дела у этого доверителя. Счёт без плательщика по такому делу не попадает в долг ни одному из доверителей: в карточке доверителя программа скажет, сколько таких счетов, — откройте счёт и укажите плательщика. В соглашение и акт идут счета того доверителя, с которым составляется документ. У счёта, перешедшего из присоединённого дела, остаётся прежний номер соглашения.</p>
-<p><b>QR для оплаты госпошлины.</b> «Калькуляторы» → «Госпошлина в суд» → «QR для оплаты»: код для приложения банка доверителя с реквизитами получателя госпошлины (Казначейство России (ФНС России), единый казначейский счёт), КБК по виду суда (общей юрисдикции и мировые — 18210803010011050110, арбитражные — 18210801000011050110) и ОКТМО суда. ОКТМО берётся из карточки суда (поле «ОКТМО (для госпошлины)», его пишут на сайте суда в «Реквизитах для уплаты госпошлины»); если дело выбрано, а ОКТМО в карточке нет, — впишите его в листе и нажмите «ОКТМО — в карточку суда». «Печать» — лист с реквизитами и кодом, «Картинка для отправки» — файл PNG, «Скопировать реквизиты» — текстом. То же без расчёта — строкой «Реквизиты госпошлины» в карточке дела. Реквизиты получателя — по сведениям на 08.07.2026; перед выдачей доверителю сверьте с сайтом суда.</p>
+<p><b>QR для оплаты госпошлины.</b> «Калькуляторы» → «Госпошлина в суд» → «QR для оплаты»: код для приложения банка доверителя с реквизитами получателя госпошлины (Казначейство России (ФНС России), единый казначейский счёт), КБК по виду суда (общей юрисдикции и мировые — 18210803010011050110, арбитражные — 18210801000011050110, Верховный Суд РФ — 18210803020011050110) и ОКТМО суда. С версии 467 для апелляционной и кассационной жалобы берётся суд, который её рассматривает; другой суд выбирается в поле «Суд» этого листа. Суда в деле нет — программа так и пишет и чужой ОКТМО не подставляет. По чьему ОКТМО платить за жалобу, которая подаётся через суд первой инстанции, уточните в канцелярии. ОКТМО берётся из карточки суда (поле «ОКТМО (для госпошлины)», его пишут на сайте суда в «Реквизитах для уплаты госпошлины»); если дело выбрано, а ОКТМО в карточке нет, — впишите его в листе и нажмите «ОКТМО — в карточку суда». «Печать» — лист с реквизитами и кодом, «Картинка для отправки» — файл PNG, «Скопировать реквизиты» — текстом. То же без расчёта — строкой «Реквизиты госпошлины» в карточке дела. Реквизиты получателя — по сведениям на 08.07.2026; перед выдачей доверителю сверьте с сайтом суда.</p>
 <h3 id="help-money-rep">Отчёты</h3>
 <p>«Отчёты»: дела, деньги, нагрузка и обращения за месяц, квартал, год или свой период. У каждого блока указано, за какой он срок. Два дела с одинаковым номером считаются отдельно. Если записи не прочитались, вместо цифр будет сказано, какие, и появится кнопка «Повторить».</p>
 <h3 id="help-money-calc">Калькуляторы</h3>
@@ -32109,6 +32180,7 @@ ${typeof helpFig === 'function' ? helpFig('matwatch') : ''}<br><b>До како�
 <h3>Карточки всех дел разом</h3>
 <p>«Суды и мониторинг» → «Карточки всех дел»: программа по очереди читает карточку каждого дела в работе со ссылкой на сайт суда — суды общей юрисдикции через коллектор, КАД в приложении для Android или для компьютера — и пишет в дело то же, что кнопки «Данные с сайта суда» и «Карточка КАД». В листе — итог по каждому делу; «Остановить» прерывает обход после текущего дела.</p>
 <h3>Арбитражные дела (КАД Арбитр)</h3>
+<p id="help-kad-move"><b>Перенос заседания в арбитражном деле</b> (с версии 467). Когда в карточке «Картотеки арбитражных дел» стоит другое следующее заседание, программа переносит прежнее, а не добавляет второе. Более позднее заседание снимается, только если прочитан календарь дела и этой даты в нём больше нет. Суд вернул дату — она снова в календаре. Лишние старые даты, записанные прежними версиями, уйдут при следующем обновлении карточки, если они ещё впереди; прошедшие проверьте сами.</p>
 <p><b>Где кнопка «Карточка КАД» и как её настроить.</b> Кнопка стоит в карточке дела в ряду кнопок под «Изменить» и видна, только если: 1) программа открыта в приложении — для Android (1.6 и новее) или для компьютера (1.3 и новее); в обычном браузере и на сайте, установленном из Chrome или Edge «как приложение», её нет; 2) в деле есть ссылка на kad.arbitr.ru (вида https://kad.arbitr.ru/Card/…) — в поле «Ссылка на дело (сайт суда)» или на вкладке нужной инстанции. Скачать приложение: «Суды и мониторинг» → «Мониторинг судов» (или «Настройки» → «Мониторинг судов») — кнопки «Приложение для компьютера» и «Приложение для Android» видны там, пока программа открыта не в приложении. У приложения своё хранилище: после установки подключите тот же свой сервер («Синхронизация»), и база подтянется. Флажок «Проверять карточки КАД раз в 6 часов» в том же месте активен только в приложении; в браузере он серый и не отмечен.</p>
 <p>Сайт kad.arbitr.ru не отдаёт карточку дела скриптам — коллектор такие ссылки пропускает. В приложении для Android (1.6 и новее) и в приложении для компьютера (1.3 и новее) карточку можно прочитать: в деле со ссылкой на kad.arbitr.ru — кнопка «Карточка КАД». Откроется окно сайта; если он попросит проверку браузера, пройдите её там, чтение продолжится само. Прочитанная карточка записывается в дело так же, как ответ коллектора: номер дела в суде, судья, суд, дата поступления и категория — в пустые поля (если в деле уже другое значение, оно не меняется, расхождение названо в листе); ближайшее заседание — в события судов, откуда автоприменение создаёт заседание дела. Стороны с ролями записываются начиная с приложения для Android 1.15 (в приложении для компьютера — с 1.3, всё перечисленное ниже — тоже). Доверителя программа узнаёт среди сторон и в другом написании (фамилия с инициалами, «ООО» вместо полного названия) и записывает в пустые поля его роль и противную сторону — сторону противоположной роли; если доверителя среди сторон нет и роль доверителя в деле не указана, противная сторона не угадывается — лист говорит, как её указать. С приложения 1.19 окно после карточки открывает вкладку «Календарь» и нажимает отмеченные дни: документы по дням (заявления, определения, ходатайства, протоколы) записываются в ленту дела строками движения, отметки заседаний — заседаниями без времени. С приложения 1.20 дни нажимаются от последних к ранним (не больше 40), поэтому в длинном деле читаются свежие события; если дней больше 40, лист прямо говорит, что прочитано не всё. С приложения 1.21 окно читает и другие годы календаря, а заседания всех лет берёт из выгрузки календаря сайта — с временем и залом (прошедшему заседанию без времени время дописывается). Даты однозначных актов — принятие к производству, оставление без движения, решение и мотивированное решение, апелляционное и кассационное постановление — записываются в пустые поля дела; заполненное поле не меняется, а расхождение предлагается в «Суды и мониторинг». Сроки от этих дат, как всегда, требуют вашего подтверждения. Чтение занимает до двух минут. Если по ссылке открылась карточка другого дела (другой номер или окно перешло на другую карточку), в дело ничего не записывается — лист называет причину. Повторное чтение той же карточки тоже дополняет пустые поля: если дело впервые читалось приложением без ролей сторон, стороны, роль доверителя и противная сторона запишутся при следующем чтении; заполненные поля и убранные вами участники не меняются. Данные с сайта — справочные: проверьте их в карточке дела.</p>
 <p>Автопроверка карточек КАД (приложение для Android 1.22 и новее или для компьютера 1.3 и новее): пока программа открыта, карточки дел в работе со ссылкой на КАД перечитываются сами раз в 6 часов — незаметно, по одной, и записываются в дело так же, как по кнопке «Карточка КАД». Выключатель и время последней проверки — «Суды и мониторинг» → «Мониторинг судов» (флажок «Проверять карточки КАД раз в 6 часов, пока программа открыта (приложение для Android или для компьютера)»). Если сайт попросит проверку браузера, автопроверка ждёт 6 часов: откройте «Карточка КАД» в любом деле и пройдите проверку — автопроверка продолжится.</p>
@@ -32167,6 +32239,7 @@ ${typeof helpFig === 'function' ? helpFig('calweek') : ''}
 <li><b>Компьютер</b> — «Лента календаря» (Google Календарь в браузере, Outlook, Яндекс Календарь) или «В календарь» у отдельной записи.</li>
 <li><b>Обратно — из календаря в программу</b> — «События из календаря» (закрытая ссылка Google или iCloud через личный сервер, календарь телефона Android или файл .ics).</li>
 <li><b>Видеть чужой календарь рядом с делами</b> — «Другие календари» (телефон Android или закрытая ссылка); в дела ничего не записывается.</li></ul>
+<p id="help-cal-safe"><b>Если записи не прочитались</b> (с версии 466). Когда программа не смогла прочитать базу на этом устройстве, прежние напоминания на сервере, события в календаре телефона и будильники остаются — пустой список их не заменяет, а причина названа в настройках напоминаний и календаря. Список для Telegram — на 14 дней вперёд — продлевается сам при запуске программы. Событие, которое вы добавили кнопкой «В календарь», при чтении того же календаря узнаётся как своё и во «Неразобранные» не попадает. Если заседание перенесли в календаре, вы перенесли его и в программе, а потом календарь вернул прежнее время, — на «Сегодня» появится новая строка о переносе.</p>
 <p id="help-cal-anon"><b>Лента без имён на нескольких устройствах</b> (с версии 457). Если включено «только номера дел», программа сама сверяет, что на сервере лежит именно такая лента, и при расхождении публикует её заново. Событие из календаря запоминает дело, найденное по его описанию; два заседания на одно время в разных судах — два события.</p>
 <p><b>Часовой пояс заседаний</b> — поле в листах «Лента календаря» и «Google Календарь» (одна настройка на оба листа, по умолчанию Москва). Это пояс, в котором записано время заседаний в программе, а не пояс, где вы сейчас: в поездке календарь телефона сам покажет местное время. Меняйте его, только если суды ваших дел — в другом поясе (например, Екатеринбург). Пояс уходит на другие устройства вместе с настройками. По этому же поясу программа считает, какой сегодня день: «Сегодня», «Задачи и сроки», «Календарь», дела и остальные разделы показывают один и тот же день, даже если часы устройства стоят на другом поясе.</p>
 <p id="help-courttz"><b>Суд в другом часовом поясе</b> (с версии 414). Если один из ваших судов — в другом поясе, откройте его карточку: «Справочники» → «Суды и судьи» → суд → «Изменить карточку» → «Часовой пояс суда». Время заседания записывайте так, как его назначил суд: под полем «Время» программа покажет, сколько это по вашему поясу. В календаре, на «Сегодня», в накладках, напоминаниях, ленте и онлайн-записи заседание стоит по вашему времени, рядом — «в суде 10:00 (МСК+4)». В карточке дела и документах остаётся время суда. Если пояс не указан, ничего не пересчитывается.</p>
@@ -35576,7 +35649,9 @@ function taxcalRemindItems(today) {
 const FEE_PAYEE = { payee: 'Казначейство России (ФНС России)', inn: '7727406020', kpp: '770701001', bank: 'ОКЦ № 7 ГУ Банка России по ЦФО//УФК по Тульской области, г. Тула',
   bankQr: 'ОКЦ № 7 ГУ Банка России//УФК по Тульской обл.',
   bik: '017003983', ks: '40102810445370000059', rs: '03100643000000018500', checked: '08.07.2026' };
-const FEE_KBK = { sou: '18210803010011050110', arb: '18210801000011050110' };
+const FEE_KBK = { sou: '18210803010011050110', arb: '18210801000011050110', vs: '18210803020011050110' };
+const FEE_VS = 'Верховный Суд Российской Федерации', feeIsVs = s => /верховн\S*\s+суд\S*\s+(рф|российской\s+федерации)/i.test(String(s || ''));
+const feeKbkOf = (court, arb) => (feeIsVs(court) ? FEE_KBK.vs : arb ? FEE_KBK.arb : FEE_KBK.sou);
 let FEEQR = null; // { str, sum, purpose, kbk, oktmo, court, title }
 const feeOktmoOk = s => /^(\d{8}|\d{11})$/.test(payqrDigits(s));
 function feeqrString(o) {
@@ -35591,18 +35666,27 @@ function feeqrPurpose(r, court, payer) {
   const tail = payer ? '. Плательщик: ' + payqrClean(payer) : '', head = payqrClean('Государственная пошлина' + (r && r.title ? ' — ' + String(r.title).toLowerCase() : '') + (court ? ', ' + court : ''));
   return payqrClean((head.length + tail.length > 210 ? head.slice(0, Math.max(24, 209 - tail.length)).trim() + '…' : head) + tail).slice(0, 210);
 }
-async function openFeeQrSheet() {
-  const r = typeof sfCurrent === 'function' ? sfCurrent() : null; if (!r || !(r.fee > 0)) { toast('Сначала рассчитайте госпошлину', true); return null; }
-  const courtType = fv('sf-court') === 'arb' ? 'arb' : 'sou', caseId = fv('sf-case'), c = caseId ? await getOne('cases', caseId) : null;
-  const court = c ? String(c.court || '').trim() : '', info = court && typeof courtInfoGet === 'function' ? (courtInfoGet(court) || {}) : {};
-  FEEQR = { sum: r.fee, kbk: FEE_KBK[courtType], oktmo: info.oktmo || '', court, caseId: c ? c.id : '', purpose: feeqrPurpose(r, court, c ? c.client : ''), title: 'Госпошлина' + (c && c.number ? ' · дело ' + c.number : '') };
+const FEE_ITEM_INST = { appeal: 'linkApp', cassation: 'linkCass', supreme: 'vs' };
+let FEEQR_SEQ = 0;
+async function openFeeQrSheet(lf, was) {
+  const r = was ? was.r : typeof sfCurrent === 'function' ? sfCurrent() : null; if (!r || !(r.fee > 0)) { toast('Сначала рассчитайте госпошлину', true); return null; }
+  const courtType = was ? was.type : fv('sf-court') === 'arb' ? 'arb' : 'sou', caseId = was ? was.caseId : fv('sf-case'), item = was ? was.item : fv('sf-item'), seq = ++FEEQR_SEQ, c = caseId ? await getOne('cases', caseId) : null;
+  if (seq !== FEEQR_SEQ) return null;
+  const all = c ? caseFeeCourts(c) : [], own = item === 'supreme' ? all.find(x => feeIsVs(x.court)) : null, inst = lf || (own ? own.lf : FEE_ITEM_INST[item]) || 'link';
+  const list = all.concat(c && item === 'supreme' && !own ? [{ lf: 'vs', label: 'Жалоба в Верховный Суд', court: FEE_VS, url: '' }] : []);
+  const pick = list.find(x => x.lf === inst) || null, court = pick ? pick.court : inst === 'vs' ? FEE_VS : '', info = court && typeof courtInfoGet === 'function' ? (courtInfoGet(court) || {}) : {};
+  FEEQR = { sum: r.fee, kbk: feeKbkOf(court, courtType === 'arb'), oktmo: info.oktmo || '', court, caseId: c ? c.id : '', purpose: feeqrPurpose(r, court, c ? c.client : ''), title: 'Госпошлина' + (c && c.number ? ' · дело ' + c.number : '') };
   FEEQR.str = feeqrString(FEEQR);
-  FEEQR.lf = 'link'; FEEQR.site = c ? feeSiteOf(c.link, court) : ''; FEEQR.note = ''; FEEQR.own = { ...info };
-  feeqrSheet('QR для оплаты госпошлины', '<div class="status-line" id="feeqr-state" role="status" hidden></div>', true);
+  FEEQR.lf = inst; FEEQR.site = c && court ? feeSiteOf(pick ? pick.url : '', court) : ''; FEEQR.note = ''; FEEQR.own = { ...info };
+  const calc = { r, type: courtType, caseId, item }, miss = c && !court, opts = (miss ? [[inst, ((FEE_INST.find(x => x[0] === inst) || [])[1] || 'Суд') + ' — в деле не указан']] : []).concat(list.map(x => [x.lf, x.label + ' — ' + x.court]));
+  if (miss && inst !== 'link') FEEQR.miss = 'Суд, который рассматривает жалобу, в деле не указан: выберите суд или впишите его ОКТМО и назначение сами.';
+  const top = opts.length ? `<div class="form-grid">${wide(fSelect('feeqr-inst', 'Суд', inst, opts, false))}</div>` : '';
+  feeqrSheet('QR для оплаты госпошлины', top + '<div class="status-line" id="feeqr-state" role="status" hidden></div>', was ? 'replace' : true);
+  const sel = document.getElementById('feeqr-inst'); if (sel) sel.addEventListener('change', () => openFeeQrSheet(sel.value, calc));
   await feeqrCheck();
   return FEEQR;
 }
-function feeqrWarnText() { if (FEEQR && !feeKbkOk(FEEQR.kbk)) return 'КБК — 20 цифр, а указано ' + payqrDigits(FEEQR.kbk).length + ': платёж не дойдёт. Исправьте до оплаты.'; return FEEQR && FEEQR.note ? FEEQR.note : 'Не указан ОКТМО суда — без него платёж может не дойти до суда. Возьмите его на сайте суда («Реквизиты для уплаты госпошлины»)' + (FEEQR && FEEQR.court ? ' и сохраните в карточку суда' : '') + '.'; }
+function feeqrWarnText() { if (FEEQR && !feeKbkOk(FEEQR.kbk)) return 'КБК — 20 цифр, а указано ' + payqrDigits(FEEQR.kbk).length + ': платёж не дойдёт. Исправьте до оплаты.'; return FEEQR && (FEEQR.note || FEEQR.miss) ? FEEQR.note || FEEQR.miss : 'Не указан ОКТМО суда — без него платёж может не дойти до суда. Возьмите его на сайте суда («Реквизиты для уплаты госпошлины»)' + (FEEQR && FEEQR.court ? ' и сохраните в карточку суда' : '') + '.'; }
 const feeKbkOk = s => /^\d{20}$/.test(payqrDigits(s));
 const feeqrWarnOff = () => feeOktmoOk(FEEQR.oktmo) && feeKbkOk(FEEQR.kbk) && !FEEQR.note;
 function feeqrRows(o) {
@@ -35723,7 +35807,7 @@ async function openCaseFee(caseId, lf, mode) {
   await loadCourtInfo();
   const cur = caseHeadCourtName(c), pick = list.find(x => x.lf === lf) || list.find(x => x.court === cur) || list[0], info = courtInfoGet(pick.court) || {};
   const arb = /арбитражн/i.test(pick.court) || c.kind === 'Арбитраж', site = feeSiteOf(pick.url, pick.court);
-  FEEQR = { sum: 0, kbk: FEE_KBK[arb ? 'arb' : 'sou'], oktmo: payqrDigits(info.oktmo), court: pick.court, caseId: c.id, lf: pick.lf, site, note: '', own: { ...info }, purpose: feeqrPurpose(null, pick.court, c.client), title: 'Госпошлина' + (c.number ? ' · дело ' + c.number : '') };
+  FEEQR = { sum: 0, kbk: feeKbkOf(pick.court, arb), oktmo: payqrDigits(info.oktmo), court: pick.court, caseId: c.id, lf: pick.lf, site, note: '', own: { ...info }, purpose: feeqrPurpose(null, pick.court, c.client), title: 'Госпошлина' + (c.number ? ' · дело ' + c.number : '') };
   FEEQR.str = feeqrString(FEEQR);
   const top = `<div class="form-grid">${wide(fSelect('feeqr-inst', 'Суд', pick.lf, list.map(x => [x.lf, x.label + ' — ' + x.court]), false))}</div><div class="status-line" id="feeqr-state" role="status" hidden></div>`;
   feeqrSheet('Реквизиты госпошлины', top, mode || (sheetIsOpen() ? true : undefined));
@@ -39813,7 +39897,7 @@ calWeekBind();
 
 // ▼▼▼ ui/kpform.js
 const KPF_KEEP = '=', KPF_ASK = '';
-const KPF_PARTY = /^(?:вариант\.?\s*)?((?:административн[а-яё]+\s+)?(?:истец|истица|ответчик|заявитель|взыскатель|должник|заинтересованн[а-яё]+\s+лиц[а-яё]+|треть[а-яё]+\s+лиц[а-яё]+|апеллянт|кассатор|кредитор|представител[а-яё]+|от|кому)(?=[\s(:\-–—,]|$)[^:_]*?)\s*:\s*(.*)$/i;
+const KPF_PARTY = /^(?:вариант\.?\s*)?((?:(?:административн|гражданск)[а-яё]+\s+)?(?:подозреваем[а-яё]+|обвиняем[а-яё]+|подсудим[а-яё]+|осужденн[а-яё]+|осуждённ[а-яё]+|оправданн[а-яё]+|потерпевш[а-яё]+|частн[а-яё]+\s+обвинител[а-яё]+|защитник|адвокат|лицо(?=,?\s+(?:в\s+отношении|привлека))|истец|истица|ответчик|заявитель|взыскатель|должник|заинтересованн[а-яё]+\s+лиц[а-яё]+|треть[а-яё]+\s+лиц[а-яё]+|апеллянт|кассатор|кредитор|представител[а-яё]+|от|кому)(?=[\s(:\-–—,]|$)[^:_]*?)\s*:\s*(.*)$/i;
 const KPF_LABELS = [
   ['email', /адрес\s+электронной\s+почты|электронн[а-яё]+\s+(?:почт[а-яё]*|адрес)|e-?mail/i, 'электронная почта:'],
   ['phone', /(?:контактн[а-яё]+\s+)?телефон(?:\s*\/?\s*факс)?|тел\.|факс/i, 'тел.'],
@@ -39856,34 +39940,37 @@ function kpfScan(text, side) {
   let who = 'court', wait = null, first = true, caseDone = false, toLab = '', party = ''; const role = { client: '', opp: '' };
   const NAME = { client: 'Доверитель', opp: 'Оппонент', rep: 'Адвокат', other: '' };
   const partyOf = lab => {
+    if (/^(защитник|адвокат)\s*(\(.*)?$/i.test(lab)) return 'rep';
+    if (/^(защитник|адвокат)/i.test(lab)) { const s = kpfSideOf(lab); return s && role.client && kpfSideIs(s, role.client) ? 'rep' : 'other'; }
     if (/^представител/i.test(lab)) { const s = kpfSideOf(lab), of = s ? ['client', 'opp'].find(w => kpfSideIs(s, role[w])) || 'other' : /треть|заинтересованн/i.test(lab) ? 'other' : party || 'client'; return of === 'client' ? 'rep' : 'other'; }
     if (/^(треть|заинтересованн)/i.test(lab)) return 'other';
     if (/^кому$/i.test(lab)) { toLab = lab; return side ? 'client' : 'opp'; }
     sides.push(lab.replace(/\s*\(.*$/, '').trim()); const n = sides.length; const w = n > 2 ? 'other' : (n === 1) === !side ? 'client' : 'opp'; if (w in role) role[w] = lab.toLowerCase(); return w;
   };
+  const repLab = lab => (/^(защитник|адвокат)/i.test(lab) ? lab : 'Представитель');
   const line = (cond, parts) => { put((cond ? '?> ' : '> ')); parts.forEach(p => typeof p === 'string' ? put(p) : item(p)); put('\n'); };
   const nameItem = (val, label) => ({ field: NAME[who], ask: who === 'other' ? (label || 'другое лицо').toLowerCase() + ': наименование или ФИО' : '', at: (label || '') + ': ' + (val || '____') });
   for (let i = 0; i < head.length; i++) {
     const l = head[i]; if (!l || /^вариант\.?$/i.test(l) || /^\((?:наименование|ф\.?\s*и\.?\s*о)/i.test(l)) continue;
     const either = /\(или[:\s][^)]*\)/i.test(l), pm = KPF_PARTY.exec(l.replace(/\s*\(или[:\s][^)]*\)/gi, ''));
     if (pm) {
-      const lab = pm[1].trim(); who = partyOf(lab); if (!/^представител/i.test(lab)) party = who; put('\n');
+      const lab = pm[1].trim(); who = partyOf(lab); if (!/^(представител|защитник|адвокат)/i.test(lab)) party = who; put('\n');
       const val = pm[2].replace(/_+/g, '').replace(/^\s*\([^)]*\)\s*$/, '').trim(); wait = null;
       if (!val && !/_/.test(pm[2])) { wait = { lab, either }; continue; }
-      const L = who === 'rep' ? 'Представитель' : either && (who === 'client' || who === 'opp') ? (who === 'client' ? '{{ПоложениеДоверителя|' + lab + '}}' : '{{РольОппонента|' + lab + '}}') : lab;
+      const L = who === 'rep' ? repLab(lab) : either && (who === 'client' || who === 'opp') ? (who === 'client' ? '{{ПоложениеДоверителя|' + lab + '}}' : '{{РольОппонента|' + lab + '}}') : lab;
       line(false, [L + ': ', nameItem(val, lab)]); first = false; continue;
     }
     const cm = /^(?:по\s+)?дел[оу]\s*(?:N|№)\s*(.*)$/i.exec(l); if (cm) { if (!caseDone) { put('\n'); line(true, ['Дело № ', { field: 'НомерВСуде', at: l }]); caseDone = true; } wait = null; continue; }
     const jm = /^судья\s*:?\s*(.*)$/i.exec(l); if (jm) { line(true, ['Судья ', { field: 'Судья', at: l }]); continue; }
     const mm = /^(цена\s+иска|(?:государственная\s+пошлина|госпошлина|размер\s+государственной\s+пошлины))\s*:?\s*(.*)$/i.exec(l);
     if (mm) { put('\n'); line(true, [(/цена/i.test(mm[1]) ? 'Цена иска: ' : 'Государственная пошлина: '), { field: /цена/i.test(mm[1]) ? 'СуммаИска' : 'Госпошлина', at: l }]); continue; }
-    if (wait) { const L = who === 'rep' ? 'Представитель' : wait.lab; line(false, [L + ': ', nameItem(l, wait.lab)]); wait = null; first = false; continue; }
+    if (wait) { const L = who === 'rep' ? repLab(wait.lab) : wait.lab; line(false, [L + ': ', nameItem(l, wait.lab)]); wait = null; first = false; continue; }
     if (first && who === 'court' && /^в\s/i.test(l) && /суд|_/i.test(l)) { line(false, ['В ', { field: 'Суд', at: l }]); continue; }
     const hit = []; let rest = l;
     for (const [k, re, short] of KPF_LABELS) { const m = re.exec(rest); if (!m) continue; hit.push({ k, short, at: m.index }); rest = rest.slice(0, m.index) + ' '.repeat(m[0].length) + rest.slice(m.index + m[0].length); }
     hit.sort((a, b) => a.at - b.at);
     if (hit.length) for (const h of hit) { const f = (KPF_FIELD[who] || {})[h.k] || ''; line(!!f, [h.short + ' ', { field: f, ask: f ? '' : h.short.replace(/:$/, '') + (who === 'opp' ? ' противной стороны' : who === 'other' ? ' другого лица' : who === 'rep' ? ' представителя' : ' доверителя'), at: l }]); }
-    else if (/_/.test(l)) kpfLine(l, '> ', item, put, role, false);
+    else if (/_/.test(l)) { if (who === 'court' && /^[А-ЯЁ][^:_]{2,80}:\s*_/.test(l)) who = 'other'; kpfLine(l, '> ', item, put, role, false); }
     else if (!sample) { put('> ' + l + '\n'); }
   }
   const body = lines.slice(Math.max(0, t0)); let i = 0, title = '';
@@ -40052,6 +40139,7 @@ document.addEventListener('DOMContentLoaded', () => { NEXT_BOOT.start().then(() 
   if (typeof mwAutoStart === 'function') { try { mwAutoStart(); } catch (e) { logErr('matwatch:start', e); } }
   if (typeof fsyncStart === 'function') setTimeout(() => { fsyncStart().catch(e => logErr('fsync:start', e)); }, 3000);
   if (typeof calFeedStart === 'function') setTimeout(() => { try { calFeedStart(); } catch (e) { logErr('cal:start', e); } }, 5000);
+  if (typeof srvRemindStart === 'function') setTimeout(() => { const go = () => srvRemindStart(); try { if (typeof nextAfterPull === 'function') nextAfterPull(go); else go(); } catch (e) { logErr('remind:start', e); } }, 20000);
   if (typeof mailAutoStart === 'function') { try { mailAutoStart(); } catch (e) { logErr('mail:start', e); } }
   if (typeof prodcalStart === 'function') { try { prodcalStart(); } catch (e) { logErr('prodcal:start', e); } }
   if (typeof lostDevStart === 'function') lostDevStart();
