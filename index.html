@@ -10,8 +10,8 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Санегор">
 <link rel="manifest" id="manifest-placeholder">
-<meta name="build" content="24.12.2026 10:06 · 7c552b7b">
-<meta name="build-no" content="473">
+<meta name="build" content="24.12.2026 14:18 · 0d2b2b28">
+<meta name="build-no" content="474">
 <meta name="theme-color" content="#172c48">
 <title>Санегор</title>
 <style>
@@ -1965,7 +1965,7 @@ function localKV() {
   return new Promise((res, rej) => { const r = indexedDB.open('crm_advocate_local', 1); r.onupgradeneeded = e => { e.target.result.createObjectStore('kv'); }; r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
 }
 async function kvGet(key) { const d = await localKV(); return new Promise(res => { const t = d.transaction('kv').objectStore('kv').get(key); t.onsuccess = () => res(t.result); t.onerror = () => res(undefined); }); }
-async function kvSet(key, val) { const d = await localKV(); return new Promise(res => { const t = d.transaction('kv', 'readwrite'); t.objectStore('kv').put(val, key); t.oncomplete = () => res(true); t.onerror = () => res(false); }); }
+async function kvSet(key, val) { const d = await localKV(); return new Promise(res => { const t = d.transaction('kv', 'readwrite'); t.objectStore('kv').put(val, key); t.oncomplete = () => res(true); t.onerror = t.onabort = () => res(false); }); }
 async function kvGetOrCreate(key, val) {
   const d = await localKV();
   return new Promise(res => {
@@ -4416,6 +4416,30 @@ if (typeof localKV === 'function') {
     return kvConn;
   };
 }
+const DB_LIVE = { shut: false, wait: null };
+function dbWatch() {
+  if (!db) return; const old = db.onversionchange, mine = db;
+  db.onversionchange = function () { DB_LIVE.shut = true; return typeof old === 'function' ? old.apply(this, arguments) : undefined; };
+  db.onclose = () => { if (db === mine) dbReopen(); };
+}
+function dbReopen() {
+  if (DB_LIVE.shut) return Promise.resolve(false); if (DB_LIVE.wait) return DB_LIVE.wait;
+  const once = () => new Promise(res => {
+    let r, gone = false; try { r = indexedDB.open(DB_NAME, DB_VER); } catch (e) { logErr('db:reopen', e); res('fail'); return; }
+    r.onupgradeneeded = () => { gone = true; try { r.transaction.abort(); } catch (e) { logErr('db:reopen', e); } };
+    r.onsuccess = () => { const keep = db && db.onversionchange0; db = r.result; db.onversionchange = db.onversionchange0 = keep || null; dbWatch(); res('ok'); };
+    r.onerror = () => { logErr('db:reopen', r.error); res(gone ? 'gone' : 'fail'); };
+  });
+  DB_LIVE.wait = (async () => {
+    let x = ''; for (let i = 0; i < 3 && x !== 'ok' && x !== 'gone'; i++) { if (i) await new Promise(f => setTimeout(f, 700)); x = await once(); }
+    if (x !== 'ok') { try { toast(x === 'gone' ? 'База программы на этом устройстве стёрта (очищены данные сайта). Перезапустите программу' : 'Потеряна связь с базой на этом устройстве. Перезапустите программу — введённое в открытой форме скопируйте', true); } catch (e) { logErr('db:reopen', e); } }
+    return x === 'ok';
+  })().finally(() => { DB_LIVE.wait = null; });
+  return DB_LIVE.wait;
+}
+function dbProbe() { if (!db || DB_LIVE.shut) return true; try { db.transaction('refs', 'readonly'); return true; } catch (e) { if (e && e.name === 'InvalidStateError') { dbReopen(); return false; } return true; } }
+if (typeof openDB === 'function') { const openDBPlain = openDB; openDB = async function () { const d = await openDBPlain.apply(this, arguments); db.onversionchange0 = db.onversionchange; dbWatch(); return d; }; }
+if (typeof document === 'object' && document && document.addEventListener) document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') dbProbe(); });
 if (typeof mergeIncoming === 'function') {
   const mergeIncomingOne = mergeIncoming; let mergeQueue = Promise.resolve();
   mergeIncoming = function (parsed, allowSecrets, opts) {
@@ -9005,9 +9029,14 @@ function fsyncNote(kind, msg) {
 }
 
 function fsyncIdb() { return new Promise((res, rej) => { const r = indexedDB.open('crm_fsync', 1); r.onupgradeneeded = () => { if (!r.result.objectStoreNames.contains('h')) r.result.createObjectStore('h'); }; r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); }); }
-async function fsyncHandleSave(h) { const d = await fsyncIdb(); await new Promise((res, rej) => { const t = d.transaction('h', 'readwrite'); t.objectStore('h').put(h, 'dir'); t.oncomplete = res; t.onerror = () => rej(t.error); }); }
+async function fsyncHandleSave(h) { const d = await fsyncIdb(); await new Promise((res, rej) => { const t = d.transaction('h', 'readwrite'); t.objectStore('h').put(h, 'dir'); t.oncomplete = res; t.onerror = t.onabort = () => rej(t.error || new Error('запись прервана')); }); }
 async function fsyncHandleGet() { try { const d = await fsyncIdb(); return await new Promise((res, rej) => { const t = d.transaction('h', 'readonly'), q = t.objectStore('h').get('dir'); q.onsuccess = () => res(q.result || null); q.onerror = () => rej(q.error); }); } catch (e) { logErr('fsync:handle', e); return null; } }
-async function fsyncHandleClear() { try { const d = await fsyncIdb(); await new Promise(res => { const t = d.transaction('h', 'readwrite'); t.objectStore('h').delete('dir'); t.oncomplete = res; t.onerror = res; }); } catch (e) { logErr('fsync:handle', e); } }
+async function fsyncHandleClear() { try { const d = await fsyncIdb(); await new Promise(res => { const t = d.transaction('h', 'readwrite'); t.objectStore('h').delete('dir'); t.oncomplete = res; t.onerror = t.onabort = res; }); } catch (e) { logErr('fsync:handle', e); } }
+async function fsyncHandleNow() {
+  const h = await fsyncHandleGet();
+  if (h && FSYNC.handle && typeof h.isSameEntry === 'function') try { if (!(await h.isSameEntry(FSYNC.handle))) FSYNC.handle = h; } catch (e) { logErr('fsync:same', e); }
+  return FSYNC.handle || (FSYNC.handle = h);
+}
 async function fsyncPerm(h, ask) {
   const o = { mode: 'readwrite' };
   try { if ((await h.queryPermission(o)) === 'granted') return 'granted'; if (!ask) return 'prompt'; return (await h.requestPermission(o)) === 'granted' ? 'granted' : 'denied'; }
@@ -9160,7 +9189,7 @@ async function fsyncExchange(reason, opts) {
   const res = { ok: true, added: 0, updated: 0, files: 0, wrote: false, reason: reason || '' }; let unlock = null;
   try {
     unlock = await fsyncTabLock(); if (unlock === false) { clearTimeout(FSYNC.timer); FSYNC.timer = setTimeout(() => { fsyncExchange('повтор', { force: !!o.force, fresh: !!o.fresh }).catch(e => logErr('fsync:auto', e)); }, 15000); return { ok: false, error: 'обмен идёт в другой вкладке программы — повторю', busy: true }; }
-    const h = FSYNC.handle || (FSYNC.handle = await fsyncHandleGet());
+    const h = await fsyncHandleNow();
     if (!h) { const t = (W.a === 'файл' ? 'привязанный файл облака не найден' : 'папка облака не найдена') + ' на этом устройстве — выберите заново'; fsyncNote('err', t); return { ok: false, error: t }; }
     FSYNC.perm = await fsyncPerm(h, !!o.ask);
     if (FSYNC.perm !== 'granted') return { ok: false, perm: true, error: 'нет доступа к ' + W.g + ' — нажмите «' + fsyncAllowLabel() + '»' };
@@ -9251,8 +9280,9 @@ async function fsyncPickDir() {
   if (main) { const big = fsyncTooBig(main.size); if (big) { openFsyncSheet('replace', { text: 'Файл ' + FSYNC_MAIN + ' не открыт: ' + big + '. Папка не подключена, файл не изменён.', bad: true }); return null; } }
   if (main) { const d = await fsyncDecrypt(await main.text(), pp.pass); if (!d.ok) { openFsyncSheet('replace', { text: 'В папке есть ' + FSYNC_MAIN + ', но открыть его не удалось: ' + d.error + '. Нужен тот же пароль, что на других устройствах. Папка не подключена, файл не изменён.', bad: true }); return null; } }
   else if (pp.fresh) { const again = fsyncPassFromForm(true); if (again.error) { openFsyncSheet('replace', { text: again.error + ' — в папке ещё нет файла, программа создаст его с этим паролем', bad: true }); return null; } }
+  try { await fsyncHandleSave(h); } catch (e) { logErr('fsync:save', e); openFsyncSheet('replace', { text: 'Папка не подключена: браузер не сохранил привязку — возможно, на устройстве мало места. Повторите.', bad: true }); return null; }
   if (pp.fresh) fsyncPassSet(pp.pass);
-  FSYNC.handle = h; FSYNC.perm = 'granted'; await fsyncHandleSave(h);
+  FSYNC.handle = h; FSYNC.perm = 'granted';
   localStorage.setItem(FS_K.on, '1'); localStorage.setItem(FS_K.kind, 'dir'); localStorage.setItem(FS_K.dir, String(h.name || '').slice(0, 80));
   for (const k of [FS_K.sig, FS_K.seen, FS_K.mine, FS_K.map, FS_K.err, FS_K.filesOut, FS_K.filesIn]) localStorage.removeItem(k);
   localStorage.setItem(FS_K.fwd, '1');
@@ -9278,9 +9308,10 @@ async function fsyncPickFile(create) {
   if (f.size) { let d; try { d = await fsyncDecrypt(await f.text(), pp.pass); } catch (e) { logErr('fsync:pickfile', e, why(e)); d = { ok: false, error: fsyncErrText(e) }; }
     if (!d.ok) { openFsyncSheet('replace', { text: 'Файл «' + (h.name || '') + '» не открыт: ' + d.error + '. Нужен файл ' + FSYNC_MAIN + ' и тот же пароль, что на других устройствах. Файл не привязан и не изменён.', bad: true }); return null; } }
   else if (pp.fresh) { const again = fsyncPassFromForm(true); if (again.error) { openFsyncSheet('replace', { text: again.error + ' — файл новый, программа зашифрует его этим паролем', bad: true }); return null; } }
-  if (pp.fresh) fsyncPassSet(pp.pass);
   const local = /providers\.downloads|externalstorage|providers\.media/.test(fsyncPickInfo());
-  FSYNC.handle = h; FSYNC.perm = 'granted'; await fsyncHandleSave(h);
+  try { await fsyncHandleSave(h); } catch (e) { logErr('fsync:save', e); openFsyncSheet('replace', { text: 'Файл не привязан: браузер не сохранил привязку — возможно, на устройстве мало места. Повторите.', bad: true }); return null; }
+  if (pp.fresh) fsyncPassSet(pp.pass);
+  FSYNC.handle = h; FSYNC.perm = 'granted';
   localStorage.setItem(FS_K.on, '1'); localStorage.setItem(FS_K.kind, 'file'); localStorage.setItem(FS_K.dir, String(h.name || '').slice(0, 80));
   for (const k of [FS_K.sig, FS_K.seen, FS_K.mine, FS_K.map, FS_K.err, FS_K.filesOut, FS_K.filesIn]) localStorage.removeItem(k);
   localStorage.setItem(FS_K.fwd, '1');
@@ -9318,7 +9349,7 @@ async function fsyncForgetGo() {
 }
 async function fsyncProcessed(h) { const seen = lsJSON(FS_K.seen, {}), out = []; if (!h || h.kind === 'file' || typeof h.values !== 'function') return out; for await (const e of h.values()) { if (e && e.kind === 'file' && e.name !== FSYNC_MAIN && FSYNC_FILE_RE.test(e.name)) { try { const f = await e.getFile(); if (seen[e.name] === fsyncSig(f)) out.push(e.name); } catch (er) { logErr('fsync:list', er); } } } return out; }
 async function fsyncCleanup() {
-  const h = FSYNC.handle || (FSYNC.handle = await fsyncHandleGet()); if (!h || (await fsyncPerm(h, true)) !== 'granted') { openFsyncSheet('replace', { text: 'Нет доступа к папке', bad: true }); return 0; }
+  const h = await fsyncHandleNow(); if (!h || (await fsyncPerm(h, true)) !== 'granted') { openFsyncSheet('replace', { text: 'Нет доступа к папке', bad: true }); return 0; }
   const names = await fsyncProcessed(h); let n = 0;
   for (const name of names) { try { await h.removeEntry(name); n++; } catch (e) { logErr('fsync:cleanup', e); } }
   const seen = lsJSON(FS_K.seen, {}); for (const name of names) delete seen[name]; localStorage.setItem(FS_K.seen, JSON.stringify(seen));
@@ -15493,14 +15524,17 @@ async function pairScan() {
     let det = null; try { if (typeof BarcodeDetector === 'function') det = new BarcodeDetector({ formats: ['qr_code'] }); } catch (e) { det = null; }
     const from = Date.now(); let n = 0;
     const step = async () => {
+      if (run === PAIR_SCAN.run && document.visibilityState === 'hidden') { pairCamOff(); return; }
       if (!live()) { if (run === PAIR_SCAN.run) pairScanStop(); return; }
       let text = '';
       if (v.videoWidth) {
         if (det) { try { const r = await det.detect(v); text = (r.find(x => pairCodeOf(x.rawValue)) || r[0] || {}).rawValue || ''; } catch (e) { det = null; } }
+        if (run !== PAIR_SCAN.run) return;
         if (!text) { try { text = qrReadFrom(v, v.videoWidth, v.videoHeight, [900, 1300, 1800][n++ % 3], 900); } catch (e) { logErr('pair:frame', e); pairScanStop(); box.innerHTML = `<div class="info-box warning" role="alert">${esc(pairCamFail('кадр не читается'))}</div>`; return; } }
       }
       if (!live()) { if (run === PAIR_SCAN.run) pairScanStop(); return; }
       if (text) { pairScanStop(); pairCodeTake(text); return; }
+      if (!v.videoWidth && Date.now() - from > 10000) { pairScanStop(); box.innerHTML = `<div class="info-box warning" role="alert" id="pair-cam-bad">${esc(pairCamFail('нет изображения'))}</div>`; return; }
       const h = document.getElementById('pair-video-hint');
       if (h && Date.now() - from > 12000) h.textContent = 'Пока не читается. Поднесите ближе, держите ровно, прибавьте яркость экрана с кодом — или нажмите «' + (pairTouch() ? 'Сфотографировать код' : 'Выбрать снимок') + '».';
       PAIR_SCAN.timer = setTimeout(step, 120);
@@ -23759,6 +23793,7 @@ const IMPORT_MAX_ROWS = 5000;
 const IMPORT_MAX_UNPACKED = 64 * 1024 * 1024;
 function importDecode(buf) {
   const u8 = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+  if (u8.length > 1 && ((u8[0] === 0xFF && u8[1] === 0xFE) || (u8[0] === 0xFE && u8[1] === 0xFF))) return new TextDecoder(u8[0] === 0xFF ? 'utf-16le' : 'utf-16be').decode(u8);
   let t; try { t = new TextDecoder('utf-8', { fatal: true }).decode(u8); } catch (e) { t = new TextDecoder('windows-1251').decode(u8); }
   return t;
 }
@@ -23833,19 +23868,24 @@ async function importInflate(bytes, method) {
 }
 function importZipEntries(buf) {
   const u8 = buf instanceof Uint8Array ? buf : new Uint8Array(buf), dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength), out = {};
-  let eocd = -1; for (let i = u8.length - 22; i >= Math.max(0, u8.length - 70000); i--) if (dv.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+  if (u8.length > 8 && dv.getUint32(0) === 0xD0CF11E0) throw new Error('файл защищён паролем или сохранён в старом формате — откройте его, снимите пароль и сохраните заново');
+  let eocd = -1; for (let i = u8.length - 22; i >= Math.max(0, u8.length - 70000); i--) if (dv.getUint32(i, true) === 0x06054b50) { const at = dv.getUint32(i + 16, true); if (dv.getUint16(i + 10, true) && (at === 0xFFFFFFFF || (at + 46 <= i && dv.getUint32(at, true) === 0x02014b50))) { eocd = i; break; } }
   if (eocd < 0) throw new Error('это не zip-файл (.xlsx)');
-  const n = dv.getUint16(eocd + 10, true); let p = dv.getUint32(eocd + 16, true);
+  const n = dv.getUint16(eocd + 10, true), torn = 'архив повреждён — скачайте или сохраните файл заново'; let p = dv.getUint32(eocd + 16, true);
+  if (p === 0xFFFFFFFF || n === 0xFFFF) throw new Error('архив этого вида не читается — откройте файл и сохраните заново');
   for (let k = 0; k < n; k++) {
-    if (dv.getUint32(p, true) !== 0x02014b50) break;
+    if (p + 46 > u8.length || dv.getUint32(p, true) !== 0x02014b50) throw new Error(torn);
+    const locked = !!(dv.getUint16(p + 8, true) & 1);
     const method = dv.getUint16(p + 10, true), csize = dv.getUint32(p + 20, true), nlen = dv.getUint16(p + 28, true), elen = dv.getUint16(p + 30, true), clen = dv.getUint16(p + 32, true), off = dv.getUint32(p + 42, true);
     const name = new TextDecoder().decode(u8.subarray(p + 46, p + 46 + nlen));
-    out[name] = { method, csize, off, bytes: async () => { const ln = dv.getUint16(off + 26, true), le = dv.getUint16(off + 28, true), start = off + 30 + ln + le; return importInflate(u8.subarray(start, start + csize), method); } };
+    out[name] = { method, csize, off, bytes: async () => { if (locked) throw new Error('файл защищён паролем'); if (off + 30 > u8.length) throw new Error(torn); const ln = dv.getUint16(off + 26, true), le = dv.getUint16(off + 28, true), start = off + 30 + ln + le; if (start + csize > u8.length) throw new Error(torn); return importInflate(u8.subarray(start, start + csize), method); } };
     p += 46 + nlen + elen + clen;
   }
   return out;
 }
 const importColIdx = ref => { const m = /^([A-Z]+)/.exec(ref); if (!m) return 0; let n = 0; for (const ch of m[1]) n = n * 26 + (ch.charCodeAt(0) - 64); return n - 1; };
+const importTs = s => [...String(s || '').replace(/<rPh[\s>][\s\S]*?<\/rPh>/g, '').matchAll(/<t(?:\s[^>]*?)?(?:\/>|>([\s\S]*?)<\/t>)/g)].map(m => importXmlText(m[1] || '')).join('');
+const importNum = s => (/^-?\d+(?:\.\d+)?E[+-]?\d+$/i.test(s) && Number.isSafeInteger(Number(s)) ? String(Number(s)) : s);
 async function importFirstSheet(z, td) {
   let list = [];
   try {
@@ -23862,18 +23902,19 @@ async function importParseXlsx(buf) {
   const z = importZipEntries(buf), td = new TextDecoder();
   const sheetName = (await importFirstSheet(z, td)) || Object.keys(z).filter(k => /^xl\/worksheets\/sheet\d+\.xml$/i.test(k)).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }))[0];
   if (!sheetName) throw new Error('в файле нет листов Excel');
-  const shared = []; if (z['xl/sharedStrings.xml']) { const xml = td.decode(await z['xl/sharedStrings.xml'].bytes()); for (const si of xml.matchAll(/<si>([\s\S]*?)<\/si>/g)) shared.push([...si[1].matchAll(/<t[^>]*>([\s\S]*?)<\/t>/g)].map(t => importXmlText(t[1])).join('')); }
+  const shared = []; if (z['xl/sharedStrings.xml']) { const xml = td.decode(await z['xl/sharedStrings.xml'].bytes()); for (const si of xml.matchAll(/<si(?:\s[^>]*?)?(?:\/>|>([\s\S]*?)<\/si>)/g)) shared.push(importTs(si[1])); }
   const xml = td.decode(await z[sheetName].bytes()), rows = [];
   for (const rm of xml.matchAll(/<row[^>]*>([\s\S]*?)<\/row>/g)) {
     const row = [];
     for (const cm of rm[1].matchAll(/<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g)) {
       const attrs = cm[1], inner = cm[2] || '', r = /\br="([A-Z]+)\d*"/.exec(attrs), t = /\bt="(\w+)"/.exec(attrs); const idx = r ? importColIdx(r[1]) : row.length; let v = '';
       const vm = /<v>([^<]*)<\/v>/.exec(inner), is = /<is>([\s\S]*?)<\/is>/.exec(inner);
-      if (t && t[1] === 's' && vm) v = shared[+vm[1]] || ''; else if (t && t[1] === 'inlineStr' && is) v = [...is[1].matchAll(/<t[^>]*>([\s\S]*?)<\/t>/g)].map(x => importXmlText(x[1])).join(''); else if (t && t[1] === 'b' && vm) v = vm[1] === '1' ? 'да' : 'нет'; else if (vm) v = importXmlText(vm[1]);
+      if (t && t[1] === 's' && vm) v = shared[+vm[1]] || ''; else if (t && t[1] === 'inlineStr' && is) v = importTs(is[1]); else if (t && t[1] === 'b' && vm) v = vm[1] === '1' ? 'да' : 'нет'; else if (vm) v = t && t[1] !== 'n' ? importXmlText(vm[1]) : importNum(vm[1].trim());
       while (row.length < idx) row.push(''); row[idx] = String(v).trim();
     }
     if (row.some(Boolean)) rows.push(row);
   }
+  if (z['xl/workbook.xml'] && /<(?:\w+:)?workbookPr\b[^>]*\bdate1904\s*=\s*["'](?:1|true)["']/i.test(td.decode(await z['xl/workbook.xml'].bytes()))) rows.d1904 = true;
   return rows;
 }
 const importNorm = s => String(s || '').toLowerCase().replace(/ё/g, 'е').replace(/\s+/g, ' ').trim();
@@ -23892,11 +23933,11 @@ function importGuess(headers, target) {
   }
   return map;
 }
-function importDate(v) {
+function importDate(v, d1904) {
   const s = String(v || '').trim(); if (!s) return '';
   let m = /^(\d{1,2})[./-](\d{1,2})[./-](\d{2,4})$/.exec(s); if (m) { const y = m[3].length === 2 ? (+m[3] > new Date().getFullYear() % 100 ? 1900 : 2000) + +m[3] : +m[3]; return y + '-' + String(+m[2]).padStart(2, '0') + '-' + String(+m[1]).padStart(2, '0'); }
   m = /^(\d{4})-(\d{2})-(\d{2})/.exec(s); if (m) return m[1] + '-' + m[2] + '-' + m[3];
-  if (/^\d{3,5}(\.\d+)?$/.test(s) && +s > 366 && +s < 80000 && !(+s >= 1900 && +s <= 2100)) { const d = new Date(Date.UTC(1899, 11, 30) + Math.floor(+s) * 864e5); return d.toISOString().slice(0, 10); }
+  if (/^\d{3,5}(\.\d+)?$/.test(s) && +s > 366 && +s < 80000 && !(+s >= 1900 && +s <= 2100)) { const d = new Date(Date.UTC(1899, 11, 30) + (Math.floor(+s) + (d1904 ? 1462 : 0)) * 864e5); return d.toISOString().slice(0, 10); }
   return '';
 }
 function importRows(rows, map, target, hasHeader) {
@@ -23904,7 +23945,7 @@ function importRows(rows, map, target, hasHeader) {
   const body = hasHeader === false ? rows : rows.slice(1), out = [];
   body.slice(0, IMPORT_MAX_ROWS).forEach((r, i) => {
     const o = { _row: i + (hasHeader === false ? 1 : 2) };
-    for (const [key] of t.fields) { const idx = map[key]; if (idx === undefined || idx === null || idx < 0) continue; let v = String(r[idx] == null ? '' : r[idx]).replace(/\s+/g, ' ').trim(); if (key === 'inn') v = v.replace(/\D/g, ''); if (key === 'birthDate') v = importDate(v); o[key] = v; }
+    for (const [key] of t.fields) { const idx = map[key]; if (idx === undefined || idx === null || idx < 0) continue; let v = String(r[idx] == null ? '' : r[idx]).replace(/\s+/g, ' ').trim(); if (key === 'inn') v = v.replace(/\D/g, ''); if (key === 'birthDate') v = importDate(v, rows.d1904); o[key] = v; }
     if (Object.keys(o).some(k => k !== '_row' && o[k])) out.push(o);
   });
   return out;
@@ -32180,7 +32221,7 @@ ${typeof helpFig === 'function' ? helpFig('zaoch') : ''}
 <p><b>Фото → PDF.</b> Карточка дела → «Фото → PDF»: «Снять страницу» (камера телефона; в приложении для Android — с версии 1.30, прежние открывали галерею) или «Выбрать фото» (несколько сразу); страницы можно повернуть, переставить стрелками и убрать. Лишние края (стол, пальцы, соседний лист) — кнопка ✂ «Обрезать края» у страницы: под ней появляются четыре ползунка «Сверху», «Снизу», «Слева», «Справа» (до 45 % каждый) и снимок, на котором срезаемые края затемнены; в строке страницы — «края обрезаны». «Без обрезки» возвращает снимок целиком, «Готово» закрывает ползунки; поворот страницы поворачивает и обрезку. «Сохранить PDF в дело» собирает один PDF (каждая страница уменьшается до 1600 точек и обрезается, лист A4 по ориентации снимка) и кладёт его в документы дела с выбранным видом. После сохранения — «Поделиться PDF»: телефон предложит, куда отправить файл (Яндекс Диск, Telegram, почта); сама программа ничего не отправляет. В приложении для Android сначала спросит, открыть файл или отправить. Где такого меню нет — «Скачать PDF». Та же кнопка — у любого PDF в «Документах» дела: нажмите документ, она рядом с «Открыть файл». Если во время загрузки снимков открыть «Фото → PDF» другого дела, загрузка останавливается — снимки одного дела не попадают в другое. Пока выбранные фото ещё загружаются, «Сохранить PDF в дело» отвечает «Подождите: ещё загружаются выбранные фото» — PDF собирается со всеми выбранными страницами.</p>
 <p id="help-tpl-now"><b>В какой суд документ</b> (с версии 465). Ходатайство, заявление об ознакомлении и сопроводительное письмо адресуются в суд той инстанции, где дело сейчас: оттуда же номер дела, судья и ордер. Дело в апелляции, а её суд в карточке не указан — на его месте «[УКАЗАТЬ: …]», суд первой инстанции не подставляется. Заявления о копии решения, о мотивированном решении, об отмене заочного решения, о судебных расходах и об исполнительном листе идут в суд первой инстанции — по ордеру на неё. В своих шаблонах для суда, где дело сейчас, — поля {{ТекущийСуд}}, {{АдресТекущегоСуда}}, {{НомерВТекущемСуде}}, {{ТекущийСудья}}; {{Суд}} — по-прежнему первая инстанция. Готовая апелляционная жалоба — для гражданских, арбитражных и административных дел по КАС; по уголовным делам и делам об административных правонарушениях она не предлагается.</p>
 <p id="help-tpl-check"><b>Чьи данные в документе</b> (с версии 455). Паспорт, адрес и платежи берутся только у того доверителя, который записан в деле. Если имя в деле и выбранная карточка не совпадают, реквизиты не подставляются — программа об этом скажет: «Изменить» → выберите доверителя из списка. Документ в суд без суда в карточке дела открывает отправление с пустым адресатом.</p>
-<p><b>Шаблон из своего файла Word.</b> Подготовьте в Word свой документ — с бланком, шрифтами, таблицами — и впишите поля: {{Суд}}, {{Доверитель:род}}, {{НомерВСуде}}. Затем «Настройки» → «Шаблоны документов» → «Из файла Word». Список полей и образец — кнопка «Поля для Word» там же. Шаблон появится среди своих в «Документах» дела: программа подставит данные, оформление останется вашим; в листе показан только текст. Файл — .docx до 200 КБ. Условия {{#если …}} работают, повторы {{#каждый …}} и готовые таблицы — нет.</p>
+<p><b>Шаблон из своего файла Word.</b> Подготовьте в Word свой документ — с бланком, шрифтами, таблицами — и впишите поля: {{Суд}}, {{Доверитель:род}}, {{НомерВСуде}}. Затем «Настройки» → «Шаблоны документов» → «Из файла Word». Список полей и образец — кнопка «Поля для Word» там же. Шаблон появится среди своих в «Документах» дела: программа подставит данные, оформление останется вашим; в листе показан только текст. Файл — .docx до 200 КБ. Если в нём остались исправления (рецензирование) или примечания Word, программа предупредит: получатель документа увидел бы и удалённый текст — примите исправления и удалите примечания в Word, затем «Заменить файл» (с версии 474). Условия {{#если …}} работают, повторы {{#каждый …}} и готовые таблицы — нет.</p>
 <p id="help-tpl-kp"><b>Шаблон из своего КонсультантПлюс.</b> «Настройки» → «Шаблоны документов» → «Из КонсультантПлюс». Откройте форму в своём КонсультантПлюс, выделите её (Ctrl+A), скопируйте (Ctrl+C), вставьте в поле и нажмите «Найти пропуски» — либо выберите файл .docx. Программа покажет каждое место «____» с текстом вокруг и предложит поле: суд, дело, доверитель, противная сторона, их адреса и ИНН, дата. Если доверитель в форме — вторая сторона, выберите это в строке «Кто в этой форме ваш доверитель». С версии 467 узнаются и участники уголовных дел и дел по КоАП: защитник — это вы, обвиняемый, подсудимый, осуждённый, потерпевший, гражданский истец, лицо, в отношении которого ведётся производство. Неузнанное останется отметкой «[УКАЗАТЬ: …]». «Сохранить шаблон» — и он среди своих в «Документах» дела. Образец, заполненный вымышленными данными, тоже подойдёт: шапка заменится полями, а имена, даты и суммы в самом тексте поправьте сами. Текст формы никуда не отправляется и хранится только в вашей базе.</p>
 <p><b>Подача документов.</b> В карточке дела — список «Документы» (файлы писем и документы по шаблонам) с отметкой: «готов к подаче» или «подан …». Нажатие открывает лист документа: «Открыть файл», «Готов к подаче» и блок «Подача» — дата, способ (нарочно, Почта России, «Мой арбитр», ГАС «Правосудие», электронная почта суда, иное), куда подан, входящий номер. Если в деле есть открытые сроки, можно выбрать тот, под который готовился документ, и отметить его исполненным подачей (программа предлагает срок по названию документа; флажок можно снять). «Подано» записывает подачу в журнал дела. Документ по шаблону в суд (ходатайство, жалоба, заявление) при «В документы дела» сразу становится «готов к подаче»; со следующего дня на «Сегодня» — строка «Документ готов, не подан N дней» с кнопкой «Подано». «Снять отметку о подаче» возвращает документ в «готов к подаче» и снова открывает срок, который закрыла эта подача; если срок после подачи изменили (исполнили иначе, закрыли другим документом), программа его не трогает и говорит об этом. У поданного документа срок, закрытый подачей, остаётся в списке с пометкой «исполнен этой подачей»: правка входящего номера, даты или адресата связь не меняет; если выбрать другой срок или снять флажок, прежний срок снова в работе. Если при подаче срок записать не удалось, программа так и пишет: «Подача сохранена, но срок не отмечен исполненным». Два подходящих срока с одним названием (например, разных рассмотрений) программа не выбирает сама — выберите в списке; срок прежнего рассмотрения помечен «прежнее рассмотрение». Исправили дату подачи того же документа — дата исполнения срока, закрытого этой подачей, исправляется вместе с ней; если дату исполнения уже меняли в карточке срока, она остаётся, а программа так и пишет.</p>
 ${typeof helpFig === 'function' ? helpFig('filing') : ''}
@@ -32204,7 +32245,7 @@ ${typeof helpFig === 'function' ? helpFig('docdiff') : ''}
 <p id="help-dl-twins"><b>Повторы одного срока</b> (с версии 426). Если один и тот же срок записан несколько раз, с одной датой и одним основанием, программа при запуске оставляет одну запись и переносит на неё ваше подтверждение, заметки и отметку «Выполнен». Если у повторов разные даты или один уже выполнен, а другой нет, выбор за вами: «Проверка данных» → «Сроки-двойники». Подтверждённую вами дату обмен между устройствами не заменяет: другая дата с другого устройства появится отдельным сроком (с версии 432).</p>
 <p id="help-lead-same"><b>Однофамильцы.</b> Если в реестре есть доверитель с тем же именем, но с другим телефоном или почтой, при создании дела из обращения программа спросит, тот ли это человек (с версии 455).</p>
 <h3>Импорт из файла</h3>
-<p>Переезд из Excel или другой программы: «Доверители» или «Дела» → «Импорт» (или «Настройки» → «Документы» → «Импорт из файла»). Подойдут таблица CSV (в Excel — «Сохранить как» → «CSV (разделители — запятые)»; разделитель «;», «,» или табуляция, кодировка Windows-1251 или UTF-8), книга Excel (.xlsx, читается первый по порядку вкладок лист, скрытые не в счёт) и контакты телефона (.vcf — «Экспорт контактов» в приложении контактов). В первой строке файла — заголовки колонок: программа сама подберёт поля («ФИО», «Телефон», «ИНН», «Адрес»; для дел — «Номер дела», «Доверитель», «Предмет», «Суд», «Ответчик»), сопоставление можно поправить списками. Если в таблице CSV есть незакрытая кавычка или строки с другим числом ячеек, программа предупредит и назовёт номера строк: колонки в них могли сдвинуться. Перед записью показывается, сколько строк добавится и какие пропущены: без ФИО или доверителя, с таким же телефоном, ИНН или ФИО (доверители), с занятым номером (дела). Дело без номера получает следующий свободный «Д-N/год»; доверитель дела, которого нет в базе, создаётся один раз на все его дела. Файл читается на этом устройстве и никуда не отправляется. Без лицензии действует предел новых записей в месяц.</p>
+<p>Переезд из Excel или другой программы: «Доверители» или «Дела» → «Импорт» (или «Настройки» → «Документы» → «Импорт из файла»). Подойдут таблица CSV (в Excel — «Сохранить как» → «CSV (разделители — запятые)»; разделитель «;», «,» или табуляция, кодировка Windows-1251 или UTF-8, с версии 474 — и «Текст Юникод»), книга Excel (.xlsx, читается первый по порядку вкладок лист, скрытые не в счёт; файл с паролем сначала сохраните без пароля) и контакты телефона (.vcf — «Экспорт контактов» в приложении контактов). В первой строке файла — заголовки колонок: программа сама подберёт поля («ФИО», «Телефон», «ИНН», «Адрес»; для дел — «Номер дела», «Доверитель», «Предмет», «Суд», «Ответчик»), сопоставление можно поправить списками. Если в таблице CSV есть незакрытая кавычка или строки с другим числом ячеек, программа предупредит и назовёт номера строк: колонки в них могли сдвинуться. Перед записью показывается, сколько строк добавится и какие пропущены: без ФИО или доверителя, с таким же телефоном, ИНН или ФИО (доверители), с занятым номером (дела). Дело без номера получает следующий свободный «Д-N/год»; доверитель дела, которого нет в базе, создаётся один раз на все его дела. Файл читается на этом устройстве и никуда не отправляется. Без лицензии действует предел новых записей в месяц.</p>
 <h3>Реквизиты по ИНН и подсказки адресов</h3>
 <p>Программа заполняет наименование, адрес, ОГРН и КПП организации или ИП по ИНН из ЕГРЮЛ/ЕГРИП и подсказывает адреса при вводе. Для этого нужен бесплатный ключ сервиса DaData — один раз: на другие ваши устройства он придёт сам при обмене (на сервере лежит внутри зашифрованной базы).</p>
 <ol><li>Откройте <a class="ext-link" href="https://dadata.ru/" target="_blank" rel="noopener noreferrer">dadata.ru</a> → «Регистрация» (электронная почта и пароль). Бесплатного тарифа хватает: 10 000 запросов в день.</li>
@@ -32348,7 +32389,7 @@ ${typeof helpFig === 'function' ? helpFig('key') : ''}
 ${typeof helpFig === 'function' ? helpFig('qr') : ''}
 <ol><li>На первом устройстве: «Синхронизация» → «Подключить телефон или планшет — QR-код». Появится квадрат с узором и срок действия кода (24 часа). Кнопки нет — сначала на этом устройстве введите пароль шифрования и проверьте связь (шаг 1).</li>
 <li>На телефоне откройте программу <b>так, как будете ею пользоваться</b>: значок на экране «Домой» (iPhone), приложение «Санегор» (Android) или браузер. У значка, приложения и браузера настройки свои — подключать нужно там, где будете работать.</li>
-<li>«Ещё» → «Синхронизация» → «Сервер уже есть на другом устройстве» (или «Подключиться по QR-коду»; кнопка показывается, пока на этом устройстве сервер не подключён и не проверен; если он уже подключён — сначала «Отключить сервер») → «Сканировать QR-код» → наведите камеру на квадрат, чтобы он был виден целиком, почти во всю ширину. Телефон спросит разрешение на камеру — разрешите.</li>
+<li>«Ещё» → «Синхронизация» → «Сервер уже есть на другом устройстве» (или «Подключиться по QR-коду»; кнопка показывается, пока на этом устройстве сервер не подключён и не проверен; если он уже подключён — сначала «Отключить сервер») → «Сканировать QR-код» → наведите камеру на квадрат, чтобы он был виден целиком, почти во всю ширину. Телефон спросит разрешение на камеру — разрешите. Нет изображения 10 секунд — камера выключится, и программа подскажет другой способ (с версии 474).</li>
 <li id="help-qr-before">Перед подключением проверьте номер сборки на обоих устройствах: «Настройки» → вверху «Сборка …». На iPhone новая сборка приходит, когда программу закрыли и открыли снова; программа сама предложит «Обновить». Подключились по ошибке в Safari, а не со значка, — ничего страшного: пройдите те же шаги в программе со значка.</li>
 <li id="help-qr-photo"><b>Камера не открылась или код не читается</b> (с версии 422): там же «Сфотографировать код» — снимите квадрат, программа прочитает его со снимка; «Выбрать снимок» — если фото уже есть. Снимок никуда не отправляется и в программе не сохраняется. Код не читается — прибавьте яркость экрана первого устройства и держите телефон ровно, квадрат — целиком. Обычной камерой телефона код не снимайте: она откроет браузер, а у него своя, отдельная база — к значку «Санегор» и приложению подключение не попадёт. Другой способ — на первом устройстве «Скопировать код» и передать код на телефон письмом самому себе.</li>
 <li>Введите пароль шифрования базы — тот же, что на первом устройстве (не секретный код сервера) → «Подключиться». Должно появиться: «Подключено. С сервера: новых записей — …». Программа сама проверит связь и загрузит базу.</li></ol>
@@ -35351,11 +35392,13 @@ const DTX_MAX = 200 * 1024, DTX_ALL_MAX = 1024 * 1024;
 const DTX_PART = /^word\/(document|header\d*|footer\d*|footnotes|endnotes)\.xml$/;
 const dtxB64Bytes = b => { const s = atob(b), a = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) a[i] = s.charCodeAt(i); return a; };
 function dtxScan(xml) {
-  const re = /<w:p(?=[\s>])[^>]*?(\/?)>|<\/w:p>|<w:t(?=[\s>])[^>]*?(\/?)>|<w:tc(?=[\s>])|<\/w:tc>/g, ts = [], ps = [], st = []; let m;
+  const re = /<w:p(?=[\s>])[^>]*?(\/?)>|<\/w:p>|<w:t(?=[\s>])[^>]*?(\/?)>|<w:tc(?=[\s>])|<\/w:tc>|<w:tab\s*\/?>|<w:(?:br|cr)(?=[\s/>])[^>]*>|<w:noBreakHyphen\s*\/?>/g, ts = [], ps = [], st = []; let m, sep = '';
   while ((m = re.exec(xml))) {
+    if (/^<w:(?:tab|br|cr|noBreakHyphen)/.test(m[0])) { sep += /^<w:tab/.test(m[0]) ? '\t' : /^<w:no/.test(m[0]) ? '-' : '\n'; continue; }
+    if (/^<\/?w:p[\s>]/.test(m[0])) sep = '';
     if (m[0] === '</w:p>') { const p = st.pop(); if (p !== undefined) ps[p].e = re.lastIndex; }
     else if (/^<w:p[\s>]/.test(m[0])) { if (!m[1]) { ps.push({ s: m.index, e: 0 }); st.push(ps.length - 1); } }
-    else if (/^<w:t[\s>]/.test(m[0]) && !m[2] && st.length) { const end = xml.indexOf('</w:t>', re.lastIndex); if (end < 0) break; ts.push({ p: st[st.length - 1], s: m.index, e: end + 6, text: importXmlText(xml.slice(re.lastIndex, end)) }); re.lastIndex = end + 6; }
+    else if (/^<w:t[\s>]/.test(m[0]) && !m[2] && st.length) { const end = xml.indexOf('</w:t>', re.lastIndex); if (end < 0) break; ts.push({ p: st[st.length - 1], s: m.index, e: end + 6, text: importXmlText(xml.slice(re.lastIndex, end)), sep }); sep = ''; re.lastIndex = end + 6; }
   }
   return { ts, ps };
 }
@@ -35397,11 +35440,13 @@ function dtxFill(xml, M) {
   ops.sort((a, b) => b[0] - a[0]); let out = xml; for (const [s, e, v] of ops) out = out.slice(0, s) + v + out.slice(e);
   return { xml: out, miss, unknown, fills, open, each };
 }
-function dtxText(xml) { const { ts } = dtxScan(xml), out = []; let last = -1; ts.forEach(t => { if (t.p !== last) out.push(''); last = t.p; out[out.length - 1] += t.text; }); return out.filter(s => s.trim()).join('\n\n'); }
+const dtxShown = xml => String(xml).replace(/<(mc:Fallback|w:moveFrom)(?:\s[^>]*?)?(?:\/>|>[\s\S]*?<\/\1>)/g, '');
+const dtxMarks = files => { const td = new TextDecoder(), s = f => (typeof f.data === 'string' ? f.data : td.decode(f.data)); return files.some(f => (DTX_PART.test(f.name) && /<w:(?:del|ins|moveFrom|moveTo|\w+Change)\s/.test(s(f))) || (f.name === 'word/comments.xml' && /<w:comment\s/.test(s(f)))); };
+function dtxText(xml) { const { ts } = dtxScan(dtxShown(xml)), out = []; let last = -1; ts.forEach(t => { if (t.p !== last) out.push(''); else out[out.length - 1] += t.sep; last = t.p; out[out.length - 1] += t.text; }); return out.filter(s => s.trim()).join('\n\n'); }
 async function dtxRead(bytes) {
-  let z = null; try { z = importZipEntries(bytes); } catch (e) { throw new Error('это не файл Word (.docx)'); }
+  let z = null; try { z = importZipEntries(bytes); } catch (e) { throw new Error(/парол|повреждён/.test(String(e && e.message)) ? e.message : 'это не файл Word (.docx)'); }
   if (!z['word/document.xml']) throw new Error('это не файл Word (.docx)');
-  const files = []; for (const n of Object.keys(z)) if (!/\/$/.test(n)) files.push({ name: n, data: await z[n].bytes() });
+  const files = []; let total = 0; for (const n of Object.keys(z)) if (!/\/$/.test(n)) { const data = await z[n].bytes(); total += data.length; if (total > IMPORT_MAX_UNPACKED) throw new Error('файл слишком велик после распаковки'); files.push({ name: n, data }); }
   return files;
 }
 async function dtxZip(files) {
@@ -35418,7 +35463,7 @@ async function dtxZip(files) {
   const out = new Uint8Array(off + size + 22); let p = 0; for (const a of [...parts, ...cd, e]) { out.set(a, p); p += a.length; } return out;
 }
 async function dtxBuild(b64, M, foot) {
-  const files = await dtxRead(dtxB64Bytes(b64)), r = { miss: [], unknown: [], fills: 0, open: 0, each: 0, key: '', left: 0 };
+  const files = await dtxRead(dtxB64Bytes(b64)), r = { miss: [], unknown: [], fills: 0, open: 0, each: 0, key: '', left: 0, marks: dtxMarks(files) };
   for (const f of files) {
     if (f.name === '[Content_Types].xml') { f.data = new TextDecoder().decode(f.data).replace('wordprocessingml.template.main+xml', 'wordprocessingml.document.main+xml'); continue; }
     if (!DTX_PART.test(f.name)) continue;
@@ -35436,10 +35481,10 @@ async function dtxOpenDoc(D, mode) {
   catch (e) { logErr('doctplx:build', e); toast('Документ не собран: ' + ((e && e.message) || e), true); return null; }
   D.docxBytes = r.bytes; D.lastXml = r.key; D.docxLeft = r.left;
   if (DOCTPL !== D) return null;
-  const warn = [r.unknown.length ? 'Незнакомые поля: ' + r.unknown.map(k => '{{' + k + '}}').join(', ') + ' — останутся в тексте как есть.' : '', r.open ? 'Условие не закрыто: проверьте пары {{#если …}} и {{/если}}.' : '', r.each ? 'Повтор {{#каждый …}} в файле Word не работает.' : ''].filter(Boolean).join(' ');
+  const warn = [r.marks ? 'В файле шаблона остались исправления или примечания Word — получатель увидит и удалённый текст. Примите исправления и удалите примечания в Word (вкладка «Рецензирование»).' : '', r.unknown.length ? 'Незнакомые поля: ' + r.unknown.map(k => '{{' + k + '}}').join(', ') + ' — останутся в тексте как есть.' : '', r.open ? 'Условие не закрыто: проверьте пары {{#если …}} и {{/если}}.' : '', r.each ? 'Повтор {{#каждый …}} в файле Word не работает.' : ''].filter(Boolean).join(' ');
   openSheet(D.tpl.title, `${typeof tplClWarn === 'function' ? tplClWarn(D.ctx) : ''}${r.miss.length ? `<div class="info-box warning" id="tpl-miss">Заполнить в Word: ${esc(r.miss.slice(0, 8).join('; '))}${r.miss.length > 8 ? ' и др.' : ''} — в документе отмечено «[УКАЗАТЬ: …]».</div>` : `<div class="info-box" id="tpl-miss">${r.fills ? 'Все поля заполнены из данных. Проверьте текст перед подписанием.' : 'В файле нет полей — документ скачается без изменений.'}</div>`}
     ${warn ? `<div class="info-box warning" id="tpl-unknown">${esc(warn)}</div>` : ''}
-    <div class="tpl-doc" id="dtx-view" data-tplk="${typeof tplOpenKey === 'function' ? tplOpenKey(D) : ''}">${r.text.split('\n\n').map(p => `<p class="tpl-l">${esc(p)}</p>`).join('')}</div>
+    <div class="tpl-doc" id="dtx-view" style="white-space:pre-wrap" data-tplk="${typeof tplOpenKey === 'function' ? tplOpenKey(D) : ''}">${r.text.split('\n\n').map(p => `<p class="tpl-l">${esc(p)}</p>`).join('')}</div>
     <p class="small muted">Здесь — только текст. Оформление, таблицы и бланк — как в вашем файле. Править — в Word после скачивания.</p>
     <div class="form-actions"><button type="button" class="button primary" id="tpl-docx" onclick="tplDocx()">${icon('cloud-download')}Скачать .docx</button>${D.kind === 'case' ? `<button type="button" class="button" id="tpl-save" onclick="tplSaveDoc()">${icon('briefcase-business')}В документы дела</button>` : ''}${D.kind !== 'client' ? `<button type="button" class="button" id="tpl-mail" onclick="tplToMail()">${icon('mail')}Отправление с этим документом</button>` : ''}</div>
     <div class="actions">${btn('Изменить шаблон', `openTplForm('${jsq(D.tpl.userId)}')`, 'small-btn', 'pencil')}</div>`, mode === 'replace' ? 'replace' : (sheetIsOpen() ? true : undefined));
@@ -35467,7 +35512,8 @@ async function dtxLoad(file, id) {
 }
 async function openDtxForm(id, mode) {
   const t = await getOne('templates', id); if (!t || !t.docx) { toast('Шаблон не найден', true); return; }
-  const lint = tplLint(t.body, tplKnownFields()), bad = lint.errors.concat(lint.warnings, /\{\{#каждый/i.test(t.body) ? ['повтор {{#каждый …}} в файле Word не работает'] : []);
+  let marks = false; try { marks = dtxMarks(await dtxRead(dtxB64Bytes(t.docx))); } catch (e) { logErr('doctplx:marks', e); }
+  const lint = tplLint(t.body, tplKnownFields()), bad = lint.errors.concat(lint.warnings, marks ? ['в файле остались исправления или примечания Word — получатель документа увидит и удалённый текст; примите исправления и удалите примечания в Word (вкладка «Рецензирование»), затем «Заменить файл»'] : [], /\{\{#каждый/i.test(t.body) ? ['повтор {{#каждый …}} в файле Word не работает'] : []);
   openSheet('Шаблон из файла Word', `<div class="form-grid">${wide(fInput('tpl-title', 'Название шаблона *', t.title, 'autocomplete="off"'))}</div>
     <div class="list-rows"><div><span class="muted">Файл</span><span>${esc(t.docxName || 'шаблон.docx')}</span></div></div>
     <div class="info-box${bad.length ? ' warning' : ''}" id="tpl-lint">${bad.length ? 'Проверьте: ' + esc(bad.join('; ')) + '.' : 'Файл в порядке: поля известны.'}</div>
@@ -36289,6 +36335,12 @@ async function phLoadImage(file) {
   const url = URL.createObjectURL(file);
   try { return await new Promise((res, rej) => { const im = new Image(); im.onload = () => res(im); im.onerror = () => rej(new Error('не изображение')); im.src = url; }); } finally { setTimeout(() => URL.revokeObjectURL(url), 30000); }
 }
+async function phShrink(img) {
+  if (!(Math.max(img.width || img.naturalWidth || 0, img.height || img.naturalHeight || 0) > PHPDF_MAX)) return img;
+  const cv = phCanvas(img, 0, null, PHPDF_MAX); let out = cv;
+  if (typeof createImageBitmap === 'function') try { out = await createImageBitmap(cv); cv.width = cv.height = 0; } catch (e) { out = cv; }
+  if (typeof img.close === 'function') img.close(); return out;
+}
 const docIsPdf = d => !!d && !!d.currentVersionId && (d.mime === 'application/pdf' || (!d.mime && /\.pdf$/i.test(d.fileName || '')));
 const docPdfAndroid = () => typeof AndroidApp !== 'undefined' && !!AndroidApp && typeof AndroidApp.shareBlob === 'function';
 function docPdfMenuOk() {
@@ -36341,7 +36393,7 @@ async function phAdd(input) {
   try {
   for (const f of list) {
     if (S.pages.length >= PHPDF_PAGES_MAX) { toast('Не больше ' + PHPDF_PAGES_MAX + ' страниц в одном документе', true); break; }
-    let img = null; try { img = await phLoadImage(f); } catch (e) { logErr('photopdf:load', e); toast('Не удалось открыть: ' + (f.name || 'файл'), true); }
+    let img = null; try { img = await phShrink(await phLoadImage(f)); } catch (e) { logErr('photopdf:load', e); toast('Не удалось открыть: ' + (f.name || 'файл'), true); }
     if (PHPDF !== S) return;
     if (img) S.pages.push({ id: uid('СТР'), img, rot: 0 });
   }
@@ -36388,7 +36440,7 @@ function phRotate(i) {
   phRender();
 }
 function phMove(i, d) { if (!PHPDF) return; const j = i + d, a = PHPDF.pages; if (j < 0 || j >= a.length) return; [a[i], a[j]] = [a[j], a[i]]; PHPDF.cropIdx = -1; phRender(); }
-function phDel(i) { if (!PHPDF) return; PHPDF.pages.splice(i, 1); PHPDF.cropIdx = -1; phRender(); }
+function phDel(i) { if (!PHPDF) return; const [d] = PHPDF.pages.splice(i, 1); if (!PHPDF.saving && d && d.img && typeof d.img.close === 'function') d.img.close(); PHPDF.cropIdx = -1; phRender(); }
 async function phSave() {
   const S = PHPDF; if (S && S.saving) return null; if (S) S.saving = true;
   try { return await phSaveRun(); } finally { if (S) S.saving = false; }
@@ -38463,7 +38515,7 @@ async function orgMergeDb(set, inc, setOf, now) {
   }
   for (const [s, r, upd] of stubs) if (!await orgPutIf(s, upd, orgCopy(r))) orgErr('merge_failed');
   for (const b of files) if (!await getOne('docBlobs', b.id)) await putRaw('docBlobs', orgCopy(b));
-  for (const v of inc.docVersions || []) if (v._purged) { if (await purgeRaw('docBlobs', v.id) !== true) orgErr('drop_failed'); }
+  for (const v of inc.docVersions || []) if (v._purged && !await getOne('docVersions', v.id)) { if (await purgeRaw('docBlobs', v.id) !== true) orgErr('drop_failed'); }
   bases[set] = at; await orgKvPut('org:base', bases);
 }
 function orgPutIf(s, upd, r) { return new Promise((res, rej) => { let done = false; const t = db.transaction(s, 'readwrite'), o = t.objectStore(s), g = o.get(r.id); g.onsuccess = () => { if (g.result && (g.result._upd || 0) === upd) { o.put(r); done = true; } }; t.oncomplete = () => res(done); t.onerror = t.onabort = () => rej(t.error || new Error('merge_failed')); }); }
