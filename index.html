@@ -10,8 +10,8 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Санегор">
 <link rel="manifest" id="manifest-placeholder">
-<meta name="build" content="24.12.2026 07:21 · e89bec36">
-<meta name="build-no" content="468">
+<meta name="build" content="24.12.2026 08:10 · 1dea4217">
+<meta name="build-no" content="470">
 <meta name="theme-color" content="#172c48">
 <title>Санегор</title>
 <style>
@@ -2405,12 +2405,12 @@ function purgedList() { return lsJSON('crm_purged', {}) || {}; }
 function purgedAdd(id, at) { const p = purgedList(); const lim = Date.now() - 730 * 864e5; for (const k of Object.keys(p)) if (p[k] < lim) delete p[k]; p[id] = Math.max(Date.now(), Number(at) || 0, Number(p[id]) || 0); const keys = Object.keys(p); if (keys.length > 10000) keys.sort((a, b) => p[a] - p[b]).slice(0, keys.length - 10000).forEach(k => delete p[k]); localStorage.setItem('crm_purged', JSON.stringify(p)); bumpSettings?.(); }
 async function purgedApply() { const p = purgedList(); const ids = Object.keys(p); purgedApply.lastFailed = 0; if (!ids.length) return 0; let n = 0, failed = 0; for (const st of STORES) { let rows; try { /* сборка 222 (Д-16): хранилища файлов — только ключи (версию проверяет транзакция purgeRaw) */ rows = (st === 'docBlobs' || st === 'docVersions') && typeof getAllKeys === 'function' ? (await getAllKeys(st)).map(id => ({ id, _upd: 0 })) : await getAllRaw(st); } catch (e) { failed++; continue; } for (const r of rows) if (r && p[r.id] && (r._upd || 0) < p[r.id]) { const ok = await purgeRaw(st, r.id, p[r.id]); if (ok === true) n++; else if (ok === false) failed++; } } purgedApply.lastFailed = failed; return n; }
 function purge(store, id) { return purgeRaw(store, id, null, true); }
-function purgeRaw(store, id, before, mark) {
+function purgeRaw(store, id, before, mark, at) {
   return new Promise(res => {
     let done = false, kept = false; const fin = v => { if (!done) { done = true; res(v); } };
     let t; try { t = tx(store, 'readwrite').transaction; } catch (e) { if (mark && mark !== 'dead') purgedAdd(id); storageWriteError(e); fin(false); return; }
     let os; try { os = t.objectStore(store); } catch (e) { if (mark && mark !== 'dead') purgedAdd(id); storageWriteError(e); fin(false); return; }
-    if (mark) { const g = os.get(id); g.onsuccess = () => { const cur = g.result; if (mark === 'dead' && cur && !cur._deleted) { kept = true; return; } purgedAdd(id, cur ? (Number(cur._upd) || 0) + 1 : 0); os.delete(id); }; g.onerror = () => { if (mark !== 'dead') purgedAdd(id); }; }
+    if (mark) { const g = os.get(id); g.onsuccess = () => { const cur = g.result; if (mark === 'dead' && cur && (!cur._deleted || (at && cur._deletedAt !== at))) { kept = true; return; } purgedAdd(id, cur ? (Number(cur._upd) || 0) + 1 : 0); os.delete(id); }; g.onerror = () => { if (mark !== 'dead') purgedAdd(id); }; }
     else if (before != null) { const g = os.get(id); g.onsuccess = () => { const cur = g.result; if (cur && (cur._upd || 0) >= before) { kept = true; return; } os.delete(id); }; }
     else os.delete(id);
     t.oncomplete = () => { if (!kept && typeof cloudTouch === 'function') cloudTouch(); fin(kept ? 'kept' : true); };
@@ -2500,6 +2500,7 @@ function dlMergeFields(win, lose) {
   return m;
 }
 function fieldStamps(obj, prev, ts) {
+  if (isInfoRef(obj)) infoStamps(obj, prev, ts);
   if (obj && Array.isArray(obj.deadlines)) {
     const pm = new Map((prev && Array.isArray(prev.deadlines) ? prev.deadlines : []).filter(d => d && d.id != null).map(d => [d.id, d]));
     const bare = d => { const o = Object.assign({}, d); delete o._u; delete o._ch; return JSON.stringify(o); };
@@ -2519,6 +2520,29 @@ function fieldStamps(obj, prev, ts) {
   if (obj && obj.procRecAt && typeof procRecSync === 'function') { try { if (procRecSync(obj, ch)) ch.procRec = ts; } catch (e) { if (typeof logErr === 'function') logErr('procRec', e); } }
   obj._ch = ch;
   return obj;
+}
+const isInfoRef = r => !!r && (r.id === 'courtInfo' || r.id === 'judgeInfo') && !!r.info && typeof r.info === 'object';
+const infoKeys = (a, b) => [...new Set([...Object.keys(a || {}), ...Object.keys(b || {})])];
+function infoMarks(r) {
+  const out = JSON.parse(JSON.stringify((r && r._infoCh) || {})); if (!r || r._infoCh) return out;
+  for (const n of Object.keys(r.info || {})) for (const k of Object.keys(r.info[n] || {})) (out[n] = out[n] || {})[k] = Number(r._upd || 0);
+  return out;
+}
+function infoStamps(obj, prev, ts) {
+  const a = (prev && prev.info) || {}, b = obj.info, ch = infoMarks(prev);
+  for (const n of infoKeys(a, b)) for (const k of infoKeys(a[n], b[n])) if (JSON.stringify((a[n] || {})[k]) !== JSON.stringify((b[n] || {})[k])) (ch[n] = ch[n] || {})[k] = ts;
+  obj._infoCh = ch;
+}
+function mergeInfoRef(cur, rec) {
+  const x = recNewer(cur, rec), y = x === cur ? rec : cur, m = JSON.parse(JSON.stringify(x)), cx = infoMarks(x), cy = infoMarks(y), ch = {}; m.info = {};
+  const mark1 = (c, r, n, k) => (c[n] || {})[k] !== undefined ? Number(c[n][k]) || 0 : (r.info[n] || {})[k] !== undefined ? 0 : -1, str = v => v === undefined ? '' : JSON.stringify(v);
+  const PAIR = ['oktmo', 'oktmoAt'], isP = k => PAIR.includes(k), mark = (c, r, n, k) => isP(k) ? Math.max(...PAIR.map(q => mark1(c, r, n, q))) : mark1(c, r, n, k), key = (r, n, k) => isP(k) ? JSON.stringify(PAIR.map(q => (r.info[n] || {})[q] || '')) : str((r.info[n] || {})[k]);
+  for (const n of infoKeys({ ...x.info, ...cx }, { ...y.info, ...cy })) for (const k of infoKeys({ ...x.info[n], ...cx[n] }, { ...y.info[n], ...cy[n] })) {
+    const tx = mark(cx, x, n, k), ty = mark(cy, y, n, k), vx = (x.info[n] || {})[k], vy = (y.info[n] || {})[k];
+    const v = tx !== ty ? (tx > ty ? vx : vy) : key(x, n, k) >= key(y, n, k) ? vx : vy;
+    if (v !== undefined) (m.info[n] = m.info[n] || {})[k] = v; (ch[n] = ch[n] || {})[k] = Math.max(tx, ty, 0);
+  }
+  m._infoCh = ch; return m;
 }
 const PROC_EL_SKIP = ['id', 'fields', 'fieldsCh', 'fieldsBy', 'fieldsByAlso', 'metaCh', 'updatedAt', 'createdAt'];
 const procElJ = v => JSON.stringify(v === undefined ? null : v);
@@ -2849,6 +2873,11 @@ async function mergeIncoming(parsed, allowSecrets, opts) {
       else {
         const curT = cur._upd || 0, newT = rec._upd || 0;
         if (curT === newT && recCanon(cur) === recCanon(rec)) { skipped++; continue; }
+        if (s === 'refs' && isInfoRef(cur) && isInfoRef(rec) && !cur._deleted && !rec._deleted) {
+          const m = mergeInfoRef(cur, rec); if (mergeOutcome(cur, rec, m) === 'skip') { skipped++; continue; }
+          m._upd = recBody(m) === recBody(rec) ? newT : Math.max(curT, newT) + 1;
+          if (!dry) { if (await writeRaw(s, m)) { updated++; CLOUD.dirty = true; } } else updated++; continue;
+        }
         { const dead = cur._deleted && !rec._deleted ? cur : rec._deleted && !cur._deleted ? rec : null;
           if (dead) { const live = dead === cur ? rec : cur, D = Number(dead._deletedAt || 0);
             if (D && !(Number(live._restoredAt || 0) > D)) {
@@ -4018,7 +4047,7 @@ function putMany(list, opts) {
   const stores = [...new Set(items.map(x => x[0]))], exList = opts && opts.expect ? (Array.isArray(opts.expect) ? opts.expect : [opts.expect]) : [];
   let stamp = Math.max(Date.now(), Math.min(Number(localStorage.getItem('crm_last_write_stamp') || 0), Date.now() + 86400000) + 1);
   for (const [store, obj] of items) {
-    if (store !== 'cases' && obj.caseNum && !obj.caseId && typeof CASES_BY_NUM === 'object' && CASES_BY_NUM[obj.caseNum]) obj.caseId = CASES_BY_NUM[obj.caseNum].id;
+    if (!(opts && opts.noLink) && store !== 'cases' && obj.caseNum && !obj.caseId && typeof CASES_BY_NUM === 'object' && CASES_BY_NUM[obj.caseNum]) obj.caseId = CASES_BY_NUM[obj.caseNum].id;
     obj._upd = stamp++; try { obj._device = deviceId(); } catch (e) { logErr('putMany:device', e); }
   }
   localStorage.setItem('crm_last_write_stamp', String(stamp - 1));
@@ -4029,7 +4058,7 @@ function putMany(list, opts) {
       if (i >= items.length) return; const [store, obj0, patch] = items[i], os = t.objectStore(store), g = os.get(obj0.id);
       g.onsuccess = () => {
         const cur = g.result || null; let obj = obj0;
-        if (typeof patch === 'function') { obj = patch(cur || obj0); if (!obj) { next(i + 1); return; } obj._upd = obj0._upd; obj._device = obj0._device; items[i][1] = obj; }
+        if (typeof patch === 'function') { try { obj = patch(cur || obj0, cur); } catch (e) { finish(false, e); try { t.abort(); } catch (e2) { /* штатно */ } return; } if (!obj) { next(i + 1); return; } obj._upd = obj0._upd; obj._device = obj0._device; items[i][1] = obj; }
         const ex = exList.find(x => x && x.store === store && x.id === obj.id);
         if (ex && ((ex.absent && cur) || (ex.mustExist && !cur))) { finish(false, new Error(ex.absent ? 'Запись появилась после сравнения (пришла с другого устройства или создана здесь) — сравните заново' : 'Запись удалена окончательно после сравнения — сравните заново')); try { t.abort(); } catch (e) { /* штатно */ } return; }
         if (ex && cur && !ex.absent) { const now = cur._upd || 0; if (now !== ex.upd && now !== ex.ack) { ex.conflict = { cur: JSON.parse(JSON.stringify(cur)), obj, at: Date.now() }; const msg = typeof formRecConflictText === 'function' && ex.snap ? formRecConflictText(ex, cur, obj) : (ex.msg || 'Запись изменили, пока она была открыта — откройте заново'); ex.ack = now; finish(false, new Error(msg)); try { t.abort(); } catch (e) { /* штатно */ } return; } }
@@ -4367,9 +4396,9 @@ if (typeof docVersionSave === 'function') {
   };
 }
 if (typeof purge === 'function') {
-  purge = async function (store, id) {
+  purge = async function (store, id, at) {
     const p0 = Number((purgedList() || {})[id] || 0);
-    const r = await purgeRaw(store, id, null, 'dead');
+    const r = await purgeRaw(store, id, null, 'dead', at);
     if (r === false && Number((purgedList() || {})[id] || 0) > p0) return 'pending';
     return r;
   };
@@ -8693,8 +8722,10 @@ function snapRbKind(store) { const t = typeof TRASH_STORES === 'object' ? TRASH_
 function snapRbPlan(local, snap) {
   const plan = { back: [], changed: [], extra: [] };
   const item = (store, cur, s, fields) => ({ store, id: (cur || s).id, kind: snapRbKind(store), name: snapRbName(store, cur && !cur._deleted ? cur : (s || cur)), fields, cur: cur || null, snap: s || null });
+  const own = new Map(); for (const c of ((snap || {}).cases || [])) if (c && c.number && !c._deleted) own.set(c.number, own.has(c.number) ? '' : c.id);
   for (const st of snapRbStores()) {
     const L = ((local || {})[st] || []).filter(r => snapRbOk(st, r)), S = ((snap || {})[st] || []).filter(r => snapRbOk(st, r));
+    if (st !== 'cases') S.forEach((r, i) => { if (r.caseNum && !r.caseId && own.get(r.caseNum)) S[i] = { ...r, caseId: own.get(r.caseNum) }; });
     const lm = new Map(L.map(r => [r.id, r])), sm = new Map(S.map(r => [r.id, r]));
     for (const s of S) {
       if (s._deleted) continue;
@@ -8702,14 +8733,16 @@ function snapRbPlan(local, snap) {
       if (!c || c._deleted) { plan.back.push(item(st, c, s, [])); continue; }
       const f = snapRbFields(st, c, s); if (f.length) plan.changed.push(item(st, c, s, f));
     }
-    if (!SNAPRB_NO_EXTRA.has(st)) for (const c of L) { if (c._deleted) continue; const s = sm.get(c.id); if (!s || s._deleted) plan.extra.push(item(st, c, s || null, [])); }
+    if (!SNAPRB_NO_EXTRA.has(st)) for (const c of L) { if (c._deleted) continue; const s = sm.get(c.id); if (!s || s._deleted) plan.extra.push({ ...item(st, c, s || null, []), extra: true }); }
   }
   return plan;
 }
 function snapRbBuild(items, now) {
   const list = [], expect = [], undo = [];
   for (const it of items || []) {
-    const obj = snapRbTarget(it.store, it.cur, it.snap, now); if (!obj) continue;
+    const obj = snapRbTarget(it.store, it.cur, it.extra ? null : it.snap, now); if (!obj) continue;
+    const w = it.extra && it.snap && it.snap._deletedWith, own = w && items.find(x => x.store === 'cases' && x.extra && x.id === w);
+    if (own && (it.cur.caseId ? it.cur.caseId === w : it.cur.caseNum === own.cur.number)) obj._deletedWith = w;
     list.push([it.store, obj]);
     expect.push(it.cur ? { store: it.store, id: it.id, upd: it.cur._upd || 0, ack: null, mustExist: true } : { store: it.store, id: it.id, upd: 0, ack: null, absent: true });
     undo.push([it.store, it.id, it.cur ? snapRbClone(it.cur) : null]);
@@ -8803,7 +8836,7 @@ async function snapRbWrite(items, undoOf) {
   if (!b.list.length) return { ok: true, n: 0 };
   if (NEXT_SYNC.busy) return { ok: false, error: 'идёт обмен — дождитесь его окончания и нажмите ещё раз' };
   NEXT_SYNC.busy = true; if (typeof syncStatusRender === 'function') syncStatusRender();
-  try { await putMany(b.list, { expect: b.expect }); }
+  try { await putMany(b.list, { expect: b.expect, noLink: true }); }
   catch (e) { logErr('snaprb:write', e); return { ok: false, error: String((e && e.message) || e).slice(0, 200) }; }
   finally { NEXT_SYNC.busy = false; if (typeof syncStatusRender === 'function') syncStatusRender(); }
   localStorage.removeItem(SNAPRB_UNDO_KEY);
@@ -9414,14 +9447,18 @@ async function innLookup(prefix) {
   const t = INN_TARGETS[prefix] || { name: prefix }, get = id => document.getElementById(id), inn = (get(prefix + 'Inn') || {}).value || '';
   if (!innValid(inn)) { toast('ИНН — 10 цифр (организация) или 12 (ИП, физлицо)', true); return; }
   if (!DADATA.token) { toast(DADATA_NO_KEY, true); return; }
+  const was = new Map([t.name, prefix + 'Addr', prefix + 'Zip', prefix + 'Ogrn', prefix + 'Kpp', t.type].filter(Boolean).map(id => [id, get(id)]).filter(([, el]) => el).map(([id, el]) => [id, { el, v: el.value }])), kept = [];
   toast('Ищу в ЕГРЮЛ / ЕГРИП…');
   try {
     const f = partyToFields(await dadataParty(inn)); if (!f) { toast('Не найдено — проверьте ИНН', true); return; }
     if (innDigits((get(prefix + 'Inn') || {}).value || '') !== innDigits(inn) || (f.inn && innDigits(f.inn) !== innDigits(inn))) { toast('ИНН изменился — нажмите «По ИНН» ещё раз', true); return; }
-    const set = (id, v) => { const el = get(id); if (el && v) { el.value = v; el.dispatchEvent(new Event('change', { bubbles: true })); } };
+    if ([...was].some(([id, w]) => get(id) !== w.el)) { toast('Форма открыта заново — нажмите «По ИНН» ещё раз', true); return; }
+    const mine = new Map([...was].filter(([, w]) => w.el.value !== w.v).map(([id, w]) => [id, w.el.value]));
+    const set = (id, v) => { const el = get(id); if (mine.has(id)) { if (v && mine.get(id) !== v) kept.push(id); return; } if (el && v) { el.value = v; el.dispatchEvent(new Event('change', { bubbles: true })); } };
     set(t.name, f.name); set(prefix + 'Addr', f.zip && get(prefix + 'Zip') ? partyEgrAddr(f) || f.addr : f.addr); set(prefix + 'Zip', f.zip); set(prefix + 'Ogrn', f.ogrn); set(prefix + 'Kpp', f.kpp); if (t.type) set(t.type, f.type);
+    mine.forEach((v, id) => { was.get(id).el.value = v; }); if (get(prefix + 'Inn')) get(prefix + 'Inn').value = inn;
     if (f.statusText) toast('Внимание: организация ' + f.statusText + (prefix === 'cf-opp' ? ' — проверьте правопреемника' : ''), true);
-    else toast('Реквизиты заполнены' + (f.ogrn ? ' · ОГРН ' + f.ogrn : '') + (f.head ? ' · руководитель: ' + f.head : ''));
+    else toast((kept.length ? 'Реквизиты найдены; поля, которые вы исправили за это время, не изменены' : 'Реквизиты заполнены') + (f.ogrn ? ' · ОГРН ' + f.ogrn : '') + (f.head ? ' · руководитель: ' + f.head : ''));
   } catch (e) { logErr('dadata:party', e); toast(dadataErrText(e), true); }
 }
 function fAddr(id, label, val, zipId) {
@@ -9593,14 +9630,15 @@ const mailIsPostal = m => !!m && (!m.channel || m.channel === 'Почта Рос
 function mailStatusKind(m) {
   if (!mailIsPostal(m)) return m.needsAction ? 'action' : 'done';
   const s = (m.status || '') + ' ' + ((m.history || []).map(h => h.oper).join(' '));
-  if (/вручен[а-яё]*\s+отправителю|возврат/i.test(m.status || '')) return 'problem';
-  if (/Вручение|Получено адресатом|Вручено/i.test(m.status || '')) return 'delivered';
+  if (/вручен[а-яё]*\s+отправителю|возврат/i.test(m.status || '') || /^\s*(вручение\s+—\s+)?отправителю/i.test(m.status || '')) return 'problem';
+  if (/Вручение|Получено адресатом|Вручено|^\s*адресату\s+(почтальоном|курьером|электронно)/i.test(m.status || '')) return 'delivered';
   if (/Неудачная|Возврат|Уничтожен|Утрачен|Истек срок/i.test(s)) return 'problem';
   if (m.status) return 'transit';
   return 'new';
 }
 const MAIL_KIND_META = { action: ['Требует действия', 'warn'], done: ['Обработано', 'good'], delivered: ['Вручено', 'good'], problem: ['Проблемное', 'bad'], transit: ['В пути', 'accent'], new: ['Без статуса', ''] };
-function mailIsDelivered(m) { if (!mailIsPostal(m)) return true; const s = String((m && m.status) || ''); /* сборка 457: «Неудачная попытка вручения адресату» — не вручение */ return !/неудачн|попытк/i.test(s) && /вручен[а-яё]*\s+(адресату|отправителю)/i.test(s); }
+function mailIsDelivered(m) { if (!mailIsPostal(m)) return true; const s = String((m && m.status) || ''); /* сборка 457: «Неудачная попытка вручения адресату» — не вручение */ /* сборка 469 (аудит 569, № 9): и «Получено адресатом», и «Вручение — Адресату почтальоном» — список показывал «Вручено», а дата и задача не появлялись */ return !/неудачн|попытк|ожида/i.test(s) && !/^\s*(при[её]м|обработка)/i.test(s) && /вручен|выдан|получен|^\s*(адресату|отправителю)\s+(почтальоном|курьером|электронно)/i.test(s) && /адресат|отправител/i.test(s); }
+const mailMissed = m => mailIsPostal(m) && mailIsDelivered(m) && !m.deliveredAt && !m.returnedAt && !/вручен[а-яё]*\s+(адресату|отправителю)/i.test(m.status || '');
 function barcodeNorm(s) { return String(s || '').replace(/\s/g, '').toUpperCase(); }
 function barcodeValid(s) { const b = barcodeNorm(s); return /^\d{14}$/.test(b) || /^[A-Z]{2}\d{9}[A-Z]{2}$/.test(b); }
 function barcodeCheckOk(s) {
@@ -9612,7 +9650,7 @@ function barcodeCheckOk(s) {
 function barcodeWarn(s) { return barcodeValid(s) && !barcodeCheckOk(s) ? 'Похоже на опечатку: контрольная цифра трек-номера не сходится. Сверьте с чеком; если всё верно, сохраняйте.' : ''; }
 function mailTrackPlan(list, only, asked) {
   const postal = (list || []).filter(m => m && !m._deleted && mailIsPostal(m) && m.barcode && (!only || only.includes(m.id)));
-  const ask = m => Number((asked || {})[m.barcode]) || 0, way = postal.filter(m => !mailIsDelivered(m)).sort((a, b) => ask(a) - ask(b)), toTrack = way.slice(0, 30);
+  const ask = m => Number((asked || {})[m.barcode]) || 0, way = postal.filter(m => !mailIsDelivered(m) || mailMissed(m)).sort((a, b) => ask(a) - ask(b)), toTrack = way.slice(0, 30);
   return { toTrack, skipped: postal.length - way.length, over: way.length - toTrack.length, total: postal.length };
 }
 function mailApplyTrack(m, res) { if (!Array.isArray(res) || !res.length) return false; const last = res[res.length - 1]; m.history = res; m.status = last.oper || ''; m.statusAt = last.date || ''; return true; }
@@ -9757,7 +9795,7 @@ function mailAutoPlan(list, asked, now, used) {
   asked = asked || {};
   const born = m => Number(m.createdAt) || Date.parse(String(m.date || '') + 'T00:00:00') || 0;
   const left = Math.max(0, MAIL_AUTO_DAY_MAX - (Number(used) || 0));
-  return (list || []).filter(m => m && !m._deleted && mailIsPostal(m) && m.barcode && !mailIsDelivered(m) && (!born(m) || now - born(m) < MAIL_AUTO_AGE_DAYS * 864e5) && now - (Number(asked[m.barcode]) || 0) >= MAIL_AUTO_EVERY)
+  return (list || []).filter(m => m && !m._deleted && mailIsPostal(m) && m.barcode && (!mailIsDelivered(m) || mailMissed(m)) && (!born(m) || now - born(m) < MAIL_AUTO_AGE_DAYS * 864e5) && now - (Number(asked[m.barcode]) || 0) >= MAIL_AUTO_EVERY)
     .sort((a, b) => (Number(asked[a.barcode]) || 0) - (Number(asked[b.barcode]) || 0)).slice(0, Math.min(MAIL_AUTO_MAX, left));
 }
 async function mailTrackRun(plan) {
@@ -9787,7 +9825,7 @@ async function mailTrackRun(plan) {
       if (!m || m._deleted || m.barcode !== m0.barcode) continue;
       const before = mailTrackSig(m), prevStatus = m.status || '';
       mailApplyTrack(m, res);
-      if (mailTrackSig(m) === before && !(m.deliveredAt && /неудачн/i.test(m.status || ''))) { same++; continue; }
+      if (mailTrackSig(m) === before && !(m.deliveredAt && /неудачн/i.test(m.status || '')) && !mailMissed(m)) { same++; continue; }
       const hit = typeof mailAfterStatus === 'function' && mailAfterStatus(m, prevStatus, tasks, today);
       try { await put('mail', m); updated++; if (hit) delivered++; }
       catch (e) { logErr('mail:track:put', e); failed++; why = why || (e && e.name === 'QuotaExceededError' ? 'на устройстве не хватает места' : String((e && e.message) || e).slice(0, 80)); delete asked[m0.barcode]; }
@@ -12967,7 +13005,14 @@ async function bookSrv(action, payload, write) {
   try { return await srvCall(action, payload); } finally { NEXT_BOOK.on = false; }
 }
 function bookPhone(s) { const d = String(s || '').replace(/\D/g, ''); return d.length >= 10 ? d.slice(-10) : d; }
-function bookSameName(a, b) { const w = s => String(s || '').toLowerCase().replace(/ё/g, 'е').split(/[^a-zа-я]+/).filter(x => x.length > 1), x = w(a), y = w(b); if (!x.length || !y.length || /^без имени$/i.test(String(a).trim()) || /^без имени$/i.test(String(b).trim())) return true; const hit = x.filter(p => y.some(q => p === q || (p.length > 5 && q.length > 5 && p.slice(0, 5) === q.slice(0, 5)))).length; return hit >= Math.min(2, x.length, y.length); }
+function bookSameName(a, b) {
+  const w = s => String(s || '').toLowerCase().replace(/ё/g, 'е').split(/[^a-zа-я]+/).filter(x => x.length > 1), none = s => /^без имени$/i.test(String(s).trim());
+  let x = w(a), y = w(b); if (!x.length || !y.length || none(a) || none(b)) return true; if (x.length > y.length) [x, y] = [y, x];
+  const typo = (p, q) => { let a = 0; while (a < p.length && p[a] === q[a]) a++; let b = 0; while (b < Math.min(p.length, q.length) - a && p[p.length - 1 - b] === q[q.length - 1 - b]) b++; const m = p.slice(a, p.length - b), n = q.slice(a, q.length - b); return Math.max(m.length, n.length) < 2 || (m.length === 2 && n.length === 2 && m[0] === n[1] && m[1] === n[0]); };
+  const fem = s => /[ая]$/.test(s), near = (p, q) => p.length > 5 && q.length > 5 && fem(p) === fem(q) && typo(p, q), left = y.slice();
+  const take = f => { const i = left.findIndex(f); if (i >= 0) left.splice(i, 1); return i >= 0; }, rest = x.filter(p => !take(q => q === p));
+  return x.length - rest.length + (rest.some(p => take(q => near(p, q))) ? 1 : 0) >= Math.min(3, x.length);
+}
 async function bookPublish(quiet, force) {
   const cfg = bookCfg(); if (!cfg.enabled) return null;
   if (!SRV.url || !SRV.secret) { if (!quiet) toast('Подключите личный сервер: «Синхронизация» → «Подключить сервер»', true); return null; }
@@ -13060,6 +13105,7 @@ async function bookPoll(quiet) {
   } finally { BOOK.busy = false; }
 }
 async function bookSetStatus(meetingId, status, go) {
+  const own = typeof UI === 'object' ? UI.cur : null, note = go && status === 'confirmed' ? fv('bk-reply').slice(0, 300) : '';
   const m = await getOne('meetings', meetingId); if (!m || !m.bookingId) { toast('Запись не найдена', true); return null; }
   if (!go) {
     const head = `${fmtDate(m.date)} ${m.time || ''} · ${m.with || ''}`;
@@ -13069,7 +13115,6 @@ async function bookSetStatus(meetingId, status, go) {
       <div class="form-actions"><button type="button" class="button primary" id="bk-decline-go" onclick="bookSetStatus('${jsq(meetingId)}', 'declined', true)">Отклонить запись</button><button type="button" class="button" onclick="sheetBack()">Отмена</button></div>`, sheetIsOpen() ? true : undefined);
     return null;
   }
-  const note = status === 'confirmed' ? fv('bk-reply').slice(0, 300) : '';
   const j = await bookSrv('bookset', { id: m.bookingId, status, note }, true);
   if (!j || !j.ok) { toast('Сервер не принял ответ: ' + bookWhy(j) + '. Встреча не изменена — повторите позже', true); return null; }
   let all = []; try { all = (await getAll('meetings')).filter(x => x.bookingId === m.bookingId); } catch (e) { logErr('book:set-read', e); all = [m]; }
@@ -13078,6 +13123,7 @@ async function bookSetStatus(meetingId, status, go) {
   catch (e) { logErr('book:set', e); toast('Доверителю ответ отправлен, но встречу записать не удалось — откройте её и отметьте вручную', true); return null; }
   toast(status === 'confirmed' ? 'Запись подтверждена — доверитель увидит это по коду заявки' : 'Запись отклонена — время снова свободно');
   bookRepublishSoon();
+  if (typeof UI === 'object' && UI.cur !== own && sheetIsOpen()) return j;
   if (typeof guardDisarm === 'function') guardDisarm(true);
   if (sheetIsOpen()) closeSheet(); if (typeof UI === 'object' && UI.ready) nav(UI.screen);
   return j;
@@ -19505,6 +19551,7 @@ function caseTwinWhy(a, b) {
     const p = twNorm(court(a)), q = twNorm(court(b));
     if (p && q ? (typeof courtNameSame === 'function' ? courtNameSame(court(a), court(b)) : p === q) : twNorm(a.client) === twNorm(b.client)) return { why: 'тот же номер в суде', sure: !!(p && q) };
   }
+  if (a.leadId && a.leadId === b.leadId && !(na && nb && na !== nb)) return { why: 'созданы из одного обращения', sure: true };
   return null;
 }
 function caseTwins(c, cases, sureOnly) {
@@ -19531,7 +19578,7 @@ async function openCaseTwinJoin(aId, bId) {
 }
 function integrityCaseTwins(cases, out) {
   const by = new Map(), seen = new Set();
-  (cases || []).filter(c => c && !c._deleted).forEach(c => new Set([twUid(c.caseUid), ...TW_SLOTS.map(([f]) => twNo(c[f])), ...twLinks(c)].filter(Boolean)).forEach(k => { const l = by.get(k) || []; l.push(c); by.set(k, l); }));
+  (cases || []).filter(c => c && !c._deleted).forEach(c => new Set([c.leadId ? 'обращение ' + c.leadId : '', twUid(c.caseUid), ...TW_SLOTS.map(([f]) => twNo(c[f])), ...twLinks(c)].filter(Boolean)).forEach(k => { const l = by.get(k) || []; l.push(c); by.set(k, l); }));
   by.forEach(l => l.forEach((a, i) => l.slice(i + 1).forEach(b => { const id = [a.id, b.id].sort().join('|'); if (seen.has(id)) return; seen.add(id); const w = caseTwinWhy(a, b); if (w) out.push({ type: 'Одно судебное дело в двух карточках', label: twName(a) + ' и ' + twName(b).replace(/^Д/, 'д'), detail: w.why.charAt(0).toUpperCase() + w.why.slice(1) + '. Нужна одна — откройте карточку и нажмите «Соединить» в подсказке или «Присоединить дело»', open: ['openCaseSheet', a.id] }); })));
 }
 function leadTwinText(l, cases) {
@@ -19925,28 +19972,36 @@ function restoreSet(store, id, raw) {
   return out;
 }
 
-async function openDeleteSheet(store, id) {
+let DEL_SEEN = null, PURGE_SEEN = null;
+async function deleteLinkedRead() { const read = typeof getAllRaw === 'function' ? getAllRaw : getAll, d = {}; for (const st of DELETE_LINKED) d[st] = await read(st); return d; }
+async function openDeleteSheet(store, id, mode) {
   const rec = await getOne(store, id); if (!rec) { toast('Запись не найдена', true); return; }
-  const d = {}; if (store === 'cases') for (const st of DELETE_LINKED) d[st] = await getAll(st);
-  const p = deletePlan(store, rec, d);
+  let d = {}; if (store === 'cases') { try { d = await deleteLinkedRead(); } catch (e) { logErr('delete:read', e); toast(TRASH_READ_ERR, true); return; } }
+  const p = deletePlan(store, rec, d); DEL_SEEN = { id, ids: new Set(DELETE_LINKED.flatMap(st => (p.linked[st] || []).map(r => st + '|' + r.id))) };
   const parts = DELETE_LINKED.map(st => { const n = (p.linked[st] || []).length, w = DELETE_LINKED_WORDS[st]; return n ? n + ' ' + plural(n, w[0], w[1], w[2]) : ''; }).filter(Boolean);
   const linked = p.linkedCount ? `<label class="check"><input type="checkbox" id="del-linked" checked><span>Вместе с делом убрать в корзину: ${parts.length > 1 ? parts.slice(0, -1).join(', ') + ' и ' + parts[parts.length - 1] : parts[0]}</span></label>
     <p class="small muted">Если снять отметку, эти записи останутся в календаре и на экране «Сегодня» без дела.</p>` : '';
   const got = store === 'finance' && typeof finPaidOf === 'function' ? finPaidOf(rec) : 0, paidBox = got > 0 ? `<div class="info-box warning" id="del-paid">По счёту записаны оплаты: ${esc(fmtMoney(got))}. Вместе со счётом они уйдут из «Оплачено» и отчётов.</div>` : '';
   openSheet('Удалить: ' + p.label.toLowerCase(), `<p><b>${esc(p.name)}</b></p>${linked}${paidBox}
     <div class="info-box">Запись попадёт в корзину: «Настройки» → «Корзина». Оттуда её можно вернуть.</div>
-    <div class="form-actions"><button type="button" class="button danger" id="del-go" onclick="deleteConfirmed('${jsq(store)}', '${jsq(id)}')">${icon('trash-2')}Удалить в корзину</button><button type="button" class="button" onclick="sheetBack()">Отмена</button></div>`, UI.cur ? true : undefined);
+    <div class="form-actions"><button type="button" class="button danger" id="del-go" onclick="deleteConfirmed('${jsq(store)}', '${jsq(id)}')">${icon('trash-2')}Удалить в корзину</button><button type="button" class="button" onclick="sheetBack()">Отмена</button></div>`, mode || (UI.cur ? true : undefined));
 }
 async function deleteConfirmed(store, id) {
   const rec = await getOne(store, id); if (!rec) { toast('Запись не найдена', true); closeSheet(); return; }
   const box = document.getElementById('del-linked'), withLinked = !!(box && box.checked), at = Date.now(); let freed = 0;
   const owner = store !== 'cases' && (rec.caseId || rec.caseNum) ? (typeof caseOfRec === 'function' ? caseOfRec(rec) : CASES_BY_NUM[rec.caseNum]) : null;
+  let linked = null;
+  if (store === 'cases' && withLinked) {
+    try { linked = deletePlan(store, rec, await deleteLinkedRead()); } catch (e) { logErr('delete:read', e); toast(TRASH_READ_ERR, true); return; }
+    const seen = DEL_SEEN && DEL_SEEN.id === id ? DEL_SEEN.ids : null;
+    if (seen && DELETE_LINKED.some(st => linked.linked[st].some(r => !seen.has(st + '|' + r.id)))) { toast('К делу за это время добавились записи — проверьте список и подтвердите ещё раз', true); await openDeleteSheet(store, id, 'replace'); return; }
+  }
   const backToCard = !!owner && UI.stack.some(e => String(e.title).startsWith(String(owner.number)));
   try {
-    if (store === 'cases' && withLinked && typeof putMany === 'function') { const d = {}; for (const st of DELETE_LINKED) d[st] = await getAll(st); const p = deletePlan(store, rec, d); const list = [];
+    if (store === 'cases' && withLinked && typeof putMany === 'function') { const p = linked, list = [];
       for (const st of DELETE_LINKED) for (const r of p.linked[st]) list.push([st, { id: r.id }, cur => (deleteLinkedTo(rec, cur) ? deleteMark(cur, at, id) : null)]); list.push([store, { id: rec.id }, cur => deleteMark(cur, at)]); await putMany(list);
       if (typeof devrAlarms === 'function' && devrAlarms()) devrAlarmsSync(true).catch(e => logErr('devremind:alarms', e)); }
-    else { if (store === 'cases' && withLinked) { const d = {}; for (const st of DELETE_LINKED) d[st] = await getAll(st); const p = deletePlan(store, rec, d); for (const st of DELETE_LINKED) for (const r of p.linked[st]) await put(st, deleteMark(r, at, id)); } await del(store, id); }
+    else { if (store === 'cases' && withLinked) { const p = linked; for (const st of DELETE_LINKED) for (const r of p.linked[st]) await put(st, deleteMark(r, at, id)); } await del(store, id); }
     if (store === 'finance' && typeof finTimeSync === 'function') { try { freed = await finTimeSync(rec, false); } catch (e) { logErr('delete:time', e); toast('Счёт удалён, но его время осталось «в счёте» — снимите отметку в записях времени', true); } }
     if (owner && store === 'hearings') addCaseHistoryEvent(owner, 'hearing_upd', '', 'Заседание ' + fmtDate(rec.date) + (rec.time ? ' ' + rec.time : '') + ' удалено', 'auto');
     if (owner && store === 'tasks') addCaseHistoryEvent(owner, 'task', '', 'Задача удалена: ' + (rec.title || ''), 'auto');
@@ -19981,18 +20036,21 @@ async function trashRestore(store, id) {
   await nav(UI.screen); openTrashSheet('replace');
 }
 async function openPurgeSheet(store, id) {
-  const items = trashItems(await trashRaw()), it = store ? items.find(i => i.store === store && i.id === id) : null;
+  let raw; try { raw = await trashRaw(true); } catch (e) { toast(TRASH_READ_ERR, true); return; }
+  const items = trashItems(raw), it = store ? items.find(i => i.store === store && i.id === id) : null;
   if (store && !it) { toast('Запись не найдена', true); return; }
   const kids = it ? items.filter(i => i.withId === it.id).length : 0;
+  PURGE_SEEN = { key: store + '|' + id, ids: new Map(items.filter(i => !it || i === it || i.withId === it.id).map(i => [i.store + '|' + i.id, i.at])) };
   openSheet(it ? 'Удалить окончательно' : 'Очистить корзину', `<p>${it ? `<b>${esc(it.name)}</b>${kids ? ' и связанных записей: ' + kids : ''}` : 'Все записи из корзины: ' + items.length}</p>
     <div class="info-box warning">Это действие необратимо: ${it ? 'запись будет стёрта' : 'записи будут стёрты'} с этого устройства и не ${it ? 'вернётся' : 'вернутся'} при загрузке базы с сервера.</div>
     <div class="form-actions"><button type="button" class="button danger" id="purge-go" onclick="purgeConfirmed('${jsq(store)}', '${jsq(id)}')">${icon('trash-2')}Удалить окончательно</button><button type="button" class="button" onclick="sheetBack()">Отмена</button></div>`, true);
 }
 async function purgeConfirmed(store, id) {
   let raw; try { raw = await trashRaw(true); } catch (e) { toast(TRASH_READ_ERR, true); return; }
-  const items = trashItems(raw), list = store ? items.filter(i => (i.store === store && i.id === id) || i.withId === id) : items;
-  let n = 0, pend = 0, back = 0; for (const i of list) { try { const now = (await getAllRaw(i.store)).find(x => x && x.id === i.id); if (now && !now._deleted) { back++; continue; } const r = await purge(i.store, i.id); if (r === 'kept') back++; else if (r === 'pending') pend++; else if (r) n++; } catch (e) { logErr('trash:purge', e); } }
-  toast(back && n + back === list.length ? 'Удалено окончательно: ' + n + '; возвращённых тем временем не тронуто: ' + back : n === list.length ? 'Удалено окончательно: ' + n : pend && n + pend === list.length ? 'Удалено ' + n + ' из ' + list.length + '; остальные стереть сейчас не удалось — удаление записано и завершится при следующем обмене, или повторите' : 'Удалено ' + n + ' из ' + list.length + ' — повторите', n + back !== list.length);
+  const seen = PURGE_SEEN && PURGE_SEEN.key === store + '|' + id ? PURGE_SEEN.ids : null, items = trashItems(raw), all = store ? items.filter(i => (i.store === store && i.id === id) || i.withId === id) : items;
+  const list = seen ? all.filter(i => seen.get(i.store + '|' + i.id) === i.at) : all, fresh = all.length - list.length;
+  let n = 0, pend = 0, back = 0; for (const i of list) { try { const now = (await getAllRaw(i.store)).find(x => x && x.id === i.id); if (now && !now._deleted) { back++; continue; } const r = await purge(i.store, i.id, i.at); if (r === 'kept') back++; else if (r === 'pending') pend++; else if (r) n++; } catch (e) { logErr('trash:purge', e); } }
+  toast((back && n + back === list.length ? 'Удалено окончательно: ' + n + '; возвращённых тем временем не тронуто: ' + back : n === list.length ? 'Удалено окончательно: ' + n : pend && n + pend === list.length ? 'Удалено ' + n + ' из ' + list.length + '; остальные стереть сейчас не удалось — удаление записано и завершится при следующем обмене, или повторите' : 'Удалено ' + n + ' из ' + list.length + ' — повторите') + (fresh ? '. Попало в корзину за это время и оставлено: ' + fresh : ''), n + back !== list.length);
   openTrashSheet();
 }
 
@@ -22277,6 +22335,7 @@ async function openCourtContacts(caseId, mode) {
     : `<p class="small">В деле пока нет суда и контактов.</p>`;
   if (typeof sheetFreeze === 'function') sheetFreeze();
   openSheet('Контакты суда', body + `<div class="form-actions" style="margin-top:8px"><button type="button" class="button small-btn" onclick="openCourtSites('${jsq(c.id)}')">${icon('arrow-right', 'icon-sm')}Дело на сайтах судов</button></div>` + `<p class="small muted" style="margin-top:10px">Телефон помощника, кабинет и ссылка на сайт суда заполняются в форме дела («Все поля» → «Первая инстанция»); ссылку на дело может подставить мониторинг. «Обновить с сайта суда» записывает адрес, телефоны и почту суда со страницы суда в пустые поля карточки суда (нужен коллектор 3.33).</p><div class="actions">${btn('Изменить данные суда', `openCaseForm('${jsq(c.id)}', true)`, 'small-btn', 'pencil')}</div>`, mode === 'replace' ? 'replace' : true);
+  if (typeof UI === 'object' && UI.cur) UI.cur.contactsCase = caseId;
 }
 const COURT_SITES = {
   kad: ['КАД Арбитр', 'https://kad.arbitr.ru/', 'Картотека арбитражных дел: движение дела, документы, заседания'],
@@ -23308,14 +23367,16 @@ const clientIsLegal = c => /Юридическое/i.test(c.type || '') || (!/Ф
 function clientTypeByName(name) { return clientIsLegal({ name: String(name || ''), type: '' }) ? 'Юридическое лицо' : 'Физическое лицо'; }
 const clientKey = s => casesNorm(s).replace(/\s+/g, ' ');
 const clientIsExtraIn = (c, x) => Array.isArray(x.participants) && x.participants.some(p => p && String(p.role || '').startsWith('Доверитель') && (p.clientId ? p.clientId === c.id : clientKey(p.name) === clientKey(c.name)));
-const clientCasesOf = (c, cases) => (cases || []).filter(x => x && !x._deleted && ((x.clientId ? x.clientId === c.id : clientKey(x.client) === clientKey(c.name)) || clientIsExtraIn(c, x)));
+const clientCasesOf = (c, cases, twin) => (cases || []).filter(x => x && !x._deleted && ((x.clientId ? x.clientId === c.id : !twin && clientKey(x.client) === clientKey(c.name)) || (twin ? (Array.isArray(x.participants) && x.participants.some(p => p && String(p.role || '').startsWith('Доверитель') && p.clientId === c.id)) : clientIsExtraIn(c, x))));
+const clientCasesVague = (c, cases) => (cases || []).filter(x => x && !x._deleted && x.clientId !== c.id && ((!x.clientId && clientKey(x.client) === clientKey(c.name)) || (Array.isArray(x.participants) && x.participants.some(p => p && !p.clientId && String(p.role || '').startsWith('Доверитель') && clientKey(p.name) === clientKey(c.name)))));
+const clientTwins = clients => { const n = new Map(); for (const c of clients || []) if (c && !c._deleted) { const k = clientKey(c.name); n.set(k, (n.get(k) || 0) + 1); } return c => n.get(clientKey(c.name)) > 1; };
 function clientsModel(clients, cases, p) {
-  const q = casesNorm(p.q), list = (clients || []).filter(c => c && !c._deleted && c.name);
-  const rows = list.map(c => { const cs = clientCasesOf(c, cases), active = cs.filter(x => !x.archived && x.status !== 'Завершено'); return { c, legal: clientIsLegal(c), cases: cs.filter(x => !(x.joinedInto && x.joinedInto.id)).length, active: active.length, last: cs.map(x => x.number).slice(0, 2).join(', ') }; })
+  const q = casesNorm(p.q), list = (clients || []).filter(c => c && !c._deleted && c.name), tw = clientTwins(list);
+  const rows = list.map(c => { const cs = clientCasesOf(c, cases, tw(c)), active = cs.filter(x => !x.archived && x.status !== 'Завершено'); return { c, legal: clientIsLegal(c), cases: cs.filter(x => !(x.joinedInto && x.joinedInto.id)).length, active: active.length, last: cs.map(x => x.number).slice(0, 2).join(', ') }; })
     .filter(r => p.f === 'all' || (p.f === 'legal' ? r.legal : p.f === 'person' ? !r.legal : r.active > 0))
     .filter(r => !q || [r.c.name, r.c.phone, r.c.email, r.c.inn, r.c.addr, r.last].some(v => casesNorm(v).includes(q)))
     .sort((a, b) => String(a.c.name).localeCompare(String(b.c.name), 'ru'));
-  const counts = { all: list.length, legal: list.filter(clientIsLegal).length }; counts.person = counts.all - counts.legal; counts.active = list.filter(c => clientCasesOf(c, cases).some(x => !x.archived && x.status !== 'Завершено')).length;
+  const counts = { all: list.length, legal: list.filter(clientIsLegal).length }; counts.person = counts.all - counts.legal; counts.active = list.filter(c => clientCasesOf(c, cases, tw(c)).some(x => !x.archived && x.status !== 'Завершено')).length;
   return { rows, counts };
 }
 SCREENS.clients = async function () {
@@ -23362,14 +23423,17 @@ async function openContactSheet(clientId) {
     <p class="small muted">Telegram и WhatsApp откроют чат по номеру, если доверитель есть в мессенджере. MAX по номеру чат не открывает: со ссылкой на профиль доверителя (карточка доверителя → «MAX — ссылка на профиль») откроется его профиль, без неё — номер скопируется, в MAX: «Чаты» → поиск → вставьте номер → «Найти по номеру». Номер и ссылку можно поправить в карточке доверителя.</p>
     <div class="form-actions">${btn('Карточка доверителя', `openClientSheet('${jsq(c.id)}')`, 'small-btn', 'users-round')}</div>`, sheetIsOpen() ? true : undefined);
 }
+async function clientTwinIs(c) { try { return clientTwins(await getAllRaw('clients'))(c); } catch (e) { logErr('client:twin', e); return true; } }
 async function openClientSheet(id, mode) {
   const c = await getOne('clients', id); if (!c) { toast('Доверитель не найден', true); return; }
-  const cases = clientCasesOf(c, await getAll('cases')).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+  const all0 = await getAll('cases'), twin = await clientTwinIs(c), vague = twin ? clientCasesVague(c, all0).length : 0;
+  const cases = clientCasesOf(c, all0, twin).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
   const row = (k, v, html) => v ? `<div><span class="muted">${esc(k)}</span><span>${html || esc(v)}</span></div>` : '';
   const bodyRaw = `<div class="task-badges">${badge(clientIsLegal(c) ? 'организация' : 'физическое лицо')}${c.role ? badge(c.role, 'accent') : ''}</div>
     <div class="actions" style="margin-bottom:12px">${btn('Изменить', `openClientForm('${jsq(c.id)}')`, 'small-btn', 'pencil')}${btn('Новое дело', `openCaseForm('', false).then(() => clientPreset('${jsq(c.name)}'))`, 'small-btn', 'plus')}${btn('Встреча', `openMeetingForm('', '')`, 'small-btn', 'handshake')}${typeof openClientWaitTask === 'function' ? btn('Ждёт ответа', `openClientWaitTask('${jsq(cases[0] ? cases[0].number || '' : '')}', '${jsq(c.name || '')}')`, 'small-btn', 'clock-3') : ''}${typeof openDocTplPicker === 'function' ? btn('Документ по шаблону', `openDocTplPicker('client', '${jsq(c.id)}')`, 'small-btn', 'notebook-pen') : ''}${typeof openBlockLaySheet === 'function' ? btn('Настроить вид', `openBlockLaySheet('client')`, 'small-btn', 'settings') : ''}</div>
     <div class="list-rows">${row('Телефон', c.phone, `<a class="contact" href="${esc(contactLinks(c.phone).tel)}">${esc(c.phone)}</a>`)}${contactRow(c.phone, c.max)}${row('MAX', maxProfileUrl(c.max), `<a class="contact" href="${esc(maxProfileUrl(c.max))}" target="_blank" rel="noopener noreferrer">${esc(maxProfileUrl(c.max))}</a>`)}${row('Email', c.email, `<a class="contact" href="mailto:${esc(c.email)}">${esc(c.email)}</a>`)}${row('ИНН', c.inn)}${row('ОГРН', c.ogrn)}${row('КПП', c.kpp)}${row('Адрес', [c.zip, partyEgrAddr(c)].filter(Boolean).join(', '))}${row('Рождение', [c.birthDate ? fmtDate(c.birthDate) : '', c.birthPlace].filter(Boolean).join(', '))}${row('Паспорт', [c.passport, c.passportInfo].filter(Boolean).join(' · '))}${row('Примечание', c.comment)}</div>
     <!--bl:cases:Дела--><div class="section-label">Дела · ${cases.length}</div>${cases.length ? `<div class="list-rows">${cases.map(x => `<button type="button" class="list-btn" onclick="openCaseSheet('${jsq(x.id)}')"><span>${esc([x.number, x.subject].filter(Boolean).join(' · '))}</span><span class="muted">${esc([x.status, x.court].filter(Boolean).join(' · '))}</span></button>`).join('')}</div>` : '<p class="small muted">Дел пока нет.</p>'}
+    ${vague ? `<p class="small muted" id="cl-case-vague">Дел на это имя без выбранной карточки: ${vague} — сюда не входят: доверителей с таким именем несколько. Откройте дело → «Изменить» и выберите доверителя в списке.</p>` : ''}
     <!--bl:wait:Ждёт ответа-->${typeof clientWaitBlockHtml === 'function' ? clientWaitBlockHtml(await getAll('tasks'), cases) : ''}
     <!--bl:poa:Доверенности-->${typeof poaBlockHtml === 'function' ? poaBlockHtml((await getAll('poa')).filter(p => p.clientId === c.id), { clientId: c.id }) : ''}
     ${clientMoneyMailHtml(clientMoneyMail(c, cases, await getAll('finance'), await getAll('mail'), await getAll('clients')))}<!--bl:/-->
@@ -23498,20 +23562,24 @@ async function openClientForm(id) {
   { const t = document.getElementById('cl-type'); if (t) t.addEventListener('change', clientFormTypeSync); clientFormTypeSync(); }
 }
 async function saveClientForm(id) {
-  const prev = id ? await getOne('clients', id) : null, clients = await getAll('clients'); if (formGone(id, prev, 'Карточка')) return;
+  const rows = async s => (await getAllRaw(s)).filter(x => x && !x._deleted); let prev, clients, allC, bills, poas;
+  try { prev = id ? await getOne('clients', id) : null; clients = await rows('clients'); allC = await rows('cases'); bills = await rows('finance'); poas = await rows('poa'); }
+  catch (e) { logErr('form:client:read', e); fErr('Не удалось прочитать базу на этом устройстве — карточка не сохранена. Нажмите «Сохранить» ещё раз; если повторится, закройте программу и откройте снова'); return; }
+  if (formGone(id, prev, 'Карточка')) return;
   const v = {}; ['name', 'type', 'role', 'phone', 'email', 'birthDate', 'birthPlace', 'passport', 'passportInfo', 'comment'].forEach(k => { v[k] = fv('cl-' + k); }); v.inn = fv('clInn'); v.addr = fv('clAddr'); v.zip = fv('clZip');
   if (document.getElementById('clOgrn')) { v.ogrn = fv('clOgrn'); v.kpp = fv('clKpp'); }
   if (document.getElementById('cl-max')) v.max = fv('cl-max');
   const r = formModelClient(v, prev, clients); if (r.error) { fErr(r.error); return; }
   if (!formWarnGate('client|' + (id || 'new') + '|' + [r.obj.name, r.obj.phone, r.obj.email].join(','), clientWarnsModel(r.obj, clients, prev))) return;
   if (!id && typeof demoAllow === 'function' && !(await demoAllow('clients'))) return;
-  if (typeof clientConflictGate === 'function' && !clientConflictGate(r.obj, prev, await getAll('cases'))) return;
+  if (typeof clientConflictGate === 'function' && !clientConflictGate(r.obj, prev, allC)) return;
   await comboRememberAll(document.getElementById('sheetContent'));
-  const twin = clientTwinOf(prev, clients), allC = await getAll('cases'), cases = clientRenamePlan(prev, r.obj, allC, twin);
-  const left = twin && clientKey(prev.name) !== clientKey(r.obj.name) ? clientUnlinked(prev, allC, await getAll('finance'), await getAll('poa')) : ''; if (left) { fErr('Есть другая карточка «' + prev.name + '», и программа не знает, чьи записи: ' + left + '. Сначала выберите в них доверителя, затем переименуйте'); return; }
-  const oth = prev ? clientRenameOthers(prev, r.obj, await getAll('finance'), await getAll('poa'), twin, allC) : { bills: [], poas: [] }, now = Date.now();
+  const twin = clientTwinOf(prev, clients), cases = clientRenamePlan(prev, r.obj, allC, twin);
+  const left = twin && clientKey(prev.name) !== clientKey(r.obj.name) ? clientUnlinked(prev, allC, bills, poas) : ''; if (left) { fErr('Есть другая карточка «' + prev.name + '», и программа не знает, чьи записи: ' + left + '. Сначала выберите в них доверителя, затем переименуйте'); return; }
+  const oth = prev ? clientRenameOthers(prev, r.obj, bills, poas, twin, allC) : { bills: [], poas: [] }, now = Date.now();
   const list = [['clients', r.obj]], expect = [];
-  if (prev) expect.push({ store: 'clients', id: prev.id, upd: prev._upd || 0, msg: 'Карточка изменилась, пока была открыта — нажмите «Сохранить» ещё раз' });
+  const rec = prev && typeof formRecFor === 'function' ? formRecFor('clients', r.obj) : null;
+  if (prev) expect.push(rec || { store: 'clients', id: prev.id, upd: prev._upd || 0, msg: 'Карточка изменилась, пока была открыта — нажмите «Сохранить» ещё раз' });
   const msg = 'Записи доверителя изменились во время сохранения (обмен, мониторинг судов) — ничего не записано, нажмите «Сохранить» ещё раз';
   for (const x of cases) { expect.push({ store: 'cases', id: x.id, upd: x._upd || 0, msg }); list.push(['cases', clientRenameApply({ ...x }, prev, r.obj, now, twin)]); }
   for (const f of oth.bills) { expect.push({ store: 'finance', id: f.id, upd: f._upd || 0, msg }); list.push(['finance', { ...f, client: r.obj.name, clientId: r.obj.id }]); }
@@ -24149,6 +24217,10 @@ function leadClientChoose(id, list, what) {
 const leadMailFree = (m, id, num) => m.leadId === id && !m.caseId && (!m.caseNum || m.caseNum === num);
 const leadMailNum = (c, cases) => typeof caseNumOnly !== 'function' || caseNumOnly(c, cases) ? c.number : '';
 let LEAD_CASE_BUSY = false;
+const leadClientPut = (r, l) => r.newClient ? ['clients', r.client] : ['clients', r.client, (cur, real) => {
+  if (real === null || cur._deleted) throw new Error('карточку доверителя удалили — откройте обращение заново');
+  const o = { ...cur }, at = (x, k) => Number(((x && x._ch) || {})[k] || 0); let n = 0; for (const k of ['phone', 'email', 'addr']) if (!o[k] && l[k] && at(cur, k) === at(r.client, k)) { o[k] = l[k]; n++; } return n ? o : null;
+}];
 async function leadToCase(id, clientChoice) {
   if (LEAD_CASE_BUSY) return; LEAD_CASE_BUSY = true;
   try { await leadToCaseRun(id, clientChoice); } finally { LEAD_CASE_BUSY = false; }
@@ -24159,7 +24231,9 @@ async function leadToCaseRun(id, clientChoice) {
   let moved = 0;
   if (conv) try { const num = leadMailNum(conv, await getAll('cases')); for (const m of (await getAll('mail')).filter(m => leadMailFree(m, id, num))) { m.caseNum = conv.number; m.caseId = conv.id; await put('mail', m); moved++; } } catch (e) { logErr('lead:case:mail', e); toast('Письма обращения перенесены на дело не все — повторите: ' + ((e && e.message) || 'сбой записи'), true); return; }
   if (conv) { toast(moved ? 'Писем перенесено на дело: ' + moved : 'Дело по этому обращению уже создано'); closeSheet(); openCaseSheet(l.convertedCaseId); return; }
-  const had = (await getAll('cases')).find(c => c && c.leadId === id);
+  let rawCases, rawClients; try { rawCases = await getAllRaw('cases'); rawClients = await getAllRaw('clients'); } catch (e) { logErr('lead:case:read', e); toast('Не удалось прочитать базу на этом устройстве — дело не создано, повторите', true); return; }
+  if (clientChoice && clientChoice !== 'new' && !rawClients.some(c => c && !c._deleted && c.id === clientChoice)) { toast('Выбранную карточку доверителя удалили — повторите и выберите заново', true); return; }
+  const had = rawCases.find(c => c && !c._deleted && c.leadId === id);
   if (had) {
     try {
       const num = leadMailNum(had, await getAll('cases'));
@@ -24170,11 +24244,11 @@ async function leadToCaseRun(id, clientChoice) {
   }
   const allCases = typeof numberingCases === 'function' ? await numberingCases() : await getAll('cases');
   const number = typeof nextCaseNo === 'function' ? nextCaseNo(allCases, typeof orphanCaseNums === 'function' ? await orphanCaseNums(allCases) : []) : '';
-  const r = leadToCaseModel(l, await getAll('clients'), allCases, Date.now(), { number, clientId: clientChoice });
+  const r = leadToCaseModel(l, rawClients.filter(c => c && !c._deleted), allCases, Date.now(), { number, clientId: clientChoice });
   if (r.ambiguous) { leadClientChoose(id, r.ambiguous, 'case'); return; }
   const step = async (name, fn) => { try { await fn(); return true; } catch (e) { logErr('lead:case:' + name, e); toast('Не удалось ' + name + ': ' + ((e && e.message) || 'сбой записи') + ' — подробности в Настройки → Журнал ошибок', true); return false; } };
   if (typeof demoAllow === 'function' && (!(await demoAllow('cases')) || (r.newClient && !(await demoAllow('clients'))))) return;
-  if (!await step('создать дело', () => putMany([['clients', r.client], ['cases', r.caseObj]]))) return;
+  if (!await step('создать дело', () => putMany([leadClientPut(r, l), ['cases', r.caseObj]]))) return;
   const okMail = await step('перенести письма на дело', async () => { for (const m of (await getAll('mail')).filter(m => leadMailFree(m, id, r.caseObj.number))) { m.caseNum = r.caseObj.number; m.caseId = r.caseObj.id; await put('mail', m); } });
   let okLead = await step('отметить обращение взятым в работу', () => put('leads', r.lead));
   if (okLead) { const chk = await getOne('leads', id); if (!chk || chk.status !== 'Взято в работу' || chk.convertedCaseId !== r.caseObj.id) { logErr('lead:case:verify', new Error('статус не записался: ' + (chk && chk.status))); okLead = await step('повторно отметить обращение', async () => { const l2 = await getOne('leads', id); if (!l2) throw new Error('обращение не найдено'); l2.status = 'Взято в работу'; l2.convertedCaseId = r.caseObj.id; l2.updatedAt = Date.now(); await put('leads', l2); }); } }
@@ -24187,10 +24261,12 @@ async function leadToClient(id, clientChoice) {
 }
 async function leadToClientRun(id, clientChoice) {
   const l = await getOne('leads', id); if (!l) return;
-  const r = leadToCaseModel(l, await getAll('clients'), [], Date.now(), { clientId: clientChoice });
+  let raw; try { raw = await getAllRaw('clients'); } catch (e) { logErr('lead:client:read', e); toast('Не удалось прочитать базу на этом устройстве — карточка не создана, повторите', true); return; }
+  if (clientChoice && clientChoice !== 'new' && !raw.some(c => c && !c._deleted && c.id === clientChoice)) { toast('Выбранную карточку доверителя удалили — повторите и выберите заново', true); return; }
+  const r = leadToCaseModel(l, raw.filter(c => c && !c._deleted), [], Date.now(), { clientId: clientChoice });
   if (r.ambiguous) { leadClientChoose(id, r.ambiguous, 'client'); return; }
   if (r.newClient && typeof demoAllow === 'function' && !(await demoAllow('clients'))) return;
-  try { await put('clients', r.client); } catch (e) { logErr('lead:client', e); toast('Не удалось сохранить', true); return; }
+  try { await putMany([leadClientPut(r, l)]); } catch (e) { logErr('lead:client', e); toast('Не удалось сохранить: ' + ((e && e.message) || 'сбой записи'), true); return; }
   toast(r.newClient ? 'Доверитель добавлен в реестр' : 'Доверитель уже был в реестре — данные дополнены'); openClientSheet(r.client.id);
 }
 
@@ -26313,8 +26389,10 @@ async function refRenameApply(key, items, from, to) {
   if (key === 'courts') { await loadCourtInfo(); await loadJudgeInfo(); if (COURT_INFO[from]) ci = move(copy(COURT_INFO)); if (Object.values(JUDGE_INFO).some(j => j && j.court === from)) { ji = copy(JUDGE_INFO); Object.values(ji).forEach(j => { if (j && j.court === from) j.court = to; }); } }
   if (key === 'judges') { await loadJudgeInfo(); if (JUDGE_INFO[from]) ji = move(copy(JUDGE_INFO)); }
   if (key === 'staff' && typeof staffRenamesNext === 'function') sr = staffRenamesNext(REF.staffRenames, from, to);
-  if (ci) list.push(['refs', { id: 'courtInfo', items: [], info: ci }]);
-  if (ji) list.push(['refs', { id: 'judgeInfo', items: [], info: ji }]);
+  const fresh = (edit, done) => (o, cur) => { if (!cur) return null; const x = { ...cur, info: copy(cur.info) }; if (!edit(x.info)) return null; done(x.info); return x; };
+  const moved = i => { if (!i[from]) return false; move(i); return true; }, rebound = i => { let n = 0; Object.values(i).forEach(j => { if (j && j.court === from) { j.court = to; n++; } }); return n > 0; };
+  if (key === 'courts') list.push(['refs', { id: 'courtInfo', items: [], info: ci || {} }, fresh(moved, v => { ci = v; })]);
+  if (key === 'courts' || key === 'judges') list.push(['refs', { id: 'judgeInfo', items: [], info: ji || {} }, fresh(key === 'courts' ? rebound : moved, v => { ji = v; })]);
   if (sr) list.push(['refs', { id: 'staffRenames', items: sr }]);
   await putMany(list);
   REF[key] = sorted; if (ci) COURT_INFO = ci; if (ji) JUDGE_INFO = ji; if (sr) REF.staffRenames = sr;
@@ -26590,17 +26668,29 @@ function cardMerge(cur, data, fields) {
   fields.forEach(k => { if (!data || !(k in data)) return; const v = String(data[k] == null ? '' : data[k]).trim(); if (v) out[k] = v; else delete out[k]; });
   return out;
 }
+async function infoCardPut(id, name, make, done) {
+  if (typeof putMany !== 'function') return false; let info = {};
+  await putMany([['refs', { id, items: [], info: {} }, cur => { const o = { ...cur, id, items: Array.isArray(cur.items) ? cur.items : [], info: { ...(cur.info || {}) } }, n = make(o.info[name]); delete o._deleted; delete o._deletedAt; if (Object.keys(n).length) o.info[name] = n; else delete o.info[name]; info = o.info; return o; }]]);
+  done(JSON.parse(JSON.stringify(info))); return true;
+}
+async function courtCardFill(name, data) {
+  let n = 0; const only = cur => { const d = {}; n = 0; for (const k of Object.keys(data)) if (k !== 'src' && k !== 'checked' && !String((cur || {})[k] || '').trim()) { d[k] = data[k]; n++; } if (n) { d.src = data.src; d.checked = data.checked; } return d; };
+  if (await infoCardPut('courtInfo', name, cur => cardMerge(cur, only(cur), COURT_CARD_FIELDS), v => { COURT_INFO = v; })) return n;
+  await courtCardSave(name, only(COURT_INFO[name])); return n;
+}
 async function courtCardSave(name, data) {
   if (!name) return;
   await loadCourtInfo();
   if (data && 'oktmo' in data && !('oktmoAt' in data) && String(data.oktmo || '') !== String((COURT_INFO[name] || {}).oktmo || '')) data = { ...data, oktmoAt: '' };
   const next = cardMerge(COURT_INFO[name], data, COURT_CARD_FIELDS);
+  if (await infoCardPut('courtInfo', name, cur => cardMerge(cur, data, COURT_CARD_FIELDS), v => { COURT_INFO = v; })) return;
   const info = Object.assign({}, COURT_INFO); if (Object.keys(next).length) info[name] = next; else delete info[name];
   await put('refs', { id: 'courtInfo', items: [], info }); COURT_INFO = info;
 }
 async function judgeCardSave(name, data) {
   if (!name) return;
   await loadJudgeInfo();
+  if (await infoCardPut('judgeInfo', name, cur => cardMerge(cur, data, JUDGE_CARD_FIELDS), v => { JUDGE_INFO = v; })) return;
   const next = cardMerge(JUDGE_INFO[name], data, JUDGE_CARD_FIELDS);
   const info = Object.assign({}, JUDGE_INFO); if (Object.keys(next).length) info[name] = next; else delete info[name];
   await put('refs', { id: 'judgeInfo', items: [], info }); JUDGE_INFO = info;
@@ -26613,7 +26703,7 @@ function courtFromBuiltinData(own, b) {
 }
 async function courtCardFromBuiltin(name) {
   const b = courtBuiltin(name); if (!b) { toast('Этого суда нет во встроенном перечне', true); return; }
-  try { await loadCourtInfo(); const r = courtFromBuiltinData(COURT_INFO[name], b); if (!r.n) { toast('Карточка уже заполнена — с сайта суда добавить нечего'); return; } await courtCardSave(name, r.data); toast('В карточку записано полей: ' + r.n + ' — с сайта суда'); }
+  try { await loadCourtInfo(); const r = courtFromBuiltinData(COURT_INFO[name], b); if (!r.n) { toast('Карточка уже заполнена — с сайта суда добавить нечего'); return; } const n = await courtCardFill(name, r.data); toast(n ? 'В карточку записано полей: ' + n + ' — с сайта суда' : 'Карточка уже заполнена — с сайта суда добавить нечего'); }
   catch (e) { logErr('courts:fromSite', e); toast('Не удалось записать: ' + ((e && e.message) || 'ошибка'), true); return; }
   openCourtCard(name, 'replace');
 }
@@ -26694,9 +26784,9 @@ async function courtInfoFromSite(caseId, lf, opts) {
   await loadCourtInfo();
   const res = courtInfoCardData(COURT_INFO[name], r.info, todayISO());
   if (!res.n) { say('Карточка суда уже заполнена — с сайта добавить нечего (вписанное вами не меняется)'); return r; }
-  await courtCardSave(name, res.data);
-  say('В карточку суда «' + name + '» записано полей: ' + res.n + ' — с сайта суда; перед звонком сверьте');
-  if (!opts.silent && typeof UI !== 'undefined' && UI.cur && UI.cur.title === 'Контакты суда') openCourtContacts(caseId, 'replace');
+  const n = await courtCardFill(name, res.data); if (!n) { say('Карточка суда уже заполнена — с сайта добавить нечего (вписанное вами не меняется)'); return r; }
+  say('В карточку суда «' + name + '» записано полей: ' + n + ' — с сайта суда; перед звонком сверьте');
+  if (!opts.silent && typeof UI !== 'undefined' && UI.cur && UI.cur.title === 'Контакты суда' && (UI.cur.contactsCase === undefined || UI.cur.contactsCase === caseId)) openCourtContacts(caseId, 'replace');
   return r;
 }
 
@@ -26994,7 +27084,7 @@ const MAIL_RESP_UNIT = [['cal', 'календарных дней'], ['work', 'р
 const MAILX = { prev: null };
 const isoOk = s => /^\d{4}-\d{2}-\d{2}$/.test(String(s || ''));
 function mailOpDate(h) { const x = /^(\d{4}-\d{2}-\d{2})/.exec(String((h && h.date) || '')); return x ? x[1] : ''; }
-function mailIsRecvOp(oper) { const s = String(oper || ''); return !/неудачн|отправител/i.test(s) && /вручени[ея] адресату|вручено адресату|получено адресатом/i.test(s); }
+function mailIsRecvOp(oper) { const s = String(oper || ''); return !/неудачн|попытк|отправител|ожида/i.test(s) && !/^\s*(при[её]м|обработка)/i.test(s) && /вручен|выдан|получен|^\s*адресату\s+(почтальоном|курьером|электронно)/i.test(s) && /адресат/i.test(s); }
 const MAIL_RETURN_RE = /отправител|истек срок хранения/i;
 function mailSentInfo(m) {
   m = m || {};
@@ -27291,16 +27381,22 @@ function envHtml(o) {
   const block = (cls, a, b, name, addr, zip) => `<div class="${cls}"><div><b>${a}</b> ${e(name)}</div><div><b>${b}</b> ${e(addr)}</div>${zip ? `<div><b>Индекс</b> <span class="zip">${e(zip)}</span></div>` : ''}</div>`;
   return `<style>${css}</style><div class="env">${block('env-from', 'От кого', 'Откуда', o.fromName, o.fromAddr, o.fromZip)}${block('env-to', 'Кому', 'Куда', o.toName, o.toAddr, o.toZip)}</div>`;
 }
+function envClient(m, clients, c) {
+  const k = s => String(s || '').toLowerCase().replace(/ё/g, 'е').replace(/\s+/g, ' ').trim(), l = (clients || []).filter(x => x && !x._deleted && k(x.name) === k(m.to)); if (l.length < 2) return l[0] || null;
+  const ids = new Set(c ? [c.clientId, ...(Array.isArray(c.participants) ? c.participants : []).map(p => p && p.clientId)].filter(Boolean) : []), own = l.filter(x => ids.has(x.id));
+  return own.length === 1 ? own[0] : 'many';
+}
 async function openEnvelopeSheet(id) {
   const m = await getOne('mail', id); if (!m) { toast('Запись не найдена', true); return; }
-  const fr = envFromLoad(); let toAddr = m.toAddr || '', toZip = m.toZip || '';
-  if (!toAddr && m.to) { try { const cl = (await getAll('clients')).find(c => c && !c._deleted && c.name === m.to); if (cl) { toZip = toZip || cl.zip || ''; toAddr = tplAddrBare(toZip, cl.addr); } } catch (e) { logErr('env:client', e); } }
+  const fr = envFromLoad(); let toAddr = m.toAddr || '', toZip = m.toZip || '', many = false;
+  if (!toAddr && m.to) { try { const cl = envClient(m, await getAll('clients'), m.caseId ? await getOne('cases', m.caseId) : null); if (cl === 'many') many = true; else if (cl) { toZip = toZip || cl.zip || ''; toAddr = tplAddrBare(toZip, cl.addr); } } catch (e) { logErr('env:client', e); } }
   openSheet('Конверт', `<div class="form-grid">
     ${wide(fSelect('env-fmt', 'Формат конверта', fr.fmt, Object.keys(ENV_FORMATS).map(k => [k, ENV_FORMATS[k].label])))}
     <div class="section-label" style="grid-column:1/-1">Отправитель</div>
     ${wide(fInput('env-fromName', 'От кого', fr.name, 'autocomplete="off" placeholder="Адвокат Фамилия Имя Отчество"'))}${wide(fInput('env-fromAddr', 'Откуда (адрес)', fr.addr, 'autocomplete="off"'))}${fInput('env-fromZip', 'Индекс', fr.zip, 'inputmode="numeric" maxlength="6" autocomplete="off"')}
     <div class="section-label" style="grid-column:1/-1">Получатель</div>
     ${wide(fInput('env-toName', 'Кому', m.to, 'autocomplete="off"'))}${wide(fInput('env-toAddr', 'Куда (адрес)', toAddr, 'autocomplete="off"'))}${fInput('env-toZip', 'Индекс', toZip, 'inputmode="numeric" maxlength="6" autocomplete="off"')}
+    ${many ? '<div class="info-box warning" id="env-twins" style="grid-column:1/-1">Доверителей с таким именем несколько, и по письму не видно, кому оно. Адрес не подставлен — впишите его сами.</div>' : ''}
     <div class="info-box" style="grid-column:1/-1">Печать идёт в размер выбранного формата: в окне печати выберите принтер, который берёт конверты этого размера, или «Сохранить как PDF». Отправитель запоминается для следующих конвертов; адрес получателя — в карточке отправления.</div>
   </div><div class="form-actions"><button type="button" class="button primary" id="env-print" onclick="envPrint('${jsq(id)}')">${icon('mail', 'icon-sm')}Печать конверта</button></div>`, sheetIsOpen() ? true : undefined);
 }
@@ -29451,12 +29547,12 @@ function integrityProc(d, cases, out) {
 function integrityOpenDl(k) { const i = String(k || '').indexOf('|'); if (i < 0) return; openDeadlineSheet(k.slice(0, i), k.slice(i + 1)); }
 async function caseLinkFixOpen(key) {
   const [store, id] = String(key || '').split('|'); const r = store && id ? await getOne(store, id) : null; if (!r) { toast('Запись не найдена', true); return; }
-  const cases = (await getAll('cases')).filter(c => c && !c._deleted), a = cases.find(c => c.id === r.caseId), b = r.caseNum ? cases.find(c => c.number === r.caseNum) : null;
-  if (!a || (r.caseNum && (!b || a.id === b.id))) { toast('Связь записи уже согласована'); return; }
+  const cases = (await getAll('cases')).filter(c => c && !c._deleted), a = cases.find(c => c.id === r.caseId), bs = r.caseNum ? cases.filter(c => c.number === r.caseNum) : [];
+  if (!a || (r.caseNum && (!bs.length || bs.some(b => b.id === a.id)))) { toast('Связь записи уже согласована'); return; }
   const what = (INTEGRITY_STORES.find(x => x[0] === store) || [, 'Запись'])[1] + (r.date || r.due ? ' от ' + fmtDate(r.date || r.due) : '') + (r.title ? ' · ' + r.title : '');
   const opt = (c, why) => `<button type="button" class="list-btn" onclick="caseLinkFixApply('${jsq(store)}', '${jsq(id)}', '${jsq(c.id)}')"><span><b>Дело ${esc(c.number || 'без номера')}</b>${c.client ? ' · ' + esc(c.client) : ''}<br><span class="small muted">${esc(why)}</span></span>${icon('chevron-right')}</button>`;
   openSheet('Чьё это: ' + what, `<p class="small muted">Запись числится сразу за двумя делами: так было после смены дела в форме до выпуска 11.10.2026. Выберите дело, к которому она относится, — второе её больше не покажет.</p>
-    <div class="list-rows">${b ? opt(b, 'по номеру дела в записи — обычно это выбор, сделанный последним в форме') : `<button type="button" class="list-btn" onclick="caseLinkFixApply('${jsq(store)}', '${jsq(id)}', '')"><span><b>Без дела</b><br><span class="small muted">в форме выбор дела был снят</span></span>${icon('chevron-right')}</button>`}${opt(a, 'по внутренней связи — дело, к которому запись была привязана раньше')}</div>`, sheetIsOpen() ? true : undefined);
+    <div class="list-rows">${bs.length ? bs.map(b => opt(b, bs.length > 1 ? 'этот номер у ' + bs.length + ' дел — смотрите доверителя' : 'по номеру дела в записи — обычно это выбор, сделанный последним в форме')).join('') : `<button type="button" class="list-btn" onclick="caseLinkFixApply('${jsq(store)}', '${jsq(id)}', '')"><span><b>Без дела</b><br><span class="small muted">в форме выбор дела был снят</span></span>${icon('chevron-right')}</button>`}${opt(a, 'по внутренней связи — дело, к которому запись была привязана раньше')}</div>`, sheetIsOpen() ? true : undefined);
 }
 async function caseLinkFixApply(store, id, caseId) {
   const r = await getOne(store, id), c = caseId ? (await getAll('cases')).find(x => x && x.id === caseId) : null; if (!r || (caseId && !c)) { toast('Запись или дело не найдены', true); return; }
@@ -31874,6 +31970,7 @@ ${typeof helpFig === 'function' ? helpFig('clients2') : ''}
 ${typeof helpFig === 'function' ? helpFig('clients3') : ''}
 <h3 id="help-cases-join">Два дела в одно</h3>
 <p id="help-client-twin"><b>Тёзки и второй доверитель</b> (с версии 458). Если переименовать доверителя, у которого есть тёзка, программа сначала попросит выбрать доверителя в записях, не привязанных к карточке, и назовёт их. Другого человека в строку доверителя вписать нельзя: уберите строку и нажмите «Добавить доверителя» — у каждого своё соглашение.</p>
+<p id="help-client-twin2"><b>Два доверителя с одинаковым именем</b> (с версии 469). Дело, в котором доверитель не выбран из списка, ни к одному из них не относится: в карточке доверителя программа назовёт число таких дел. На конверт адрес тёзки не подставляется — его берут из карточки доверителя того дела, к которому относится письмо, иначе впишите сами. Если обращение взяли в работу сразу на двух устройствах, программа подскажет, что дела два, и предложит «Соединить».</p>
 <p><b>Присоединить дело</b>. Действующее дело присоединяется только к действующему: сроки и задачи завершённого дела на «Сегодня» не показываются. Если по одному спору заведено два дела — например, раньше на каждого доверителя своё, — их можно соединить: в карточке дела, которое остаётся, «Ещё» → «Присоединить дело», выберите второе дело. До нажатия «Присоединить» видно, что перейдёт. Доверитель второго дела становится вторым доверителем этого дела со своим соглашением (номер, дата, подпись); переходят участники, сроки, рассмотрения и материалы, заседания, задачи, встречи, документы и файлы, переписка, заметки ленты, счета (плательщик прежний), расходы, деньги на расходы, ордера, доверенности и события с сайта суда. Второе дело не удаляется: оно уходит в архив с отметкой «Объединено с делом …» и кнопкой, которая открывает первое дело. Номер дела, суд и судья первого дела не меняются; ссылки на сайт суда второго дела остаются в его карточке. Одинаковые сроки и строки с сайта суда двух карточек показываются один раз. В «Отчётах» и на «Сегодня» соединённые карточки считаются одним делом. Так — для дел всех видов.</p>
 <p id="help-unjoin"><b>Отменить соединение дел</b> (с версии 436). Соединили не те дела — откройте присоединённое дело (оно в архиве, с отметкой «Объединено с делом …») и нажмите «Отменить соединение». Программа покажет, что вернётся: сроки, рассмотрения, заседания, задачи, документы, деньги и остальное, что перешло при соединении, — в том виде, как записано сейчас. То, что вы добавили в главное дело уже после соединения, останется в нём. Дела, соединённые до версии 436, так разъединить нельзя: перечня перенесённого у них нет. Если пока вы отменяли соединение, срок изменили на другом устройстве, он останется в главном деле с пометкой «сверьте» (с версии 438).</p>
 ${typeof helpFig === 'function' ? helpFig('casejoin') : ''}
@@ -34211,7 +34308,8 @@ async function uidAutoRun() {
   if (now - Number(localStorage.getItem(UID_AT) || 0) < 3600000 || now - Number(localStorage.getItem(UID_OLD) || 0) < UID_DAY) { if (hits) uidTodayRefresh(); return hits; }
   localStorage.setItem(UID_AT, String(now));
   const cases = await getAll('cases'), due = uidDue(cases, uidStore(), now, uidUrgent(await getAll('monitorEvents'), now));
-  { const s = uidStore(), live = new Set(cases.filter(c => c && !c._deleted).map(c => c.id)); let cut = 0; for (const k of Object.keys(s)) if (!live.has(k)) { delete s[k]; cut++; } if (cut) localStorage.setItem(UID_KEY, JSON.stringify(s)); }
+  let live = null; try { live = new Set((await getAllRaw('cases')).map(c => c && c.id)); } catch (e) { logErr('uid:live', e); }
+  if (live) { const s = uidStore(); let cut = 0; for (const k of Object.keys(s)) if (!live.has(k)) { delete s[k]; cut++; } if (cut) localStorage.setItem(UID_KEY, JSON.stringify(s)); }
   for (const c of due) {
     if (uidOpenFound(c, uidStore()[c.id]).some(x => !x.uid)) uidStoreSet(c.id, { re: 1 });
     let r = null; try { r = await uidAsk(c); } catch (e) { logErr('uid:auto', e); }
@@ -34306,7 +34404,7 @@ async function mwUndo(caseId, pid) {
   if (typeof refreshCasesCache === 'function') await refreshCasesCache(); if (typeof monLinksTouch === 'function') monLinksTouch();
   const hs = (await getAll('hearings')).filter(h => h && !h._deleted && h.proceedingId === pid).length;
   toast('Отменено: материал из дела убран, сам больше не запишется' + (hs ? '. Заседания материала остались в деле: ' + hs + ' — проверьте их' : ''), !!hs);
-  if (sheetIsOpen()) await openCaseMatters(caseId, 'replace'); else if (UI.screen === 'today') nav('today'); return true;
+  if (sheetIsOpen()) { if (UI.cur && UI.cur.mwCase === caseId) await openCaseMatters(caseId, 'replace'); } else if (UI.screen === 'today') nav('today'); return true;
 }
 function mwKnown(c, x) {
   const k = mwCard(x.url), low = s => String(s || '').replace(/\s+/g, '').toLowerCase(), id = mwProcId(x.url);
@@ -34341,7 +34439,7 @@ async function mwMark(caseId, keys) {
 async function mwSeen(caseId, keys) {
   const c = await getOne('cases', caseId); if (!c) { toast('Дело не найдено', true); return; }
   try { await mwMark(caseId, String(keys || '').split(' ').filter(Boolean)); } catch (e) { logErr('matwatch:seen', e); toast('Не удалось записать отметку: ' + ((e && e.message) || e), true); return; }
-  toast('Больше не напомнит. Материал виден в деле: «Материалы по делу»'); if (sheetIsOpen()) await openCaseMatters(caseId, 'replace'); else if (UI.screen === 'today') nav('today');
+  toast('Больше не напомнит. Материал виден в деле: «Материалы по делу»'); if (sheetIsOpen()) { if (UI.cur && UI.cur.mwCase === caseId) await openCaseMatters(caseId, 'replace'); } else if (UI.screen === 'today') nav('today');
 }
 async function mwHand(caseId) { try { await mwMark(caseId, ['hand']); } catch (e) { logErr('matwatch:hand', e); toast('Не удалось записать отметку', true); return; } toast('Программа не будет напоминать об этом деле'); await openMatWatchList('replace'); }
 function mwHtml(c) {
@@ -34560,7 +34658,7 @@ function caseBackZaoch(c, evs, dec) {
   return l ? { date: l.date, evId: l.e.id, text: l.text.slice(0, 300) } : null;
 }
 function caseBackUid(c, uid, date) {
-  const u = typeof uidNorm === 'function' ? uidNorm(c.caseUid) : ''; if (!u || !uid) return null;
+  const u = typeof uidNorm === 'function' ? uidNorm(c.caseUid) : ''; if (!u || !uid || !(uid.full || []).includes('ap')) return null;
   const l = uidOpenFound(Object.assign({}, c, { linkApp: '' }), uid).filter(x => x.inst === 'ap' && x.uid === u && x.url !== c.linkApp && uidIso(x.date) >= date && !JSON.stringify(c.proceedings || []).includes(JSON.stringify(x.url)));
   return new Set(l.map(x => x.url)).size === 1 ? l[0] : null;
 }
@@ -38281,9 +38379,9 @@ const orgReady = () => ORG_READY || (ORG_READY = orgDbInit().catch(e => { logErr
   nextAutoOn = () => !ORG_STATE.on && !orgOut() && auto();
 }
 const orgPurgePlain = purge;
-purge = async function (store, id) {
-  if (!ORG_STATE.on) return orgPurgePlain(store, id);
-  const stub = { id }; await putMany([[store, stub, cur => cur === stub ? null : orgStub(cur)]]);
+purge = async function (store, id, at) {
+  if (!ORG_STATE.on) return orgPurgePlain(store, id, at);
+  let kept = false; const stub = { id }; await putMany([[store, stub, cur => { kept = cur !== stub && !!at && cur._deletedAt !== at; return cur === stub || kept ? null : orgStub(cur); }]]); if (kept) return 'kept';
   if (store === 'docVersions') await purgeRaw('docBlobs', id);
   return true;
 };
