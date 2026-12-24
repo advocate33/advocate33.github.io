@@ -60,7 +60,7 @@ async function ycApi(method, url, token, body) {
 }
 async function ycOp(op, token, what) { // ждать завершения операции
   let o = op;
-  // сборка 470 (O-420): разовый отказ при опросе (429, 5xx, обрыв сети) — не конец: спросить ещё раз, до пяти подряд
+  // сборка 472 (O-422): разовый отказ при опросе (429, 5xx, обрыв сети) — не конец: спросить ещё раз, до пяти подряд
   let miss = 0; const from = Date.now();
   for (let i = 0; i < 90 && !(o && o.done) && Date.now() - from < 600000; i++) { await ycSleep(i < 5 ? 1000 : 2000); try { o = await ycApi('GET', YC.op + op.id, token); miss = 0; } catch (e) { if ((e.status && e.status !== 429 && e.status < 500) || ++miss > 5) throw e; } }
   if (!o || !o.done) throw new Error((what || 'операция') + ': не завершилась за отведённое время');
@@ -138,7 +138,7 @@ async function ycDeploy(o, log) {
     res.s3KeyId = envB.S3_KEY_ID; s3Secret = envB.S3_SECRET; secret = envB.SECRET; res.secret = secret;
     if (envB.BUCKET !== o.bucket) log('Бакет — прежний: ' + envB.BUCKET + ' (имя из поля «Имя бакета» не используется)');
     res.bucket = envB.BUCKET;
-    // сборка 470 (O-420): прежде «Сервер работает» говорилось и при удалённом хранилище — связь проверялась без него
+    // сборка 472 (O-422): прежде «Сервер работает» говорилось и при удалённом хранилище — связь проверялась без него
     let gone = false; try { await ycApi('GET', YC.buckets + '/' + encodeURIComponent(envB.BUCKET), iam); } catch (e) { if (e.status === 401) throw e; gone = e.status === 404; }
     if (gone) throw new Error('хранилище (бакет) «' + envB.BUCKET + '» этого сервера не найдено в Облаке — база на сервере недоступна. Мастер остановлен до изменений. База на ваших устройствах цела: чтобы создать новый сервер, создайте в консоли Облака новый каталог и выберите его в мастере');
   }
@@ -177,7 +177,7 @@ async function ycDeploy(o, log) {
       catch (e) { if (e && e.name === 'AbortError') throw new Error('папка обновлений не ответила за 60 секунд (файл ' + f + ') — проверьте связь и повторите «Создать сервер»'); throw e; }
       finally { clearTimeout(tm); } };
     // v179 (А6): состав архива — из YC_PKG, того же описания, что запрос для ИИ-помощника
-    // сборка 470 (O-420): прежде в функцию уходило всё, что ответила папка обновлений, — и страница ошибки, и пустой файл; работающий сервер
+    // сборка 472 (O-422): прежде в функцию уходило всё, что ответила папка обновлений, — и страница ошибки, и пустой файл; работающий сервер
     // останавливался. Сервер и коллектор сверяются с суммой из version.json (её же сверяет загрузчик), у загрузчиков суммы там нет — по виду
     let ver = null; try { ver = JSON.parse((await getText('version.json')).replace(/^\uFEFF/, '')); } catch (e) { logErr('yc:ver', e); log('Сумма кода не проверена: version.json не прочитан'); }
     const sums = ver ? { [ver.serverFile || 'server.js']: ver.serverSha256, [ver.collectorFile || 'collector-sud.mjs']: ver.collectorSha256 } : {};
@@ -219,7 +219,7 @@ async function ycDeploy(o, log) {
     if (typeof calFeedToken === 'function') { try { res.calUrl = res.bridgeUrl + '?cal=' + await calFeedToken(secret); } catch (e) { logErr('yc:calurl', e); } }
     // 8а. сборка 207 (O-74, этап 3): таймер напоминаний в Telegram — 08:05 по Москве (05:05 UTC), вызывает crm-bridge (remindTick); прежде его
     // создавал пользователь вручную в консоли (лист «Напоминания в Telegram», шаг 3). Находится по имени — повтор не задваивает
-    // сборка 470 (O-420): таймер ищется по имени, но мог остаться от удалённой функции — тогда переводится на нынешнюю; пауза — сказать
+    // сборка 472 (O-422): таймер ищется по имени, но мог остаться от удалённой функции — тогда переводится на нынешнюю; пауза — сказать
     const timerOf = async (name, desc, cron, fnId, what) => {
       const had = (await ycList(YC.triggers + '?folderId=' + folderId, 'triggers', iam)).find(t => t.name === name);
       if (!had) { await ycOp(await ycApi('POST', YC.triggers, iam, { folderId, name, description: desc, rule: { timer: { cronExpression: cron, invokeFunctionWithRetry: { functionId: fnId, functionTag: '$latest', serviceAccountId: sa.id } } } }), iam, what); return 'new'; }
