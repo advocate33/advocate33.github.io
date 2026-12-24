@@ -10,8 +10,8 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Санегор">
 <link rel="manifest" id="manifest-placeholder">
-<meta name="build" content="24.12.2026 22:28 · 6983463e">
-<meta name="build-no" content="482">
+<meta name="build" content="24.12.2026 23:18 · cdd8dcde">
+<meta name="build-no" content="483">
 <meta name="theme-color" content="#172c48">
 <title>Санегор</title>
 <style>
@@ -18675,7 +18675,42 @@ async function saveHearingForm(id) {
   try { await put('hearings', r.obj); const c = caseOfRec(r.obj); if (c) addCaseHistoryEvent(c, id ? 'hearing_upd' : 'hearing', '', (id ? 'Заседание изменено: ' : 'Заседание добавлено: ') + fmtDate(r.obj.date) + (r.obj.time ? ' ' + r.obj.time : '') + (r.obj.status !== 'Назначено' ? ' · ' + r.obj.status : ''), 'auto'); }
   catch (e) { logErr('form:hearing', e); fErr((e && e.message) || 'Не удалось сохранить'); return; }
   const past = hearingPastPlanned(r.obj, todayISO());
-  toast((id ? 'Заседание сохранено' : 'Заседание добавлено') + (past ? '. Дата уже прошла — запишите итог' : ''), false, past ? { label: 'Записать итог', run: () => openAfterHearing(r.obj.id) } : undefined); formAfterSave(r.obj.caseNum);
+  toast((id ? 'Заседание сохранено' : 'Заседание добавлено') + (past ? '. Дата уже прошла — запишите итог' : ''), false, past ? { label: 'Записать итог', run: () => openAfterHearing(r.obj.id) } : undefined);
+  if (prev && prev.date !== r.obj.date && typeof hearActMove === 'function') { const k = caseOfRec(r.obj), c = k ? await getOne('cases', k.id) : null, mv = hearActMove(c, prev, r.obj, todayISO()); if (mv) { hearActMoveSheet(c, mv); return; } }
+  formAfterSave(r.obj.caseNum);
+}
+const HEAR_ACT_RE = /решени|приговор|постановлени|прекращ|без рассмотрени|определени|возвращ|удовлетвор|отказан|без изменени|отменен|изменен/i;
+function hearActMove(c, was, h, today) {
+  const iso = /^\d{4}-\d{2}-\d{2}$/;
+  if (!c || c._deleted || !was || !h || !iso.test(was.date || '') || !iso.test(h.date || '') || was.date === h.date || was.status !== 'Проведено') return null;
+  const res = String(was.result || '').replace(/ё/g, 'е'); if (!HEAR_ACT_RE.test(res) || /^\s*(отложен|перерыв)/i.test(res)) return null;
+  if (was.proceedingId && typeof procIsForeign === 'function' && procIsForeign(c, was.proceedingId)) return null;
+  const f = decisionField(c, was); if (!f || c[f] !== was.date) return null;
+  return { field: f, from: was.date, to: h.date > today ? '' : h.date, result: was.result || '' };
+}
+function hearActMoveApply(rec, mv) {
+  if (!rec || rec[mv.field] !== mv.from) return null;
+  const was = JSON.parse(JSON.stringify(rec)); rec[mv.field] = mv.to;
+  if (!mv.to && mv.field === 'i1DecisionDate') Object.assign(rec, ahRulingSet(rec, mv.result, '') || {});
+  return nextActDeadlines(rec, was) || [];
+}
+let HEAR_ACT_ASK = null;
+function hearActMoveSheet(c, mv) {
+  HEAR_ACT_ASK = { id: c.id, num: c.number || '', mv }; const lbl = decisionFieldLabel(c, mv.field), full = { i1DecisionDate: 'i1DecisionFullDate', apDecisionDate: 'apDecisionFullDate' }[mv.field];
+  openSheet('Дата акта в деле', `<p>Заседание сохранено с новой датой, а в деле ${esc(c.number || '')} осталось: <b>${esc(lbl)} — ${esc(fmtDate(mv.from))}</b>. От неё считаются сроки обжалования.</p>
+    <div class="info-box warning">${mv.to ? 'Заменить на ' + esc(fmtDate(mv.to)) + ' и пересчитать сроки?' : 'Заседание ещё не наступило, значит, и акта нет. Убрать его дату? Сроки от неё получат пометку.'}${full && c[full] ? ' В деле есть и дата мотивированного акта — ' + esc(fmtDate(c[full])) + ': проверьте её в форме дела.' : ''}</div>
+    <div class="form-actions"><button type="button" class="button primary" id="hear-act-go" onclick="this.disabled=true;hearActMoveGo(true)">${icon('check')}${mv.to ? 'Заменить и пересчитать' : 'Убрать дату акта'}</button><button type="button" class="button" id="hear-act-keep" onclick="hearActMoveGo(false)">Оставить ${esc(fmtDate(mv.from))}</button></div>`, 'replace');
+}
+async function hearActMoveGo(yes) {
+  const a = HEAR_ACT_ASK; HEAR_ACT_ASK = null; if (!a) { closeSheet(); return; }
+  if (yes) {
+    let msgs = null; try { await recUpdate('cases', a.id, rec => { msgs = rec && !rec._deleted ? hearActMoveApply(rec, a.mv) : null; if (!msgs) return false; }); }
+    catch (e) { logErr('form:hearing-act', e); toast((e && e.message) || 'Не удалось сохранить', true); HEAR_ACT_ASK = a; const b = document.getElementById('hear-act-go'); if (b) b.disabled = false; return; }
+    const c = await getOne('cases', a.id);
+    if (msgs && c) { addCaseHistoryEvent(c, a.mv.field, a.mv.from, a.mv.to, 'form'); await refreshCasesCache(); toast(decisionFieldLabel(c, a.mv.field) + ': ' + (a.mv.to ? fmtDate(a.mv.to) : 'дата убрана') + (msgs.length ? '. ' + msgs.join('; ') : '')); }
+    else toast('Дата акта в деле уже другая — ничего не изменено');
+  }
+  formAfterSave(a.num);
 }
 function hearingPastPlanned(h, today) { return !!h && h.status === 'Назначено' && /^\d{4}-\d{2}-\d{2}$/.test(String(h.date || '')) && h.date < today; }
 async function openMeetingForm(id, presetCaseNum) {
@@ -29986,10 +30021,21 @@ function integrityModel(d) {
     if (store === 'finance' && !r.pending && Number(r.paid || 0) > Number(r.amount || 0) + 0.005) out.push({ type: 'Переплата по счёту', label: 'Счёт · ' + (r.client || '') + ' · ' + (r.service || ''), detail: 'Оплачено ' + fmtMoney(r.paid) + ' при сумме ' + fmtMoney(r.amount), open: [opener, r.id] });
   });
   if (typeof integrityCaseKind === 'function') integrityCaseKind(cases, out);
+  integrityRuling(live(d.hearings), cases, byId, byNum, out);
   if (typeof integrityCaseTwins === 'function') integrityCaseTwins(cases, out);
   integrityClients(d, cases, clients, out, norm);
   integrityAccum(d, cases, out);
   return out;
+}
+function integrityRuling(hearings, cases, byId, byNum, out) {
+  if (typeof crmResultMap !== 'function' || typeof nxRuling !== 'function') return; const seen = new Set();
+  for (const h of hearings) {
+    if (h.status !== 'Проведено' || !h.result) continue; const one = byNum[h.caseNum] || [], c = byId[h.caseId] || (one.length === 1 ? one[0] : null);
+    if (!c || seen.has(c.id) || !['ГПК', 'АПК', 'КАС'].includes(caseCodeOf(c.kind)) || c.i1DecisionDate !== h.date || (c.i1Result && c.i1Result !== 'Рассматривается')) continue;
+    if (h.proceedingId && typeof procIsForeign === 'function' && procIsForeign(c, h.proceedingId)) continue;
+    const r = crmResultMap(h.result, 'i1'); if (!['Оставлено без рассмотрения', 'Прекращено'].includes(r)) continue; seen.add(c.id);
+    out.push({ type: 'Определение, а сроки как от решения', label: 'Дело ' + (c.number || 'без номера') + (c.client ? ' · ' + c.client : ''), detail: 'Итог заседания ' + fmtDate(h.date) + ' — «' + r + '», а результат первой инстанции не указан. Выберите его в форме дела: срок жалобы на определение короче', open: ['caseFormFullOpen', c.id] });
+  }
 }
 function integrityClients(d, cases, clients, out, norm) {
   const byId = {}; clients.forEach(c => { byId[c.id] = c; });
@@ -32369,6 +32415,7 @@ ${typeof helpFig === 'function' ? helpFig('daypage') : ''}
 <p id="help-hear-tap"><b>Итог заседания с телефона</b> (с версии 448). Откройте прошедшее заседание: наверху — «Что было» и «Моё участие» крупными кнопками, а дата, суд, подготовка и примечание свёрнуты в строки ниже. Нажмите «Отложено», «Перерыв», «Состоялось», «Не состоялось» или «Вынесено решение» (в уголовном деле — «Вынесен приговор», в деле об АП — «Вынесено постановление») — откроется лист «После заседания», где показано только нужное: у «Отложено» и «Перерыв» — новая дата одной кнопкой (нерабочие дни пропускаются), у «Не состоялось» — причина, у «Вынесено…» — вид акта и отметка, какая дата запишется в дело. Само нажатие ничего не записывает — в конце «Записать». Обычный итог — три касания: что было, участие, «Записать».</p>
 <p id="help-hear-tap-part"><b>Только участие.</b> Итог записывать не нужно — отметьте «Лично», «По видеосвязи» или «Без меня» и нажмите «Сохранить»: заседание станет проведённым с вашим участием. Повторное нажатие снимает отметку. «Без меня, просьба отложить» — у итога «Отложено».</p>
 ${typeof helpFig === 'function' ? helpFig('heartap') : ''}
+<p id="help-hear-act"><b>Исправили дату прошедшего заседания</b> (с версии 483). Если по нему в деле записан акт этой же датой, после «Сохранить» программа спросит о дате акта: «Заменить и пересчитать» — сроки пересчитаются от новой даты, «Оставить …» — в деле ничего не изменится. Заседание перенесено на будущий день — программа предложит «Убрать дату акта».</p>
 <p id="help-ah-break"><b>Перерыв в тот же день</b> (с версии 442). В листе «После заседания» нажмите «Перерыв» → «Сегодня» и впишите время продолжения: появится второе заседание с заметкой «продолжение после перерыва». «Задача и время работы» — в строке ниже, она раскрывается. Если время следующего заседания вы не меняли, под предпросмотром сказано, что оно взято из этого заседания. Если у вас записано «отложено», а сайт суда сообщил о вынесенном акте (или наоборот), ваш итог не меняется — расхождение видно в «Проверке данных» (с версии 476).</p>
 <p id="help-hear-auto"><b>Заседание прошло — «Проведено» само</b> (с версии 446). Когда наступило время окончания (начало и длительность, без неё — 30 минут), заседание показано как «Проведено · запишите итог» и входит в число проведённых. Участвовали вы или нет и чем закончилось, программа не знает: это записываете вы — «Итог заседания». Заседание без времени считается проведённым на следующий день.</p>
 <p id="help-hear-fix"><b>Судья заболел, заседание сняли, ошиблись в итоге.</b> «Итог заседания» → «Не состоялось» (причина кнопкой: «Болезнь судьи», «Неявка, не известили», «Судья занят»), при необходимости — новая дата: из числа проведённых заседание уйдёт. Уже записанный итог исправляется так же: откройте заседание — под «Итог записан» нажмите нужную кнопку.</p>
@@ -32605,6 +32652,7 @@ ${typeof helpFig === 'function' ? helpFig('docdiff') : ''}
 <p><b>Связаться.</b> В карточке доверителя, дела и обращения строка «Связаться»: «Позвонить» и «Написать ▾». «Написать» раскрывает SMS, Telegram, WhatsApp и MAX; нажмите ещё раз — свернётся.</p>
 <p><b>MAX.</b> Кнопка «MAX» — в строке «Связаться» («Написать ▾») карточки доверителя, карточки дела и обращения и в листе «Связаться». MAX не открывает чат по номеру телефона, поэтому впишите в карточку доверителя («Изменить» → «MAX — ссылка на профиль») ссылку на его профиль вида https://max.ru/u/… (доверитель берёт её в MAX: «Профиль» → значок QR → «Скопировать ссылку»), и кнопка откроет профиль. Без ссылки кнопка копирует номер в виде +7… и открывает MAX — там «Чаты» → поиск → вставьте номер → «Найти по номеру». Чата MAX по номеру телефона, как у Telegram и WhatsApp, нет: ссылки такого вида MAX не даёт. Если на телефоне вместо приложения MAX открывается браузер — настройки телефона → «Приложения» → MAX → «Открывать по умолчанию» (или «Использование по умолчанию») → включите «Открытие поддерживаемых ссылок».</p>
 <p><b>ОГРН и КПП доверителя-организации.</b> В форме доверителя при типе «Юридическое лицо» вместо паспорта и сведений о рождении — поля «ОГРН» (13 цифр, у ИП — 15) и «КПП» (9 знаков); неверная длина не сохраняется. «По ИНН» и «Вставить реквизиты из текста» заполняют их сами (банковские реквизиты по-прежнему — строкой в «Примечание»). В карточке доверителя — строки «ОГРН» и «КПП».</p>
+<p id="help-int-ruling">«Проверка данных» показывает и дела, где итог заседания — «прекращено» или «без рассмотрения», а результат первой инстанции не указан: строка «Определение, а сроки как от решения» (с версии 483). Нажмите её и выберите результат в форме дела — срок жалобы на определение короче, чем на решение.</p>
 <p>«Проверка данных» («Справочники» → «Проверка данных») находит дубли доверителей (одинаковое имя или ИНН) и объединяет их в одну карточку — дела (и те, где этот человек — второй доверитель), счета, доверенности и ордера переходят к ней (если этот человек уже записан в деле, его соглашение переходит к оставленной записи, а второе, другое, — строкой в «Примечание» дела), остальные карточки уходят в корзину; делу с повторяющимся номером даётся новый номер. Заседания-двойники (одно заседание, записанное по событию суда на нескольких устройствах до обмена базой, — до 19.10.2026 у каждого устройства получалась своя запись) программа сводит сама при запуске и после обмена, если ваши поля у копий совпадают (статус, итог, комментарий, участие, подготовка), а сведения с сайта суда не противоречат: пустое у одной копии дополняется из другой, суд, записанный коротко и с регионом («… городской суд» и «… городской суд … области»), — один суд, остаётся полное название; копии, которые различаются по существу (разные залы, итоги, комментарии), показывает здесь строкой «Заседания-двойники» с листом «Оставить одно»; итог, комментарий или подготовку, которые вы стёрли позже, программа из другой копии не возвращает — спросит (с версии 473). Так же со сроками, которые программа рассчитала сама (от даты акта, по жалобе), — прежние версии программы на каждом устройстве записывали свою копию: одинаковые копии сводятся сами, различающиеся — строка «Сроки-двойники», в листе отмечаете, какую оставить. Пока есть неразобранные двойники, на «Сегодня» стоит строка «Повторяющиеся записи» с кнопкой «Разобрать».</p>
 <p id="help-first-fix"><b>В первой инстанции — данные вышестоящего суда</b> (с версии 442). Нажмите такую строку в «Проверке данных» → «Заполнить с сайта суда»: программа прочитает страницу дела на сайте районного суда или мирового судьи и предложит заменить суд, номер, судью, даты и результат — каждую замену подтверждаете вы. Нужны ссылка первой инстанции и настроенный коллектор; иначе — «Исправить в форме дела».</p>
 <p id="help-dl-twins"><b>Повторы одного срока</b> (с версии 426). Если один и тот же срок записан несколько раз, с одной датой и одним основанием, программа при запуске оставляет одну запись и переносит на неё ваше подтверждение, заметки и отметку «Выполнен». Если у повторов разные даты или один уже выполнен, а другой нет, выбор за вами: «Проверка данных» → «Сроки-двойники». Подтверждённую вами дату обмен между устройствами не заменяет: другая дата с другого устройства появится отдельным сроком (с версии 432).</p>
