@@ -10,8 +10,8 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Санегор">
 <link rel="manifest" id="manifest-placeholder">
-<meta name="build" content="25.12.2026 16:22 · 6d255435">
-<meta name="build-no" content="491">
+<meta name="build" content="25.12.2026 19:31 · dafc3460">
+<meta name="build-no" content="492">
 <meta name="theme-color" content="#172c48">
 <title>Санегор</title>
 <style>
@@ -4175,7 +4175,8 @@ if (typeof hearingsAutoDone === 'function') {
     for (const h of hs) {
       if (h.date && typeof hearFutureFix === 'function' && hearFuture(h, today) && hearFutureFix(h, today)) { HEAR_FUTURE_FIXED.n++; todo.push(h); continue; }
       if (!h.date || h.date >= dayOf(h)) continue;
-      if (h.status === 'Проведено' && h.autoDone && !h.result && h.date > seen) { h.status = 'Дата прошла'; todo.push(h); continue; }
+      if (typeof hearAnswerFix === 'function' && hearAnswerFix(h, dayOf(h))) { HEAR_ANSWER_FIXED.n++; todo.push(h); continue; }
+      if (h.status === 'Проведено' && h.autoDone && !h.result && !h.afterAt && h.date > seen) { h.status = 'Дата прошла'; todo.push(h); continue; }
       if (h.status === 'Проведено' || h.status === 'Отменено' || h.status === 'Дата прошла') continue;
       h.status = 'Дата прошла'; h.autoDone = Date.now(); todo.push(h);
     }
@@ -4184,6 +4185,23 @@ if (typeof hearingsAutoDone === 'function') {
     finally { if (stage) stage.busy = was; }
     if (todo.length && typeof icsTouch === 'function') icsTouch();
     return todo.length;
+  };
+}
+function hearMergeSaid(m, cur, rec) {
+  if (!m || !m._ch || !cur || !rec) return;
+  const t = (x, k) => Number((x._ch || {})[k] || 0), val = x => String(x.result || '').trim(), site = x => !!t(x, 'result') && t(x, 'result') === t(x, 'courtSync');
+  const [late, early] = t(cur, 'result') > t(rec, 'result') ? [cur, rec] : [rec, cur];
+  if (!val(late) || !val(early) || val(late) === val(early) || !site(late) || site(early) || (typeof RE_ROOM_TEXT !== 'undefined' && RE_ROOM_TEXT.test(val(early)))) return;
+  m.result = early.result; m._ch.result = Math.max(t(cur, 'result'), t(rec, 'result')) + 1;
+  if (['Проведено', 'Отменено'].includes(early.status) && t(late, 'status') === t(late, 'courtSync') && m.status !== early.status) { m.status = early.status; m._ch.status = Math.max(t(cur, 'status'), t(rec, 'status')) + 1; }
+  if (typeof hearResultClash === 'function' && hearResultClash(early.result, late.result)) { m.monResult = late.result; m._ch.monResult = Math.max(t(cur, 'monResult'), t(rec, 'monResult'), t(late, 'result')); }
+}
+if (typeof mergeByFields === 'function') {
+  const mergeByFieldsBase = mergeByFields;
+  mergeByFields = function (cur, rec) {
+    const m = mergeByFieldsBase(cur, rec); hearMergeSaid(m, cur, rec);
+    if (m && m.status === 'Дата прошла' && typeof hearAnswerStatus === 'function') { const st = hearAnswerStatus(m); if (st) { m.status = st; delete m.autoDone; } }
+    return m;
   };
 }
 function mergeFailText(r, plain) {
@@ -18017,6 +18035,18 @@ function hearEnded(h, c, today, nowMin) {
   if (nowMin === undefined) { if (t !== real) return false; const n = typeof tzNow === 'function' ? tzNow() : new Date(); nowMin = n.getHours() * 60 + n.getMinutes(); }
   return nowMin >= Number(m[1]) * 60 + Number(m[2]) + ((typeof hearDurOf === 'function' && hearDurOf(h)) || 30);
 }
+function hearAnswerStatus(h) {
+  if (!h || !h.date || (h.status && h.status !== 'Дата прошла' && h.status !== 'Назначено')) return '';
+  const r = String(h.result || '').trim(), said = !!h.afterAt && localISO(new Date(Number(h.afterAt))) >= h.date;
+  if (said && (h.afterKind === 'cancelled' || /^Заседание не состоялось/i.test(r))) return 'Отменено';
+  return said || (r && !(typeof RE_ROOM_TEXT !== 'undefined' && RE_ROOM_TEXT.test(r))) ? 'Проведено' : '';
+}
+const HEAR_ANSWER_FIXED = { n: 0 };
+function hearAnswerFix(h, day) {
+  if (!h || h._deleted || !h.date || !(h.date < day)) return false;
+  const st = hearAnswerStatus(h); if (!st) return false;
+  h.status = st; delete h.autoDone; return true;
+}
 function hearAutoHeld(h, c, today, nowMin) { return !!h && h.status !== 'Проведено' && h.status !== 'Отменено' && hearEnded(h, c, today, nowMin); }
 function hearHeld(h, c, today, nowMin) { return !!h && (h.status === 'Проведено' ? !hearFuture(h, today, c) : hearAutoHeld(h, c, today, nowMin)); }
 const HEAR_AUTO_TEXT = 'Проведено · запишите итог', HEAR_AUTO_OPT = 'Проведено (итог не записан)';
@@ -18054,8 +18084,8 @@ function hearFutureFix(h, day) {
   return true;
 }
 function hearFutureToast() {
-  const n = HEAR_FUTURE_FIXED.n; HEAR_FUTURE_FIXED.n = 0; if (!n) return;
-  toast('Заседаний, которые ещё не наступили, но были отмечены проведёнными: ' + n + '. Они снова «Назначено»');
+  const n = HEAR_FUTURE_FIXED.n, k = HEAR_ANSWER_FIXED.n; HEAR_FUTURE_FIXED.n = 0; HEAR_ANSWER_FIXED.n = 0; if (!n && !k) return;
+  toast([n ? 'Заседаний, которые ещё не наступили, но были отмечены проведёнными: ' + n + '. Они снова «Назначено»' : '', k ? 'Заседаний, у которых итог был записан, а программа снова его просила: ' + k + '. Итог восстановлен' : ''].filter(Boolean).join('. '));
 }
 
 // ▼▼▼ ui/hearout.js
@@ -18069,7 +18099,7 @@ function hearActWord(c, h) {
 }
 function hearKindOfQuick(q) { return q[0] === 'cancelled' ? 'cancelled' : q[3] ? 'decision' : /перерыв/i.test(q[1]) ? 'break' : /^(Отложено|Состоялось, отложено)/.test(q[1]) ? 'postponed' : 'held'; }
 function hearKindOfRec(h) {
-  const r = String((h && h.result) || ''); if (!h) return ''; if (h.status === 'Отменено') return 'cancelled'; if (h.status !== 'Проведено') return '';
+  const r = String((h && h.result) || ''); if (!h) return ''; const st = (typeof hearAnswerStatus === 'function' && hearAnswerStatus(h)) || h.status; if (st === 'Отменено') return 'cancelled'; if (st !== 'Проведено') return '';
   if (h.afterKind && h.afterKind !== 'cancelled' && HEAR_KINDS.some(x => x[0] === h.afterKind)) return h.afterKind;
   return /отложен/i.test(r) ? 'postponed' : /перерыв/i.test(r) ? 'break' : /^(Вынесен|Постановлен приговор|(Производство|Уголовное дело)[^.]* прекращено)/i.test(r) ? 'decision' : r.trim() || h.afterAt ? 'held' : '';
 }
@@ -32554,7 +32584,7 @@ ${typeof helpFig === 'function' ? helpFig('daypage') : ''}
 ${typeof helpFig === 'function' ? helpFig('heartap') : ''}
 <p id="help-hear-act"><b>Исправили дату прошедшего заседания</b> (с версии 483). Если по нему в деле записан акт этой же датой, после «Сохранить» программа спросит о дате акта: «Заменить и пересчитать» — сроки пересчитаются от новой даты, «Оставить …» — в деле ничего не изменится. Заседание перенесено на будущий день — программа предложит «Убрать дату акта».</p>
 <p id="help-ah-break"><b>Перерыв в тот же день</b> (с версии 442). В листе «После заседания» нажмите «Перерыв» → «Сегодня» и впишите время продолжения: появится второе заседание с заметкой «продолжение после перерыва». «Задача и время работы» — в строке ниже, она раскрывается. Если время следующего заседания вы не меняли, под предпросмотром сказано, что оно взято из этого заседания. Если у вас записано «отложено», а сайт суда сообщил о вынесенном акте (или наоборот), ваш итог не меняется — расхождение видно в «Проверке данных» (с версии 476).</p>
-<p id="help-hear-auto"><b>Заседание прошло — «Проведено» само</b> (с версии 446). Когда наступило время окончания (начало и длительность, без неё — 30 минут), заседание показано как «Проведено · запишите итог» и входит в число проведённых. Участвовали вы или нет и чем закончилось, программа не знает: это записываете вы — «Итог заседания». Заседание без времени считается проведённым на следующий день.</p>
+<p id="help-hear-auto"><b>Заседание прошло — «Проведено» само</b> (с версии 446). Когда наступило время окончания (начало и длительность, без неё — 30 минут), заседание показано как «Проведено · запишите итог» и входит в число проведённых. Участвовали вы или нет и чем закончилось, программа не знает: это записываете вы — «Итог заседания». Заседание без времени считается проведённым на следующий день. Записанный итог — ваш или с сайта суда — программа своей отметкой не закрывает (с версии 492); если это случилось раньше, при запуске итог возвращается, и программа говорит, у скольких заседаний.</p>
 <p id="help-hear-fix"><b>Судья заболел, заседание сняли, ошиблись в итоге.</b> «Итог заседания» → «Не состоялось» (причина кнопкой: «Болезнь судьи», «Неявка, не известили», «Судья занят»), при необходимости — новая дата: из числа проведённых заседание уйдёт. Уже записанный итог исправляется так же: откройте заседание — под «Итог записан» нажмите нужную кнопку.</p>
 <p id="help-hear-future"><b>Будущее заседание.</b> До дня заседания нельзя выбрать «Проведено» и «Участвую лично». Если уже известно, что заседание по видеосвязи или без вас, нажмите кнопку под «Планирую (если уже известно)»; повторное нажатие снимает отметку. С версии 475 лист будущего заседания устроен так же, как прошедшего: наверху — дата, доверитель, суд, судья и зал, ниже — строки «Дата, суд, судья, зал», «Подготовка и длительность», «Результат и примечание», они раскрываются нажатием. Если записано, что подготовить, эта строка раскрыта сразу; на компьютере раскрыты все. Заседание перенесли или отменили — измените дату или статус в первой строке. Прежние отметки «Проведено» у будущих заседаний без результата при запуске меняются на «Назначено» — программа об этом скажет.</p>
 <p>Кнопка «Считать все проведёнными» в «Требует внимания» открывает список прошедших заседаний без результата. Снимите галочку у тех, что отложены или перенесены, и нажмите «Отметить». Сразу после этого 8 секунд видна кнопка «Отменить» — она вернёт прежний статус.</p>
