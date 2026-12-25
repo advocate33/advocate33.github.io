@@ -10,8 +10,8 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Санегор">
 <link rel="manifest" id="manifest-placeholder">
-<meta name="build" content="25.12.2026 08:23 · 740b5a54">
-<meta name="build-no" content="487">
+<meta name="build" content="25.12.2026 09:18 · 2f7b9e7d">
+<meta name="build-no" content="488">
 <meta name="theme-color" content="#172c48">
 <title>Санегор</title>
 <style>
@@ -2403,7 +2403,7 @@ async function undelete(store, id) {
 }
 function purgedList() { return lsJSON('crm_purged', {}) || {}; }
 function purgedAdd(id, at) { const p = purgedList(); const lim = Date.now() - 730 * 864e5; for (const k of Object.keys(p)) if (p[k] < lim) delete p[k]; p[id] = Math.max(Date.now(), Number(at) || 0, Number(p[id]) || 0); const keys = Object.keys(p); if (keys.length > 10000) keys.sort((a, b) => p[a] - p[b]).slice(0, keys.length - 10000).forEach(k => delete p[k]); localStorage.setItem('crm_purged', JSON.stringify(p)); bumpSettings?.(); }
-async function purgedApply() { const p = purgedList(); const ids = Object.keys(p); purgedApply.lastFailed = 0; if (!ids.length) return 0; let n = 0, failed = 0; for (const st of STORES) { let rows; try { /* сборка 222 (Д-16): хранилища файлов — только ключи (версию проверяет транзакция purgeRaw) */ rows = (st === 'docBlobs' || st === 'docVersions') && typeof getAllKeys === 'function' ? (await getAllKeys(st)).map(id => ({ id, _upd: 0 })) : await getAllRaw(st); } catch (e) { failed++; continue; } for (const r of rows) if (r && p[r.id] && (r._upd || 0) < p[r.id]) { const ok = await purgeRaw(st, r.id, p[r.id]); if (ok === true) n++; else if (ok === false) failed++; } } purgedApply.lastFailed = failed; return n; }
+async function purgedApply() { const p = purgedList(); const ids = Object.keys(p); purgedApply.lastFailed = 0; if (!ids.length) return 0; let n = 0, failed = 0; for (const st of STORES) { let rows; try { /* сборка 222 (Д-16): хранилища файлов — только ключи (версию проверяет транзакция purgeRaw) */ rows = (st === 'docBlobs' || st === 'docVersions') && typeof getAllKeys === 'function' ? (await getAllKeys(st)).map(id => ({ id, _upd: 0 })) : await getAllRaw(st); } catch (e) { failed++; continue; } for (const r of rows) if (r && p[r.id] && ((r._upd || 0) < p[r.id] || (r._deleted && r._upd === p[r.id]))) { const ok = await purgeRaw(st, r.id, p[r.id]); if (ok === true) n++; else if (ok === false) failed++; } } purgedApply.lastFailed = failed; return n; }
 function purge(store, id) { return purgeRaw(store, id, null, true); }
 function purgeRaw(store, id, before, mark, at) {
   return new Promise(res => {
@@ -2411,7 +2411,7 @@ function purgeRaw(store, id, before, mark, at) {
     let t; try { t = tx(store, 'readwrite').transaction; } catch (e) { if (mark && mark !== 'dead') purgedAdd(id); storageWriteError(e); fin(false); return; }
     let os; try { os = t.objectStore(store); } catch (e) { if (mark && mark !== 'dead') purgedAdd(id); storageWriteError(e); fin(false); return; }
     if (mark) { const g = os.get(id); g.onsuccess = () => { const cur = g.result; if (mark === 'dead' && cur && (!cur._deleted || (at && cur._deletedAt !== at))) { kept = true; return; } purgedAdd(id, cur ? (Number(cur._upd) || 0) + 1 : 0); os.delete(id); }; g.onerror = () => { if (mark !== 'dead') purgedAdd(id); }; }
-    else if (before != null) { const g = os.get(id); g.onsuccess = () => { const cur = g.result; if (cur && (cur._upd || 0) >= before) { kept = true; return; } os.delete(id); }; }
+    else if (before != null) { const g = os.get(id); g.onsuccess = () => { const cur = g.result; if (cur && (cur._upd || 0) >= before && !(cur._deleted && cur._upd === before)) { kept = true; return; } os.delete(id); }; }
     else os.delete(id);
     t.oncomplete = () => { if (!kept && typeof cloudTouch === 'function') cloudTouch(); fin(kept ? 'kept' : true); };
     t.onerror = () => { storageWriteError(t.error); fin(false); };
@@ -2867,7 +2867,7 @@ async function mergeIncoming(parsed, allowSecrets, opts) {
     const map = {}; existing.forEach(r => { if (r && r.id != null) map[r.id] = r; });
     const purged = purgedList(); // v294
     for (const rec of incoming) {
-      if (rec && rec.id != null && purged[rec.id] && (rec._upd || 0) < purged[rec.id]) { skipped++; continue; } // v294: окончательно удалено здесь — не возвращать
+      if (rec && rec.id != null && purged[rec.id] && ((rec._upd || 0) < purged[rec.id] || (rec._deleted && rec._upd === purged[rec.id]))) { skipped++; continue; } // v294: окончательно удалено здесь — не возвращать
       if (!rec || rec.id == null) continue;
       const cur = map[rec.id];
       if (!cur && purged[rec.id] && s !== 'refs' && !rec._deleted && mergePurgedBack(rec, purged[rec.id])) { const t = JSON.parse(JSON.stringify(rec)); t._deleted = true; t._deletedAt = Math.max(Number(purged[rec.id]) || 0, Number(rec._restoredAt || 0) + 1); t._upd = (Number(rec._upd) || 0) + 1; if (!dry) { if (typeof srvFwdMark === 'function') localStorage.setItem('crm_next_purged_back', '1'); if (await writeRaw(s, t)) { added++; purgedBack++; CLOUD.dirty = true; } } else added++; continue; }
@@ -2929,7 +2929,7 @@ async function mergeIncoming(parsed, allowSecrets, opts) {
     }
   }
   let willPurge = 0;
-  if (dry) { let inc = {}; try { inc = JSON.parse((parsed.settings && parsed.settings.crm_purged) || '{}') || {}; } catch (e) { inc = {}; } if (Object.keys(inc).length) for (const s of STORES) for (const r of await getAllRaw(s)) if (r && r.id != null && Number(inc[r.id] || 0) > Number(r._upd || 0)) willPurge++; }
+  if (dry) { let inc = {}; try { inc = JSON.parse((parsed.settings && parsed.settings.crm_purged) || '{}') || {}; } catch (e) { inc = {}; } if (Object.keys(inc).length) for (const s of STORES) for (const r of await getAllRaw(s)) if (r && r.id != null && (Number(inc[r.id] || 0) > Number(r._upd || 0) || (r._deleted && Number(inc[r.id] || 0) === Number(r._upd)))) willPurge++; }
   let inboxNew = 0; if (dry && parsed.settings && parsed.settings.crm_inbox !== undefined) { try { inboxNew = inboxMergeIncoming(parsed.settings.crm_inbox, parsed.settings.crm_inbox_del, true).fresh || 0; } catch (e) { logErr('inbox:preview', e); } }
   if (dry) return { added, updated, skipped, willPurge, inboxNew, conflicts: conflicts.length, conflictList: conflicts, settingsChanged: false, secretsChanged: false, dryRun: true }; // v297
   const mergeStartedAt = Date.now();
@@ -3085,6 +3085,7 @@ function applyIncomingSettings(incoming, allowSecrets) {
   const mine = Number(localStorage.getItem('crm_settings_upd') || 0);
   let changed = false, upd = null, purgedMerged = false;
   const fresher = !(theirs <= mine && mine > 0);
+  let ownMore = false; try { const mp = lsJSON('crm_purged', {}) || {}, tp = incoming.crm_purged === undefined ? {} : JSON.parse(incoming.crm_purged) || {}, lim = Date.now() - 729 * 864e5; ownMore = Object.keys(mp).some(id => Number(mp[id]) > lim && Number(mp[id]) > Number(tp[id] || 0)); } catch (e) { logErr('purged:own', e); }
   if (incoming.crm_purged !== undefined) {
     try { const mp = lsJSON('crm_purged', {}) || {}, tp = JSON.parse(incoming.crm_purged) || {}; let ch = false; for (const id of Object.keys(tp)) { const t = Number(tp[id] || 0); if (t > Number(mp[id] || 0)) { mp[id] = t; ch = true; } } if (ch) { localStorage.setItem('crm_purged', JSON.stringify(mp)); purgedMerged = true; if (fresher) changed = true; else if (typeof bumpSettings === 'function') bumpSettings(); } } catch (e) { logErr('purged:merge', e); if (typeof SETTINGS_APPLY === 'object') SETTINGS_APPLY.failed.push('crm_purged'); }
   }
@@ -3092,7 +3093,7 @@ function applyIncomingSettings(incoming, allowSecrets) {
   if (incoming.crm_inbox !== undefined || incoming.crm_inbox_del !== undefined) {
     try { const ib = inboxMergeIncoming(incoming.crm_inbox, incoming.crm_inbox_del); if (ib.changed) changed = true; if (ib.local) { if (typeof bumpSettings === 'function') bumpSettings(); purgedMerged = true; } } catch (e) { logErr('inbox:merge', e); if (typeof SETTINGS_APPLY === 'object') SETTINGS_APPLY.failed.push('crm_inbox'); }
   }
-  if (typeof devMapsIncoming === 'function') { try { const dm = devMapsIncoming(incoming); if (dm.changed) changed = true; } catch (e) { logErr('devmap:merge', e); } }
+  if (typeof devMapsIncoming === 'function') { try { const dm = devMapsIncoming(incoming); if (dm.changed) changed = true; if (dm.lost) ownMore = true; } catch (e) { logErr('devmap:merge', e); } }
   if (tSt) {
     let mySt = {}; try { mySt = settingsStampsRefresh(); } catch (e) { mySt = {}; }
     let localNewer = false;
@@ -3100,12 +3101,12 @@ function applyIncomingSettings(incoming, allowSecrets) {
       if (k === 'crm_purged' || k === 'crm_inbox' || k === 'crm_inbox_del' || k === 'crm_lost_devices' || k === 'crm_devreg') continue;
       const t = Number(tSt[k] || 0), mn = Number(mySt[k] || 0), tv = incoming[k] === undefined ? null : incoming[k], lv = localStorage.getItem(k);
       if (tv === lv) { if (t > mn) mySt[k] = t; continue; }
-      if (t > mn || (!mn && !t && (fresher || lv === null))) { if (tv === null) localStorage.removeItem(k); else localStorage.setItem(k, tv); mySt[k] = t; settingsSeenSet(k, tv); changed = true; }
+      if (t > mn || (t && t === mn && JSON.stringify(tv) > JSON.stringify(lv)) || (!mn && !t && (fresher || lv === null))) { if (tv === null) localStorage.removeItem(k); else localStorage.setItem(k, tv); mySt[k] = t; settingsSeenSet(k, tv); changed = true; }
       else localNewer = true;
     }
     try { localStorage.setItem(SETTINGS_STAMPS, JSON.stringify(mySt)); } catch (e) { logErr('settings:stamps', e); }
     if (localNewer) { if (typeof bumpSettings === 'function') bumpSettings(); purgedMerged = true; }
-    else { upd = String(theirs); localStorage.setItem('crm_settings_upd', String(theirs)); }
+    else { upd = String(Math.max(theirs, Number(localStorage.getItem('crm_settings_upd') || 0))); localStorage.setItem('crm_settings_upd', upd); }
   } else if (fresher) {
     SYNC_SETTINGS_KEYS.forEach(k => {
       if (k === 'crm_purged' || k === 'crm_inbox' || k === 'crm_inbox_del' || k === 'crm_lost_devices' || k === 'crm_devreg') return;
@@ -3123,6 +3124,8 @@ function applyIncomingSettings(incoming, allowSecrets) {
       localStorage.setItem(k, incoming[k]); settingsSeenSet(k, incoming[k]); changed = true;
     }
   }
+
+  if (ownMore) { if (typeof bumpSettings === 'function') bumpSettings(); purgedMerged = true; }
 
   let secretsChanged = false;
   const secrets = incoming._secrets;
@@ -37648,15 +37651,15 @@ function devMapMerge(mine, theirs, field) {
   return { map, changed, local };
 }
 function devMapsIncoming(incoming) {
-  let changed = false, local = false;
+  let changed = false, local = false, lost = false;
   for (const [k, f] of [[DEVREG_KEY, 'seen'], [LOST_KEY, 'at']]) {
     if (incoming[k] === undefined || incoming[k] === null) continue;
     const r = devMapMerge(devMapParse(localStorage.getItem(k)), devMapParse(incoming[k]), f);
     if (r.changed) { localStorage.setItem(k, JSON.stringify(r.map)); if (typeof settingsSeenSet === 'function') settingsSeenSet(k, localStorage.getItem(k)); changed = true; }
-    if (r.local) local = true;
+    if (r.local) { local = true; if (k === LOST_KEY) lost = true; }
   }
   if (lostDevMine()) setTimeout(() => lostDevWipe().catch(e => logErr('lost:wipe', e)), 300);
-  return { changed, local };
+  return { changed, local, lost };
 }
 function devRegTouch(now) {
   now = now || Date.now(); const me = deviceId(), reg = devMapParse(localStorage.getItem(DEVREG_KEY)), cur = reg[me];
