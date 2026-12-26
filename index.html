@@ -10,8 +10,8 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Санегор">
 <link rel="manifest" id="manifest-placeholder">
-<meta name="build" content="27.12.2026 01:38 · 4bd06914">
-<meta name="build-no" content="511">
+<meta name="build" content="27.12.2026 02:47 · 7a16b365">
+<meta name="build-no" content="512">
 <meta name="theme-color" content="#172c48">
 <title>Санегор</title>
 <style>
@@ -10866,16 +10866,28 @@ async function crmMonHearListApply(lists) {
     for (const e of live) {
       if (e.caseId !== L.caseId || !e.date || e.date < from || crmMonNorm(e.courtNo) !== no || crmMonSrcPid(null, e.externalId) !== pid) continue;
       const est = crmMonStageOf(e); if (st && est && est !== st) continue;
-      if (ids.has(monHlKey(e.externalId))) { if (e.gone) { delete e.gone; e.goneBack = at; await put('monitorEvents', e); n++; } continue; }
+      if (ids.has(monHlKey(e.externalId))) { if (e.gone) { delete e.gone; e.goneBack = at; e.siteAt = at; await put('monitorEvents', e); n++; } continue; }
       if (e.gone || part) continue;
-      e.gone = at; await put('monitorEvents', e); n++;
+      e.gone = at; e.siteAt = at; await put('monitorEvents', e); n++;
     }
   }
-  if (marksDirty && typeof kvSet === 'function') { await kvSet('monHlAt', marks); await kvSet('monHlIds', idsNow); }
+  if (marksDirty && typeof kvSet === 'function') {
+    if (await kvSet('monHlIds', idsNow) === false || await kvSet('monHlAt', marks) === false) throw new Error('список заседаний не сохранён');
+  }
+  return n;
+}
+async function crmMonGoneHeal() {
+  const at = await kvGet('monHlAt') || {}, ids = await kvGet('monHlIds') || {}; let n = 0; if (!Object.keys(at).length) return 0;
+  for (const e of await getAll('monitorEvents')) {
+    if (!e || !e.gone || e.eventType !== 'hearing' || !e.caseId) continue; const k = monHlKey(e.externalId);
+    const t = Math.max(0, ...Object.keys(ids).filter(m => m.indexOf(e.caseId + '|') === 0 && Array.isArray(ids[m]) && ids[m].includes(k)).map(m => Number(at[m] || 0)));
+    if (t > monSiteAt(e)) { delete e.gone; e.goneBack = t; e.siteAt = t; await put('monitorEvents', e); n++; }
+  }
   return n;
 }
 const MON_DUP_RANK = { applied: 4, ignored: 3, flow: 2, new: 1 };
-const MON_DUP_FIELDS = ['status', 'appliedAction', 'appliedAt', 'appliedRecordId', 'actApplied', 'actSkip', 'autoSkip', 'actWrote', 'actSeen', 'proceedingId', 'procManual', 'procRepair', 'procHow', 'closedSkip', 'cmpApplied', 'cmpSide', 'cmpSideBy', 'cmpRoleAsk', 'cmpSideManual', 'cmpNeed'];
+const MON_DUP_FIELDS = ['status', 'appliedAction', 'appliedAt', 'appliedRecordId', 'actApplied', 'actSkip', 'autoSkip', 'actWrote', 'actSeen', 'proceedingId', 'procManual', 'procRepair', 'procHow', 'closedSkip', 'cmpApplied', 'cmpSide', 'cmpSideBy', 'cmpRoleAsk', 'cmpSideManual', 'cmpNeed', 'offSkip'];
+function monSiteAt(e) { return Math.max(Number((e && e.siteAt) || 0), Number((e && e.gone) || 0), Number((e && e.goneBack) || 0)); }
 function monEvDupPlan(list) {
   const groups = new Map();
   for (const e of list || []) { if (!e || e._deleted || !e.id) continue; const k = monEvKey(e); if (!groups.has(k)) groups.set(k, []); groups.get(k).push(e); }
@@ -10888,6 +10900,7 @@ function monEvDupPlan(list) {
     if (best !== g[0]) { for (const f of MON_DUP_FIELDS) if (best[f] !== undefined && keep[f] !== best[f]) { keep[f] = best[f]; changed = true; } }
     const sk = g.find(e => e.closedSkip); if (sk && !keep.closedSkip) { keep.closedSkip = sk.closedSkip; changed = true; }
     if (!keep.caseId) { const b = g.find(e => e.caseId); if (b) { keep.caseId = b.caseId; keep.caseNum = b.caseNum; changed = true; } }
+    if ((keep.eventType || '') === 'hearing') { const s = g.reduce((m, e) => (monSiteAt(e) > monSiteAt(m) ? e : m), g[0]); if (monSiteAt(s)) for (const f of ['gone', 'goneBack', 'siteAt']) if ((keep[f] || 0) !== (s[f] || 0)) { if (s[f]) keep[f] = s[f]; else delete keep[f]; changed = true; } }
     if ((keep.eventType || '') === 'hearing') { const newest = monHearBest(g); if (newest && newest.title && newest.title !== keep.title) { keep.title = newest.title; keep.raw = newest.raw; keep.hash = newest.hash; changed = true; }
       if (keep.status === 'applied' && newest && newest !== best && newest.status === 'new' && (newest.receivedAt || 0) > (best.receivedAt || 0)) { const p = crmMonHearingBits(best), q = crmMonHearingBits(newest); if ((q.time && q.time !== p.time) || (q.room && q.room !== p.room)) { keep.status = 'new'; keep.receivedAt = newest.receivedAt; changed = true; } } }
     plan.push({ keep, changed, drop });
@@ -10918,8 +10931,9 @@ async function monEvDedupe() {
   return n;
 }
 async function crmMonActTextFill(rows){const w=(rows||[]).filter(r=>r&&r.actText);if(!w.length)return 0;const live=(await getAllRaw('monitorEvents')).filter(x=>!x._deleted&&!x.actText);let n=0;for(const r of w){const x=live.find(y=>y.hash===r.hash||(r.externalId&&y.externalId===r.externalId));if(x){x.actText=r.actText;await put('monitorEvents',x);n++;}}return n;}
-async function crmMonPersist(rows,opts){opts=opts||{};/* сборка 403: byHand нужен только завершённому делу — у дела в работе лишнего прохода нет */if(opts.byHand&&!monCaseDone(await getOne('cases',opts.byHand)))opts={...opts,byHand:''};const hlRows=(rows||[]).filter(x=>x&&x.eventType==='hearlist');rows=(rows||[]).filter(x=>!(x&&x.eventType==='hearlist'));try{await crmMonActTextFill(rows);}catch(e){logErr('monitor:acttext',e);}const old=await getAllRaw('monitorEvents'),live=old.filter(x=>!x._deleted),hashes=new Set(live.map(x=>x.hash)),keys=new Set(live.map(monEvKey)),flowByExt=new Map(live.filter(x=>(x.eventType==='caseflow'||x.eventType==='complaint')&&x.externalId).map(x=>[x.externalId,x])),hearByKey=new Map(live.filter(x=>x.eventType==='hearing'&&x.externalId).map(x=>[monEvKey(x),x])),byHash=new Map(live.map(x=>[x.hash,x])),byKey=new Map(live.map(x=>[monEvKey(x),x])),added=[],again=[];let updated=0;for(const x of rows){/* v170 (аудит сборки 169, А1): повторная доставка того же события с id источника (сервер 193 его больше не вырезает) — id переносится в записанное событие, хотя текст и дата те же; владельца (proceedingId) это не меняет */if(x.srcPid){const st0=byHash.get(x.hash)||byKey.get(monEvKey(x))||((x.eventType==='caseflow'||x.eventType==='complaint')&&x.externalId?flowByExt.get(x.externalId):null);if(st0&&st0.srcPid!==x.srcPid){st0.srcPid=x.srcPid;await put('monitorEvents',st0);updated++;}}if(!hashes.has(x.hash)&&x.eventType==='hearing'&&x.externalId&&hearByKey.has(monEvKey(x))){const prevH=hearByKey.get(monEvKey(x));if(prevH.title!==x.title&&!(monHearRes(prevH)&&!monHearRes(x)&&!monHearOffGoneBack(prevH))){prevH.title=x.title;prevH.raw=x.raw;prevH.hash=x.hash;prevH.receivedAt=Date.now();if(prevH.status==='applied'&&!prevH.autoSkip)prevH.status='new';await put('monitorEvents',prevH);hashes.add(x.hash);updated++;}continue;}/* v158 (аудит сборки 157, A3): жалоба с новым ключом коллектора 3.22 (в ключе — вид жалобы) узнаётся среди прежних записей по делу, дате, инстанции, подавшему и виду; запись переводится на новый ключ (legacyExt — прежний, по нему находятся сроки), при том же содержимом — только переименование */if(x.eventType==='complaint'&&x.externalId&&!flowByExt.has(x.externalId)){/* v159 (аудит сборки 158, R1): запись под прежним ключом того же события (сервер хранит оба поколения) — устаревшая, пропускается без обратного переноса ключа и содержимого */if(crmComplaintStaleKey(live,x)){hashes.add(x.hash);keys.add(monEvKey(x));continue;}const lg=crmComplaintLegacyMatch(live,x);if(lg){/* поколение ключа (raw.keyVer, коллектор 3.23): меньшее — устаревшая запись, её ключ запоминается как прежний, содержимое не применяется; равное или без отметки — пришедшая запись новее (сервер отдаёт записи в порядке появления) */const kvX=Number(crmMonRawObj(x).keyVer||0),kvL=Number(crmMonRawObj(lg).keyVer||0);if(kvX<kvL){crmComplaintAddLegacy(lg,x.externalId);await put('monitorEvents',lg);hashes.add(x.hash);keys.add(monEvKey(x));continue;}const oldExt=lg.externalId;flowByExt.delete(oldExt);lg.externalId=x.externalId;crmComplaintAddLegacy(lg,oldExt);flowByExt.set(x.externalId,lg);if(String(lg.raw||'')===String(x.raw||'')){lg.hash=x.hash;await put('monitorEvents',lg);hashes.add(x.hash);keys.add(monEvKey(lg));updated++;continue;}}}/* v156 (урок 133): та же жалоба с тем же заголовком, но иным содержимым (дата возврата у коллектора 3.20 в заголовок не попадала) — обновление, не дубль *//* сборка 456 (аудит 533, № 3): без внешнего id одинаковые номер, дата и текст в разных судах — разные события */const hx=byHash.get(x.hash),far=!x.externalId&&!!hx&&!!hx.court&&!!x.court&&crmMonCourtApart(hx.court,x.court);if((hashes.has(x.hash)&&!far)||keys.has(monEvKey(x))){const sameCmp=x.eventType==='complaint'&&x.externalId&&flowByExt.has(x.externalId)&&String(flowByExt.get(x.externalId).raw||'')!==String(x.raw||'');if(!sameCmp){if(x.eventType==='casecard'&&x.caseId)again.push(x);continue;}}const prev=(x.eventType==='caseflow'||x.eventType==='complaint')&&x.externalId?flowByExt.get(x.externalId):null;if(prev){/* v190: то же событие движения — сервер дополнил результат/основание; обновляем запись, дубль не создаём */prev.title=x.title;prev.date=x.date||prev.date;prev.raw=x.raw;prev.hash=x.hash;prev.receivedAt=Date.now();if(!prev.caseId&&x.caseId){prev.caseId=x.caseId;prev.caseNum=x.caseNum;if(prev.status==='new'&&prev.eventType==='caseflow')prev.status='flow';}/* 15.10.2026: та же жалоба с новым состоянием (без движения, срок, результат) — снова применяется к делу и снова видна на «Сегодня»; «не применять» держится */if(x.eventType==='complaint'){delete prev.cmpApplied;if(prev.status==='applied')prev.status='new';}await put('monitorEvents',prev);hashes.add(x.hash);keys.add(monEvKey(prev));updated++;continue;}await put('monitorEvents',x);hashes.add(x.hash);if(!byHash.has(x.hash))byHash.set(x.hash,x);keys.add(monEvKey(x));if((x.eventType==='caseflow'||x.eventType==='complaint')&&x.externalId)flowByExt.set(x.externalId,x);if(x.eventType==='hearing'&&x.externalId)hearByKey.set(monEvKey(x),x);/* v159 (R1): жалоба, записанная в этой же пачке, участвует в сопоставлении ключей следующих строк пачки */if(x.eventType==='complaint')live.push(x);added.push(x);}
-  try { updated += await crmMonHearListApply(hlRows); } catch (e) { logErr('monitor:hearlist', e); }
+function monFlowMore(prev, x) { if (!prev || !x || x.eventType !== 'caseflow') return false; const a = crmMonRawObj(prev), b = crmMonRawObj(x); return ['act', 'result', 'basis'].some(k => b[k] && String(b[k]) !== String(a[k] || '')); }
+async function crmMonPersist(rows,opts){opts=opts||{};const optsIn=opts;/* сборка 403: byHand нужен только завершённому делу — у дела в работе лишнего прохода нет */if(opts.byHand&&!monCaseDone(await getOne('cases',opts.byHand)))opts={...opts,byHand:''};const hlRows=(rows||[]).filter(x=>x&&x.eventType==='hearlist');rows=(rows||[]).filter(x=>!(x&&x.eventType==='hearlist'));try{await crmMonActTextFill(rows);}catch(e){logErr('monitor:acttext',e);}const old=await getAllRaw('monitorEvents'),live=old.filter(x=>!x._deleted),hashes=new Set(live.map(x=>x.hash)),keys=new Set(live.map(monEvKey)),flowByExt=new Map(live.filter(x=>(x.eventType==='caseflow'||x.eventType==='complaint')&&x.externalId).map(x=>[x.externalId,x])),hearByKey=new Map(live.filter(x=>x.eventType==='hearing'&&x.externalId).map(x=>[monEvKey(x),x])),byHash=new Map(live.map(x=>[x.hash,x])),byKey=new Map(live.map(x=>[monEvKey(x),x])),added=[],again=[];let updated=0;for(const x of rows){/* v170 (аудит сборки 169, А1): повторная доставка того же события с id источника (сервер 193 его больше не вырезает) — id переносится в записанное событие, хотя текст и дата те же; владельца (proceedingId) это не меняет */if(x.srcPid){const st0=byHash.get(x.hash)||byKey.get(monEvKey(x))||((x.eventType==='caseflow'||x.eventType==='complaint')&&x.externalId?flowByExt.get(x.externalId):null);if(st0&&st0.srcPid!==x.srcPid){st0.srcPid=x.srcPid;await put('monitorEvents',st0);updated++;}}if(!hashes.has(x.hash)&&x.eventType==='hearing'&&x.externalId&&hearByKey.has(monEvKey(x))){const prevH=hearByKey.get(monEvKey(x));if(prevH.title!==x.title&&!(monHearRes(prevH)&&!monHearRes(x)&&!monHearOffGoneBack(prevH))){prevH.title=x.title;prevH.raw=x.raw;prevH.hash=x.hash;prevH.receivedAt=Date.now();if(prevH.status==='applied'&&!prevH.autoSkip)prevH.status='new';await put('monitorEvents',prevH);hashes.add(x.hash);updated++;}continue;}/* v158 (аудит сборки 157, A3): жалоба с новым ключом коллектора 3.22 (в ключе — вид жалобы) узнаётся среди прежних записей по делу, дате, инстанции, подавшему и виду; запись переводится на новый ключ (legacyExt — прежний, по нему находятся сроки), при том же содержимом — только переименование */if(x.eventType==='complaint'&&x.externalId&&!flowByExt.has(x.externalId)){/* v159 (аудит сборки 158, R1): запись под прежним ключом того же события (сервер хранит оба поколения) — устаревшая, пропускается без обратного переноса ключа и содержимого */if(crmComplaintStaleKey(live,x)){hashes.add(x.hash);keys.add(monEvKey(x));continue;}const lg=crmComplaintLegacyMatch(live,x);if(lg){/* поколение ключа (raw.keyVer, коллектор 3.23): меньшее — устаревшая запись, её ключ запоминается как прежний, содержимое не применяется; равное или без отметки — пришедшая запись новее (сервер отдаёт записи в порядке появления) */const kvX=Number(crmMonRawObj(x).keyVer||0),kvL=Number(crmMonRawObj(lg).keyVer||0);if(kvX<kvL){crmComplaintAddLegacy(lg,x.externalId);await put('monitorEvents',lg);hashes.add(x.hash);keys.add(monEvKey(x));continue;}const oldExt=lg.externalId;flowByExt.delete(oldExt);lg.externalId=x.externalId;crmComplaintAddLegacy(lg,oldExt);flowByExt.set(x.externalId,lg);if(String(lg.raw||'')===String(x.raw||'')){lg.hash=x.hash;await put('monitorEvents',lg);hashes.add(x.hash);keys.add(monEvKey(lg));updated++;continue;}}}/* v156 (урок 133): та же жалоба с тем же заголовком, но иным содержимым (дата возврата у коллектора 3.20 в заголовок не попадала) — обновление, не дубль *//* сборка 456 (аудит 533, № 3): без внешнего id одинаковые номер, дата и текст в разных судах — разные события */const hx=byHash.get(x.hash),far=!x.externalId&&!!hx&&!!hx.court&&!!x.court&&crmMonCourtApart(hx.court,x.court);if((hashes.has(x.hash)&&!far)||keys.has(monEvKey(x))){const sameCmp=x.eventType==='complaint'&&x.externalId&&flowByExt.has(x.externalId)&&String(flowByExt.get(x.externalId).raw||'')!==String(x.raw||'');if(!sameCmp&&!(x.externalId&&monFlowMore(flowByExt.get(x.externalId),x))){if(x.eventType==='casecard'&&x.caseId)again.push(x);continue;}}const prev=(x.eventType==='caseflow'||x.eventType==='complaint')&&x.externalId?flowByExt.get(x.externalId):null;if(prev){/* v190: то же событие движения — сервер дополнил результат/основание; обновляем запись, дубль не создаём */if(prev.actApplied&&monFlowMore(prev,x))prev.flowMore=1;prev.title=x.title;prev.date=x.date||prev.date;prev.raw=x.raw;prev.hash=x.hash;prev.receivedAt=Date.now();if(!prev.caseId&&x.caseId){prev.caseId=x.caseId;prev.caseNum=x.caseNum;if(prev.status==='new'&&prev.eventType==='caseflow')prev.status='flow';}/* 15.10.2026: та же жалоба с новым состоянием (без движения, срок, результат) — снова применяется к делу и снова видна на «Сегодня»; «не применять» держится */if(x.eventType==='complaint'){delete prev.cmpApplied;if(prev.status==='applied')prev.status='new';}await put('monitorEvents',prev);hashes.add(x.hash);keys.add(monEvKey(prev));updated++;continue;}await put('monitorEvents',x);hashes.add(x.hash);if(!byHash.has(x.hash))byHash.set(x.hash,x);keys.add(monEvKey(x));if((x.eventType==='caseflow'||x.eventType==='complaint')&&x.externalId)flowByExt.set(x.externalId,x);if(x.eventType==='hearing'&&x.externalId)hearByKey.set(monEvKey(x),x);/* v159 (R1): жалоба, записанная в этой же пачке, участвует в сопоставлении ключей следующих строк пачки */if(x.eventType==='complaint')live.push(x);added.push(x);}
+  try { updated += await crmMonHearListApply(hlRows); } catch (e) { optsIn.hlFail = true; logErr('monitor:hearlist', e); }
   try { await monServicePurge(); } catch (e) { logErr('monitor:hlpurge', e); }
   await monEvDedupe();
   { /* v238: УИД с сайта суда запоминается в деле при первой привязке по номеру — дальше привязка идёт по УИД */
@@ -10931,6 +10945,8 @@ async function crmMonPersist(rows,opts){opts=opts||{};/* сборка 403: byHan
     if(again.length){const liveNow=(await getAllRaw('monitorEvents')).filter(e=>!e._deleted&&e.eventType==='casecard');for(const x of again){const ev=liveNow.find(e=>monEvKey(e)===monEvKey(x));if(!ev||ev.status==='ignored')continue;const changed=String(ev.raw||'')!==String(x.raw||'');if(!changed&&!opts.cardAgain&&!ev.held&&(ev.status!=='new'||ev.procAsk))continue;ev.raw=x.raw;ev.receivedAt=Date.now();ev.caseId=x.caseId;ev.caseNum=x.caseNum;if(changed)updated++;cards.push(ev);}}
     if(cards.length&&(crmMonAutoOn()||opts.cardAgain)){const cs=await getAll('cases');for(const x of cards){const c=cs.find(y=>y.id===x.caseId);if(!c)continue;if(!opts.cardAgain&&monHeldEv(c,x,opts.byHand)){x.held=x.held||Date.now();await put('monitorEvents',x);continue;}delete x.held;let card=null,cardSt='';{const j=crmMonRawObj(x);card=j.card||null;cardSt=String(j.st||'');if(typeof mosCard==='function')card=mosCard(card,j.url);}if(!card)continue;
     const sfx=cardSt==='Апелляция'?'App':(cardSt==='Кассация'||cardSt==='Надзор')?'Cass':'',cSlot=sfx==='App'?'appeal':sfx==='Cass'?'cass':'first';let res={done:[]},own={kind:'current',id:''};
+    if(crmCardForeign(card,c['courtNo'+sfx])||(card.uid&&c.caseUid&&card.number&&c['courtNo'+sfx]&&crmMonNorm(card.uid)!==crmMonNorm(c.caseUid)&&crmMonNorm(card.number)!==crmMonNorm(c['courtNo'+sfx]))){if(x.cardForeign!==card.number){x.cardForeign=card.number;await put('monitorEvents',x);await crmCaseLogByNum(c.number,'flow','Карточка суда не записана: ссылка ведёт на другое дело — № '+card.number+', а в карточке № '+c['courtNo'+sfx]+'. Проверьте ссылку');}continue;}
+    delete x.cardForeign;
     const rec=await crmRecUpdate('cases',c.id,rc=>{own=crmMonOwner(rc,x,cSlot);if(own.kind==='ask')return false;const b0=JSON.parse(JSON.stringify(rc));res=own.kind==='current'?crmCaseApplyCard(rc,card,sfx):{done:typeof procCardToProceeding==='function'?procCardToProceeding(rc,own.id,card,Date.now()):[]};if(!res.done.length)return false;addCaseHistoryEvent(rc,'courtCard','',res.done.join('; '),'monitor',typeof fsrcExtra==='function'?fsrcExtra(b0,rc):undefined);});
     if(own.kind==='ask'){if(!x.procAsk)x.procAsk=Date.now();await put('monitorEvents',x);continue;}
     if(rec&&res.done.length&&typeof egrAfterCard==='function')egrAfterCard(c.id);
@@ -11002,7 +11018,7 @@ function hearResultClash(a, b) {
   const k = s => { s = String(s || ''); return post(s) && !act(s) ? 1 : act(s) && !post(s) ? 2 : 0; }, x = k(a), y = k(b); return !!x && !!y && x !== y;
 }
 function crmMonPastStatus(result) { return String(result || '').trim() ? 'Проведено' : 'Дата прошла'; }
-const FLOW_ACT_SLOT = { decision: 'first', fullDecision: 'first', accepted: 'first', noMotion: 'first', published: 'first', appeal: 'appeal', cass: 'cass',
+const FLOW_ACT_SLOT = { decision: 'first', fullDecision: 'first', accepted: 'first', noMotion: 'first', published: 'first', appeal: 'appeal', cass: 'cass', fullAppeal: 'appeal', fullCass: 'cass',
   zaochFiled: 'first', zaochRefused: 'first', zaochCancel: 'first' }; // сборка 315 (O-195): заочное решение — первая инстанция
 const CMP_SLOT = { 'Апелляция': 'appeal', 'Кассация': 'cass', 'Надзор': 'nz' };
 function crmMonOwner(c, e, slot) { return slot && typeof procEventOwner === 'function' ? procEventOwner(c, e, slot, e && e.date) : { kind: 'current', id: '' }; }
@@ -11017,10 +11033,12 @@ async function crmMonAutoApply(rows, opts) {
   const today = crmMonToday(), dayAll = today, runTimes = new Map();
   if (!rows) { try { await crmMonRestoreHearings(); } catch (e) { if (typeof logErr === "function") logErr("", e); } try { await crmMonBindOrphans(); } catch (e) { if (typeof logErr === "function") logErr("", e); } } // v265: вернуть заседания из движения и привязать события без дела
   if (!rows && typeof hearingDedupe === 'function') { try { await hearingDedupe(); } catch (e) { if (typeof logErr === "function") logErr("monitor:heardup", e); } }
+  if (typeof crmMonGoneHeal === 'function') { try { await crmMonGoneHeal(); } catch (err) { logErr('mon:apply:heal', err); } }
   let revived = new Set(); try { revived = await crmMonHearOffRevive(today); } catch (err) { logErr('mon:apply:revive', err); }
   const all = await getAll('monitorEvents');
   if (rows && revived.size) { const have = new Set(rows.map(r => r && r.id)); rows = rows.concat(all.filter(e => revived.has(e.id) && !have.has(e.id))); }
-  const cand = (rows || all).filter(e => !e._deleted && e.caseId && e.status !== 'applied' && e.status !== 'ignored' && !e.autoSkip);
+  let cand = (rows || all).filter(e => !e._deleted && e.caseId && e.status !== 'applied' && e.status !== 'ignored' && !e.autoSkip);
+  { const up = e => (e.eventType === 'caseflow' || e.eventType === 'notice') && /^full(Appeal|Cass)$/.test(crmMonActOf(e)); cand = cand.filter(e => !up(e)).concat(cand.filter(up)); }
   if (!cand.length) { let k = 0, s = 0; try { k = await crmMonHearOffApply(today); } catch (err) { logErr('mon:apply:off', err); } if (typeof crmSuspendAutoPass === 'function') try { s = await crmSuspendAutoPass(all, today); } catch (err) { logErr('mon:apply:susp', err); } return { hearings: 0, moved: 0, updated: k, acts: 0, status: s }; }
   const cases = await getAll('cases'), hearingsRaw = typeof getAllRaw === 'function' ? await getAllRaw('hearings') : await getAll('hearings'), hearings = hearingsRaw.filter(h => h && !h._deleted);
   const takenIds = new Set(hearingsRaw.map(h => h && h.id).filter(Boolean));
@@ -11051,12 +11069,15 @@ async function crmMonAutoApply(rows, opts) {
       const near = x => { const a = tmin(x.time), c2 = tmin(b.time); return a === null || c2 === null || Math.abs(a - c2) <= 180; }; // v299: разница больше 3 часов — другое событие
       const otherNow = x => { const t = runTimes.get(x.id); return !!t && !!b.time && t.time !== b.time && Math.abs(Number(t.at || 0) - Number(e.receivedAt || 0)) < 60000; };
       let h = (sameCourt.length === 1 && near(sameCourt[0]) && !otherNow(sameCourt[0]) && !twoNow(e, sameCourt[0], b.time)) ? sameCourt[0] : (sameCourt.find(x => b.time && x.time === b.time) || sameCourt.find(x => b.time && x.monTime === b.time) || null), how = '';
-      if (monHearOff(e, today)) { e.status = 'applied'; e.appliedAction = 'hearing'; e.offSkip = true; if (h) e.appliedRecordId = h.id; else delete e.appliedRecordId; e.appliedAt = Date.now(); e.autoApplied = true; if (own.how) e.procHow = own.how; await put('monitorEvents', e); continue; }
+      if (monHearOff(e, today)) { e.status = 'applied'; e.appliedAction = 'hearing'; e.offSkip = true; if (h) e.appliedRecordId = h.id; else if (!hearingsRaw.some(x => x && x.id === e.appliedRecordId && x._deleted)) delete e.appliedRecordId; e.appliedAt = Date.now(); e.autoApplied = true; if (own.how) e.procHow = own.how; await put('monitorEvents', e); continue; }
       const offH = e.appliedRecordId ? hearings.find(x => x.id === e.appliedRecordId && x.status === 'Отменено' && x.offBy && x.date === e.date && x.caseId === c.id) : null;
       if (offH && e.date >= today) {
-        if (b.time && offH.time !== b.time || b.room && offH.room !== b.room) { if (b.time) { offH.time = b.time; offH.monTime = b.time; } if (b.room) { offH.room = b.room; offH.monRoom = b.room; } await put('hearings', offH); }
+        const nT = b.time && offH.time !== b.time && offH.monTime !== b.time, nR = b.room && offH.room !== b.room && offH.monRoom !== b.room;
+        if (nT || nR) { if (nT) { offH.time = b.time; offH.monTime = b.time; } if (nR) { offH.room = b.room; offH.monRoom = b.room; } await put('hearings', offH); }
         e.status = 'applied'; e.appliedAction = 'hearing'; e.appliedAt = Date.now(); e.autoApplied = true; if (own.how) e.procHow = own.how; await put('monitorEvents', e); continue;
       }
+      const delH = !h && e.appliedRecordId ? hearingsRaw.find(x => x && x.id === e.appliedRecordId && x._deleted && x.date === e.date) : null;
+      if (delH && (!b.time || !delH.time || delH.time === b.time || delH.monTime === b.time) && !hearings.some(x => (x.mergedIds || []).includes(delH.id))) { e.status = 'applied'; e.appliedAction = 'hearing'; e.appliedAt = Date.now(); e.autoApplied = true; await put('monitorEvents', e); continue; }
       if (h) {
         const ch = [];
         if (b.time && h.monTime === b.time && h.time && h.time !== b.time) b.time = h.time;
@@ -11095,6 +11116,12 @@ async function crmMonAutoApply(rows, opts) {
       if (typeof icsTouch === 'function') icsTouch();
     } else if (e.eventType === 'caseflow' || e.eventType === 'notice') {
       const act = crmMonActOf(e); // v234: и уведомления о публикации
+      if (e.flowMore) {
+        const fm = act === 'decision' && e.actApplied && !e.actSkip ? flowActFieldFor(c, act) : null; let ms = [];
+        const rc2 = fm ? await crmRecUpdate('cases', c.id, rc => { if (crmMonOwner(rc, e, FLOW_ACT_SLOT[act]).kind !== 'current' || rc[fm[0]] !== e.date) return false; const was = JSON.parse(JSON.stringify(rc)); crmFlowActExtra(rc, act, e); if ((rc.i1Result || '') === (was.i1Result || '') && (rc.i1Zaoch || '') === (was.i1Zaoch || '')) return false; ms = nextActDeadlines(rc, was); if (ms.length) addCaseHistoryEvent(rc, 'deadline', '', ms.join(' | '), 'monitor'); }) : null;
+        if (rc2) { Object.assign(c, rc2); touchedCases.set(c.id, c); n.acts++; await crmCaseLogByNum(c.number, 'deadline', 'Суд дописал итог дела: ' + (rc2.i1Result || 'заочное решение') + (ms.length ? '; ' + ms.join(' | ') : '')); }
+        delete e.flowMore; await put('monitorEvents', e);
+      }
       if (!act || act === 'inForce' || e.actApplied || e.actSkip) continue;
       const f = flowActFieldFor(c, act); if (!f) continue;
       let msgs = [], filled = null, own = null, toProc = '';
@@ -11102,6 +11129,7 @@ async function crmMonAutoApply(rows, opts) {
         own = crmMonOwner(rc, e, FLOW_ACT_SLOT[act]);
         if (own.kind === 'ask') return false;
         if (own.kind !== 'current') { toProc = typeof procActToProceeding === 'function' ? procActToProceeding(rc, own.id, f[0], e.date, f[1], Date.now(), e.id) : ''; return toProc === 'set' ? undefined : false; }
+        if (/^full(Appeal|Cass)$/.test(act)) { const ad = rc[act === 'fullAppeal' ? 'apDecisionDate' : 'csDecisionDate']; if (!ad || e.date < ad) return false; }
         if (crmActEarlyWhy(rc, f[0], e.date)) return false; // сборка 425: акт не по жалобе на решение — остаётся только событием
         if (rc[f[0]] === e.date && act === 'decision') { const was = JSON.parse(JSON.stringify(rc)); crmFlowActExtra(rc, act, e); if ((rc.i1Result || '') !== (was.i1Result || '') || (rc.i1Zaoch || '') !== (was.i1Zaoch || '')) { filled = e.date; msgs = nextActDeadlines(rc, was); if (msgs.length) addCaseHistoryEvent(rc, 'deadline', '', msgs.join(' | '), 'monitor'); return undefined; } }
         if (rc[f[0]]) { filled = rc[f[0]]; return false; } // заполнено: совпадает — учтено; иначе конфликт, остаётся предложение
@@ -11202,7 +11230,7 @@ async function crmMonHearOffRevive(today) {
     if (e && !e._deleted && e.goneBack && e.eventType === 'hearing' && !(e.offSkip && !e.appliedRecordId)) {
       cs = cs || await getAll('cases'); hs = hs || await getAll('hearings');
       const c = cs.find(x => x.id === e.caseId), day = crmMonDayOf(e, c, today), own = hs.find(h => h && h.id === e.appliedRecordId);
-      const tm = crmMonHearingBits(e).time, here = hs.some(h => h && h.date === e.date && (!tm || !h.time || h.time === tm) && (h.caseId ? h.caseId === e.caseId : !!c && h.caseNum === c.number) && (h.status !== 'Отменено' || h.id === e.appliedRecordId));
+      const tm = crmMonHearingBits(e).time, here = hs.some(h => h && h.date === e.date && (!tm || !h.time || h.time === tm || h.monTime === tm) && (h.caseId ? h.caseId === e.caseId : !!c && h.caseNum === c.number) && (h.status !== 'Отменено' || h.id === e.appliedRecordId));
       const again = !!c && e.status === 'applied' && !e.autoSkip && !!e.date && e.date >= day && !monHearOffRaw(e) && !!own && own.status !== 'Проведено' && !here;
       delete e.goneBack; if (again) { e.status = 'new'; delete e.offSkip; delete e.appliedAction; delete e.appliedRecordId; delete e.appliedAt; delete e.autoApplied; out.add(e.id); }
       await put('monitorEvents', e); continue;
@@ -11280,22 +11308,33 @@ const ACT_INTERIM_RE = /определени\S*\s+(?:суда\s+)?(?:об?|о)\s
 function crmActInterim(t) { return ACT_INTERIM_RE.test(t) && !/оставлен\S*\s+(?:без изменени|без удовлетворени|в силе)|(?:^|[^а-я])(?:отменен|изменен)[оаы]?(?![а-я])|(?:жалоб|представлени)\S*\s+удовлетворен/.test(t.replace(/заседани\S*\s+отменен\S*/g, '')); }
 function crmFullNotMade(title) { const t = String(title || '').toLowerCase().replace(/ё/g, 'е'); return !/(?:изготовлен|составлен)[оаы]?(?![а-я])/.test(t) && /(?:^|[^а-я])копи[ияейю]|направлен|выдан|вручен|отправлен|высла|получен|ходатайств|заявлени/.test(t); }
 function crmActOfAppeal(title, st) { return /апелляц|кассац|надзор/i.test(String(st || '')) || /(?:апелляционн|кассационн|частн|надзорн)\S*\s+(?:\S+\s+)?(?:жалоб|представлени)/i.test(String(title || '')); }
+function crmFullOf(st) { return /апелляц/i.test(String(st || '')) ? 'fullAppeal' : /кассац/i.test(String(st || '')) ? 'fullCass' : 'fullDecision'; }
+function crmActHearOnly(title, result) {
+  const n = s => String(s || '').toLowerCase().replace(/ё/g, 'е').trim(), t = n(title), r = n(result), all = t + ' | ' + r;
+  if (/заседани|слушани/.test(t) && !/решени|определени|приговор|постановлени|судебн\S* акт/.test(t) && /^(?:отменен|изменен|перенесен)[оаы]?\.?$/.test(r)) return true;
+  const cut = all.replace(/(?:заседани|слушани)\S*[\s:—–.,-]+(?:(?:суда|дата|время|и|место|зал)\s+)*(?:отменен|изменен|перенесен)[оаы]?(?![а-я])(?!\s+(?:с вынесени|в части|частично|полностью))/g, ' ')
+    .replace(/(?:^|[^а-я])(?:отменен|изменен|перенесен)[оаы]?\s+(?:(?:дата|время|и|место|судебн\S*)\s+)*(?:заседани|слушани)[а-я]*/g, ' ');
+  return cut !== all && !/вынесен|отменен|изменен|без изменени|без удовлетворени|удовлетворен|оставлен|прекращен/.test(cut);
+}
 function crmMonActOf(e) {
   const ro = crmMonRawObj(e); let act = String(ro.act || '');
   if (act && !ro.kad) {
     const all = (String((e && e.title) || '') + ' ' + String(ro.result || '')).toLowerCase().replace(/ё/g, 'е');
-    if (act === 'fullDecision' && crmFullNotMade(e && e.title)) return '';
+    if (/^full/.test(act) && crmFullNotMade(e && e.title)) return '';
+    if (act === 'fullDecision') act = crmFullOf(ro.st);
+    if ((act === 'appeal' || act === 'cass') && crmActHearOnly(e && e.title, ro.result)) return '';
     if ((act === 'noMotion' || act === 'accepted') && crmActOfAppeal(e && e.title, ro.st)) return '';
     if ((act === 'appeal' || act === 'cass') && crmActInterim(all)) return '';
   }
   if (act) return act === 'decision' && !ro.kad && crmActStepWhy(e && e.title, ro.result) ? '' : act;
   const t = String(e.title || '').toLowerCase(); let st = String(ro.st || '');
   if (e.eventType !== 'caseflow' && e.eventType !== 'notice') return '';
-  if (/мотивированн\S* (решени|приговор)|в окончательной форме/.test(t)) return crmFullNotMade(t) ? '' : 'fullDecision';
+  if (/мотивированн\S* (решени|приговор)|в окончательной форме/.test(t)) return crmFullNotMade(t) ? '' : crmFullOf(st);
+  if (/апелляц|кассац/i.test(st) && /мотивированн\S* (?:(?:апелляционн|кассационн)\S* )?(?:определени|постановлени)/.test(t)) return crmFullNotMade(t) ? '' : crmFullOf(st);
   const ofAppeal = crmActOfAppeal(t, st);
   if (!ofAppeal && /без движени/.test(t)) return 'noMotion';
   if (!ofAppeal && /принят\S* к производству|принят\S* к рассмотрению|возбужден\S* производств/.test(t)) return 'accepted';
-  if (/апелляц|кассац/i.test(st) && crmActInterim(t.replace(/ё/g, 'е'))) return '';
+  if (/апелляц|кассац/i.test(st) && (crmActInterim(t.replace(/ё/g, 'е')) || crmActHearOnly(t, ro.result))) return '';
   if (/апелляц/i.test(st)) return /(вынесен\S* (апелляционн\S* )?(определени|постановлени)|оставлен\S* без изменени|отменен|изменен)/.test(t) ? 'appeal' : '';
   if (/кассац/i.test(st)) return /(вынесен\S* (определени|постановлени)|оставлен\S* без изменени|отменен|изменен)/.test(t) ? 'cass' : '';
   if (e.eventType === 'notice' && /опубликован/.test(t) && /(решени|приговор|постановлени|определени|судебн\S* акт)/.test(t)) return 'published';
@@ -11313,6 +11352,7 @@ function crmZaochActOf(t) {
   return '';
 }
 const FLOW_ACT_FIELD = { decision: ['i1DecisionDate', 'Дата решения'], fullDecision: ['i1DecisionFullDate', 'Мотивированное решение изготовлено'], appeal: ['apDecisionDate', 'Дата апелляционного определения'], cass: ['csDecisionDate', 'Дата кассационного определения'],
+  fullAppeal: ['apDecisionFullDate', 'Мотивированное апелляционное определение изготовлено'], fullCass: ['csDecisionFullDate', 'Мотивированное кассационное определение изготовлено'], // сборка 512
   accepted: ['i1AcceptedDate', 'Принят к производству'], noMotion: ['i1NoMotionDate', 'Оставлен без движения'], published: ['i1PublishedDate', 'Текст решения опубликован'], // v234
   zaochFiled: ['i1ZaochFiled', 'Заявление об отмене подано'], zaochRefused: ['i1ZaochRuling', 'Определение по заявлению (дата)'], zaochCancel: ['i1ZaochRuling', 'Определение по заявлению (дата)'] }; // сборка 315
 function flowActFieldFor(c, act) { // для уголовного и КоАП решение — свои поля
@@ -11748,7 +11788,7 @@ function crmResultMap(text, inst) {
   return '';
 }
 function crmActEarlyWhy(c, field, date) {
-  const inst = field === 'apDecisionDate' ? 'ap' : field === 'csDecisionDate' ? 'cs' : '', low = inst && typeof nxActEarly === 'function' ? nxActEarly(c, inst, date) : '';
+  const inst = field === 'apDecisionDate' || field === 'apDecisionFullDate' ? 'ap' : field === 'csDecisionDate' || field === 'csDecisionFullDate' ? 'cs' : '', low = inst && typeof nxActEarly === 'function' ? nxActEarly(c, inst, date) : '';
   return low ? 'раньше обжалуемого акта от ' + fmtDate(low) + ': производство по другой (например, частной) жалобе или прежнее рассмотрение' : '';
 }
 function crmCaseApplyCard(c, card, sfx) { // v241: sfx '' — первая инстанция, 'App' — апелляция, 'Cass' — кассация
@@ -12079,15 +12119,15 @@ async function monPullCore() {
   const raw = Array.isArray(j.events) ? j.events : [];
   let added = 0, applied = null;
   if (raw.length) {
-    let seen = new Set(); try { seen = new Set(JSON.parse(localStorage.getItem(MON_SEEN) || '[]')); } catch (e) { seen = new Set(); }
+    let seen = new Set(); try { seen = new Set(JSON.parse(localStorage.getItem(MON_SEEN) || '[]')); if (!seen.has('v2')) seen = new Set(); seen.delete('v2'); } catch (e) { seen = new Set(); }
     if (seen.size && (await getAllRaw('monitorEvents')).filter(x => x && !x._deleted).length < seen.size / 2) seen = new Set();
     const fps = raw.map(monEvFp), fresh = raw.filter((x, i) => !seen.has(fps[i]));
     const rows = fresh.length ? await crmMonNormalizeRows(fresh, 'Личный сервер') : [];
-    const before = (await getAllRaw('monitorEvents')).length;
+    const before = (await getAllRaw('monitorEvents')).length, po = { quiet: true, noAuto: true };
     if (rows.length) {
-    await crmMonPersist(rows, { quiet: true, noAuto: true });
+    await crmMonPersist(rows, po);
     }
-    try { localStorage.setItem(MON_SEEN, JSON.stringify(fps.slice(-6000))); } catch (e) { logErr('monitor:seen', e); }
+    try { localStorage.setItem(MON_SEEN, JSON.stringify(['v2'].concat(fps.filter((x, i) => !(po.hlFail && raw[i] && raw[i].eventType === 'hearlist')).slice(-6000)))); } catch (e) { logErr('monitor:seen', e); }
     added = Math.max(0, (await getAllRaw('monitorEvents')).length - before);
     if (crmMonAutoOn()) { try { applied = await crmMonAutoApply(null); } catch (e) { logErr('monitor:auto', e); } }
     try { if (typeof nxFlowSweep === 'function') await nxFlowSweep(); } catch (e) { logErr('monitor:flow', e); }
@@ -34678,7 +34718,7 @@ ${typeof fsyncGuideHtml === 'function' ? fsyncGuideHtml('') : ''}
 <li>В каждом деле укажите ссылку на карточку дела на сайте суда: форма дела → «Все поля» → вкладка инстанции → поле ссылки (адрес из строки браузера на странице дела: «Движение дела»). Либо «Данные с сайта суда» в карточке дела — программа прочитает судью, номер и УИД.</li></ol>
 <h3>Как пользоваться</h3>
 <ul><li>События приходят сами: при открытии программы, при возвращении в неё и раз в 30 минут (на «Сегодня» — когда проверено и когда следующая проверка). Коллектор обходит сайты по расписанию (утром и днём); «Обновить с сайтов судов» в «Судах и мониторинге» или «Обновить» на «Сегодня» — обойти прямо сейчас, это несколько минут; «Получить события» (под «Подробнее» на экране «Суды и мониторинг») — только забрать то, что коллектор уже собрал. Состояние на экране — одной фразой: «Последнее обновление по кнопке — 21.11 в 13:26; новых событий нет» (сбор по расписанию коллектор ведёт сам, его время — строкой ниже) или «Сайт суда не ответил при проверке … — получены события, сохранённые на сервере; коллектор повторит обход по своему расписанию». Под «Подробнее» — итог по шагам (отправка списка дел → сбор сайтов → получение событий → применение): если сбор сайтов не удался, а сервер отдал сохранённые события, программа говорит «Свежий сбор не выполнен; сохранённые события с сервера получены», а не «Обновлено»; предупреждение остаётся на экране «Суды и мониторинг» до следующего удачного обновления. Пока личный сервер не подключён, главная кнопка экрана — «Подключить сервер» (откроется «Синхронизация»); «Обновить с сайтов судов» и «Получить события» без сервера не показываются, «Карточки всех дел» и «Поиск по сайтам судов» работают и без него. «Скопировать диагностику» (под «Подробнее») собирает номер сборки, время, итог каждого шага, код ответа и длительность — без адресов, кодов и названий дел — для сообщения о сбое. Прошедшее заседание, по которому на сайте нет результата, программа отмечает «Дата прошла», а не «Проведено» — оно остаётся в «После заседания», пока вы не укажете итог; «Проведено» ставится, когда результат есть на сайте или вписан вами. Перечень дел со ссылками уходит коллектору сам после сохранения дела и при открытии программы. Если отправка не удалась, на экране «Суды и мониторинг» — предупреждение «Список дел коллектору не отправлен» с причиной и кнопкой «Отправить список дел»; кроме того, отправка повторится сама при следующем открытии программы.</li>
-<li>Заседание по своему делу программа вносит сама (с отметкой источника); дату решения и мотивированного акта записывает в дело и пересчитывает сроки — каждый срок подтверждаете вы. Пустые реквизиты дела (суд, судья, участники) заполняются из карточки дела на сайте. Если в «Судах и мониторинге» снята отметка «Применять данные суда автоматически», в дело ничего не пишется — ни заседания, ни реквизиты; карточку дела можно прочитать кнопкой «Данные с сайта суда» в деле. «Отменить применение» в листе события удаляет только заседание, созданное по данным суда; ваше заседание, которое программа лишь дополнила (зал, судья), остаётся — снимается связь с событием.</li>
+<li>Заседание по своему делу программа вносит сама (с отметкой источника); дату решения и мотивированного акта (с версии 512 — и мотивированного определения апелляции и кассации, когда в деле есть дата самого определения) записывает в дело и пересчитывает сроки — каждый срок подтверждаете вы. Заседание, которое вы удалили, снова не появится, если суд лишь уточнил зал; назначил другое время — появится новое. Пустые реквизиты дела (суд, судья, участники) заполняются из карточки дела на сайте. Если в «Судах и мониторинге» снята отметка «Применять данные суда автоматически», в дело ничего не пишется — ни заседания, ни реквизиты; карточку дела можно прочитать кнопкой «Данные с сайта суда» в деле. «Отменить применение» в листе события удаляет только заседание, созданное по данным суда; ваше заседание, которое программа лишь дополнила (зал, судья), остаётся — снимается связь с событием.</li>
 <li id="help-col-state"><b>Какие дела не подтягиваются.</b> Программа сама раз в три часа спрашивает у коллектора, когда он работал и всё ли обошёл. Последний сбор был давно (больше 14 часов) или список не пройден — программа, пока открыта, запускает сбор сама; длинный список обходится частями, каждая часть сразу сохраняется. Если сбора нет больше суток или сайт суда не отдаёт дело дольше суток, об этом скажут «Сегодня» и «Суды и мониторинг»: там «Какие дела не читаются» с причиной и «Без ссылки на сайт суда» — дела, которые коллектору нечем открыть. Список «дольше суток» и сбор частями — с коллектора 3.43. У сервера, созданного раньше, расписание обновит повторный запуск мастера «Свой сервер в Яндекс Облаке».</li>
 <li id="help-hear-move"><b>Перенос или второе заседание?</b> Вы внесли заседание вручную, а на сайте суда стоит другая дата — программа запишет заседание с сайта и спросит на «Сегодня»: «Перенесено на …» (останется одно, ваши заметки сохранятся) или «Это два заседания». Пока ответа нет, в календаре обе даты. Заседание, которое раньше уже было на сайте суда, переносится само. Другой час того же дня программа поправит сразу и покажет в «Судах».</li>
 <li>Суд перенёс или отменил заседание: у будущего заседания на сайте стоит «Отложено», «Отменено» или «Снято с рассмотрения», либо (с коллектора 3.37) прежняя дата пропала с сайта — запись в календаре не остаётся рядом с новой датой. Есть новая дата — заседание переносится на неё; новой даты нет — статус «Отменено», в «Результате» — причина («дата снята с сайта суда» или слова суда), в журнале дела — запись. Дата вернулась на сайт — отмена снимается сама; «Отменить применение» в листе события возвращает прежний статус. Сегодняшнее заседание с итогом «Отложено» — не отмена: оно уже прошло. Два дела с одинаковым номером в разных судах (коллектор 3.37) больше не смешиваются.</li>
@@ -35822,6 +35862,7 @@ function monNeedOf(e, c) {
   if (!e.caseId || !c) return yes(e.caseId ? 'дело этого события удалено' : 'дело не найдено', open('Выбрать дело'));
   if (e.procAsk) return yes('к какому рассмотрению дела относится, по данным суда не видно', open('Выбрать рассмотрение'));
   const take = { label: 'Записать в дело', fn: `monCardApply('${jsq(e.id)}')`, icon: 'check' };
+  if (e.eventType === 'casecard' && e.cardForeign) return yes('ссылка ведёт на другое дело — № ' + e.cardForeign + '; сведения не записаны, проверьте ссылку в карточке дела');
   if (e.eventType === 'casecard') return monHeldEv(c, e) ? no('дело завершено — сведения карточки суда в него не записаны', take) : yes(crmMonAutoOn() ? 'сведения карточки суда в дело ещё не записаны' : 'автоприменение выключено — сведения карточки суда в дело не записаны', take);
   if (e.eventType === 'complaint') return e.cmpNeed ? yes(e.cmpNeed) : monClosedComplaint(c, e) ? yes('жалоба по завершённому делу — вернуть его в работу?') : monHeldEv(c, e) ? no('дело завершено — жалоба учтена без изменений в деле') : e.cmpApplied ? no('жалоба учтена в деле') : yes('жалоба в дело не внесена');
   if (monHeldEv(c, e) && !(e.eventType === 'hearing' && e.date >= todayISO())) return no('дело завершено — в него ничего не записано');
@@ -36261,7 +36302,7 @@ async function monEventHearing(id) { const e = await getOne('monitorEvents', id)
 async function monEventAct(id, force) { const e = await getOne('monitorEvents', id); if (!e) return; const c = await monCaseFromSheet(e); if (!c) return; if (!e.caseId || e.caseId !== c.id) { e.caseId = c.id; e.caseNum = c.number; await put('monitorEvents', e); } await crmFlowActApply(id, '', '', !!force); }
 async function monEventDeadline(id) { const e = await getOne('monitorEvents', id); if (!e) return; const c = await monCaseFromSheet(e); if (!c) return; openDeadlineForm(c.id, '', { baseEv: e.title || '', baseDate: e.date || '', src: 'Мониторинг: ' + (e.source || ''), title: crmDlAppealMatch(e.title) ? 'Апелляционная жалоба' : '', kind: 'procedural', monitorEventId: e.eventType !== 'caseflow' ? e.id : '' }); }
 async function monEventIgnore(id) { const e = await getOne('monitorEvents', id); if (!e) return; if (e.status === 'applied') { toast('Применённое событие нельзя пометить пропущенным', true); return; } e.status = 'ignored'; e.reviewedAt = Date.now(); await put('monitorEvents', e); toast('Событие оставлено без применения'); monEventReopen(id); }
-async function monEventRestore(id) { const e = await getOne('monitorEvents', id); if (!e) return; e.status = e.caseId && e.eventType === 'caseflow' ? 'flow' : 'new'; delete e.autoSkip; await put('monitorEvents', e); toast('Событие снова в разборе'); monEventReopen(id); }
+async function monEventRestore(id) { const e = await getOne('monitorEvents', id); if (!e) return; e.status = e.caseId && e.eventType === 'caseflow' ? 'flow' : 'new'; delete e.autoSkip; if (e.eventType === 'hearing') delete e.appliedRecordId; await put('monitorEvents', e); toast('Событие снова в разборе'); monEventReopen(id); }
 async function monOfferApply(id, procKey, expect) { await crmFlowActApply(id, procKey, expect);await refreshCasesCache(); nav(UI.screen); }
 async function monOfferSkip(id) { await crmFlowActSkip(id); nav(UI.screen); }
 async function monEventUndoAsk(hid, evId) {
