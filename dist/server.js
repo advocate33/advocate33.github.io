@@ -10,6 +10,7 @@
 //  v173: события хранят crmNumber — точная привязка к делу CRM (коллектор v3.6)
 //  v179: запись базы быстрее — независимые операции с хранилищем идут одновременно (при небольшом таймауте функции 178
 //  не успевал: «сервер не ответил»); порядок, от которого зависит сохранность, прежний.
+//  v214: действие usage — сколько занято в хранилище (файлы документов, база и её копии, остальное), только суммы (O-452).
 //  v213: код сервера в адресе запроса (?secret=…) не принимается — только в заголовке или в теле (аудит 5, С1).
 //  v212: онлайн-запись — «сегодня», прошедшие часы и «не ранее чем через, ч» по поясу программы (tzMin, minLeadHours в настройках страницы;
 //  аудит 392, A14 и A29); без этих полей — по Москве, как раньше.
@@ -73,6 +74,7 @@
 //    blobput  {id, name?, size?} → {url, key} — ссылка PUT на 1 час
 //    blobget  {id}               → {url} — ссылка GET на 1 час
 //    bloblist {}                 → {items:[{id, size, at}]}
+//    usage {}                    → {bytes, files, base, other, n} — сколько занято в бакете, байты (v214)
 //    blobdel  {id}               → удаление
 //  Объекты: blob-<SECRET>/<id>.bin. Метаданные (какому делу и документу принадлежит файл) остаются
 //  в зашифрованной базе CRM — на сервере их нет.
@@ -373,7 +375,7 @@ module.exports.handler = async function (event, context) {
     // v198: «готовность» учитывает файл настроек
     await cfgLoad();
     return reply({
-      ok: true, service: 'CRM Адвоката — личный сервер', module: 'lichny-server', ver: 213,
+      ok: true, service: 'CRM Адвоката — личный сервер', module: 'lichny-server', ver: 214,
       ready: readiness()
     });
   }
@@ -406,7 +408,7 @@ module.exports.handler = async function (event, context) {
     if (body.action === 'cfgput') return reply(await cfgPut(body));
     if (body.action === 'tgfind') return reply(await tgFind());
     if (body.action === 'tgtest') return reply(await tgTest());
-    if (body.action === 'ping')  return reply({ ok: true, ready: readiness(), ver: 213, org: true, aiNoLog: true, pochtaToken: true, cal: true, ask: true, askCats: true, casePage: true, casePageReg: true, casePageGen: true, casePageGuard: true, ical: true, cfg: true, cfgReset: true });
+    if (body.action === 'ping')  return reply({ ok: true, ready: readiness(), ver: 214, org: true, aiNoLog: true, pochtaToken: true, cal: true, ask: true, askCats: true, casePage: true, casePageReg: true, casePageGen: true, casePageGuard: true, ical: true, cfg: true, cfgReset: true });
     if (body.action === 'track') return reply(await trackBarcodes(body.barcodes || []));
     if (body.action === 'ics')   return reply(await publishIcs(body.ics));
     if (body.action === 'calcheck') return reply(await calCheck());
@@ -445,6 +447,7 @@ module.exports.handler = async function (event, context) {
     if (body.action === 'blobput')  return reply(await blobPut(body));   // v176
     if (body.action === 'blobget')  return reply(await blobGet(body));
     if (body.action === 'bloblist') return reply(await blobList());
+    if (body.action === 'usage')    return reply(await usageSum());   // v214
     if (body.action === 'blobdel')  return reply(await blobDel(body));
     return reply({ ok: false, error: 'unknown_action' });
   } catch (err) {
@@ -1625,6 +1628,18 @@ async function blobList() {
     items.push({ id: key.slice(prefix.length, -4), size, at });
   }
   return { ok: true, items, total: items.length, bytes: items.reduce((a, b) => a + b.size, 0) };
+}
+// v214 (O-452): сколько занято в бакете. Список неполный — ошибка, а не заниженная сумма
+async function usageSum() {
+  needStorage();
+  const r = await s3ListAll('');
+  if (!r.ok) return { ok: false, error: 's3 list ' + r.status };
+  const xml = await r.text(), re = /<Contents>([\s\S]*?)<\/Contents>/g, o = { ok: true, bytes: 0, files: 0, base: 0, other: 0, n: 0 }; let m;
+  while ((m = re.exec(xml))) {
+    const key = (m[1].match(/<Key>([^<]+)<\/Key>/) || [])[1] || '', size = Number((m[1].match(/<Size>(\d+)<\/Size>/) || [])[1] || 0);
+    o.n++; o.bytes += size; o[/^blob-/.test(key) ? 'files' : /^(db|cfg)[a-z]*-/.test(key) ? 'base' : 'other'] += size;
+  }
+  return o;
 }
 async function blobDel(body) {
   needStorage();
