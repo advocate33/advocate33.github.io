@@ -24,6 +24,7 @@
 //
 //  Требуется Node.js 18+ (https://nodejs.org, версия LTS). Зависимостей нет.
 //
+//  v3.47: «Найти мои дела» — действие mycases: дела по фамилии в картотеках суда, все страницы, «не проверено» отдельно от «ничего нет».
 //  v3.46: сайт суда — по имени домена целиком (не по окончанию); суд Москвы — по адресу страницы mos-gorsud.ru.
 //  v3.45: материалы по УИД после решения (судебные расходы и другие) — раз в три дня на сайте суда первой инстанции; действия matstate и matcheck.
 //  v3.44: поиск по УИД — и в суде первой инстанции (новый номер после возврата дела или отмены заочного решения).
@@ -116,7 +117,7 @@ import dns from 'node:dns';
 import tls from 'node:tls';
 import crypto from 'node:crypto';
 
-const COLLECTOR_VER = '3.46';
+const COLLECTOR_VER = '3.47';
 // v3.27 (аудит сборки 188, R6): сетевые послабления (самоподписанные и просроченные сертификаты, устаревший TLS у многих *.sudrf.ru) —
 // ТОЛЬКО у запросов к сайтам судов ГАС «Правосудие» и только через отдельный транспорт (courtDispatcher). Процесс целиком их больше не
 // получает: личный сервер (с кодом), хранилище (с IAM-токеном), Telegram, API Assist, СУДиДЕЛО и загрузка обновлений проверяют сертификаты.
@@ -1339,6 +1340,117 @@ async function uidSearch(body) {
   return { ok: true, uid, results: out, ver: COLLECTOR_VER };
 }
 
+// ── v3.47 (O-483): «Найти мои дела» ────────────────────────────────────
+// Поле фамилии в поиске каждой картотеки; в уголовных (u1, u2) сайт ищет только подсудимого — их спрашивают по доверителю, не по адвокату
+const MC_NAME = { g1: 'G1_PARTS__NAMESS', p1: 'P1_PARTS__NAMESS', adm: 'adm_parts__NAMESS', g2: 'G2_PARTS__NAMESS', u1: 'U1_DEFENDANT__NAMESS', u2: 'U2_DEFENDANT__NAMESS',
+  // апелляция по КАС и КоАП, кассация: поля прочитаны из форм поиска областного и кассационного судов 27.12.2026
+  p2: 'P2_PARTS__NAMESS', adm1: 'adm1_parts__NAMESS', adm2: 'adm2_parts__NAMESS', g33: 'G33_PARTS__NAMESS', p33: 'P33_PARTS__NAMESS', adm33: 'ADM33_PARTS__NAMESS' };
+const MC_MAX = 8, MC_PARALLEL = 4, MC_BUDGET_MS = 110000, MC_PAGE_MS = 45000, MC_PAGES = 40;
+const mcInt = (v, max) => { const n = Number(v); return Number.isInteger(n) && n >= 1 && n <= max ? n : 1; };
+function myCasesUrl(site, q, name, from, srv, page, vn) {
+  const t = US_TABLES[q]; let o = ''; try { o = new URL(site).origin; } catch (e) { return ''; } if (!t || !MC_NAME[q]) return '';
+  return `${o}/modules.php?name=sud_delo&srv_num=${srv || 1}&name_op=r${page > 1 ? '&page=' + page + (vn ? '&vnkod=' + vn : '') : ''}&delo_id=${t[0]}&case_type=0&new=${t.length > 2 ? t[2] : t[0]}&delo_table=${t[1]}&${MC_NAME[q]}=${cp1251Url(name)}${from ? '&' + t[1] + '__ENTRY_DATE1D=' + from.split('-').reverse().join('.') : ''}`;
+}
+const mcText = h => stripTags(h).replace(/&nbsp;/g, ' ').replace(/\s+/g, ' ').trim();
+// страница выдачи: { state, total, a, b, rows, bad, next, vn, srvs }. Столбцы — по заголовкам таблицы; строка без номера карточки — в bad
+function myCasesPage(html, url) {
+  const rows = [], text = mcText(html); let bad = 0, cols = null;
+  for (const m of String(html || '').matchAll(/<tr[\s\S]*?<\/tr>/gi)) {
+    const tr = m[0], th = [...tr.matchAll(/<th\b[^>]*>([\s\S]*?)<\/th>/gi)].map(x => mcText(x[1]).toLowerCase());
+    if (th.length > 3 && /дела/.test(th[0])) { const at = re => th.findIndex(x => re.test(x)); cols = { date: at(/поступл/), info: at(/категори|сторон|правонаруш|^лиц/), judge: at(/судья/), done: at(/дата\s*решен/), res: at(/^решение|результат/), force: at(/законн/) }; if (cols.judge === cols.info) cols.judge = th.findIndex(x => /^судья/.test(x)); continue; }
+    if (!/name_op=case/i.test(tr)) continue;
+    const td = [...tr.matchAll(/<td\b[^>]*>([\s\S]*?)<\/td>/gi)].map(x => x[1]), a = tr.match(/<a\b[^>]*href\s*=\s*["']?([^"'\s>]*name_op=case[^"'\s>]*)[^>]*>([\s\S]*?)<\/a>/i);
+    let u = ''; try { u = a ? new URL(decodeEntities(a[1]), url).href : ''; } catch (e) { u = ''; }
+    const id = (u.match(/[?&]case_id=(\d+)/) || [])[1]; if (!id || !cols || hostOf(u) !== hostOf(url)) { bad++; continue; }
+    if (rows.some(x => x.id === id)) continue;
+    const cell = k => (cols[k] >= 0 && td[cols[k]] !== undefined ? td[cols[k]] : ''), day = k => { const x = mcText(cell(k)).match(RE_DATE); return x ? egDate(x[1]) : ''; };
+    // «2-3762/2026 ~ М-3137/2026» — номер дела и номер материала до принятия; «5-10/2025 (5-9/2024;)» — номер и прежние номера
+    const no = mcText(td[0]), nos = no.match(/[0-9А-Яа-яA-Za-z]{1,6}-[0-9А-Яа-я-]{1,12}\/\d{2,4}/g) || [];
+    // кассация: «8Г-38183/2026 [88-33544/2026]» — первый номер у жалобы, номер дела в скобках
+    const br = no.match(/\[\s*([^\]\s]{3,30})\s*\]/); if (br && nos.includes(br[1])) nos.unshift(...nos.splice(nos.indexOf(br[1]), 1));
+    const lines = cell('info').split(/<br\s*\/?>/i).map(mcText).filter(Boolean), lab = re => lines.filter(x => re.test(x)).map(x => x.slice(x.indexOf(':') + 1).trim()).join('; ').slice(0, 300);
+    const labelled = lines.some(x => /^КАТЕГОРИЯ\s*:/i.test(x));
+    rows.push({ id, no: (nos[0] || no).slice(0, 40), also: nos.slice(1, 5), date: day('date'), cat: (labelled ? lab(/^КАТЕГОРИЯ\s*:/i) : '').slice(0, 300), sides: (labelled ? lines.filter(x => !/^(КАТЕГОРИЯ|Суд|Номер дела)[^:]*:/i.test(x)) : lines).slice(0, 40).map(x => x.slice(0, 300)),
+      court1: lab(/^Суд[^:]*первой инстанции\s*:/i), no1: lab(/^Номер дела в первой инстанции\s*:/i).slice(0, 60), judge: mcText(cell('judge')).slice(0, 80), done: day('done'), res: mcText(cell('res')).slice(0, 160), url: u });
+  }
+  const tot = text.match(/Всего по запросу найдено\D{0,12}(\d+)/i), ab = text.match(/записи с\s*(\d+)\s*по\s*(\d+)/i), nx = [...String(html || '').matchAll(/<a\b[^>]*>/gi)].map(x => decodeEntities(x[0])).find(x => /title\s*=\s*["']?Следующая страница/i.test(x));
+  const none = /данных по запросу не (обнаружено|найдено)/i.test(text), p = nx && nx.match(/[?&]page=(\d+)/), vn = nx && nx.match(/[?&]vnkod=([0-9A-Za-z]{4,12})/);
+  return { rows, bad, total: tot ? Number(tot[1]) : none ? 0 : -1, a: ab ? Number(ab[1]) : 0, b: ab ? Number(ab[2]) : 0, next: p ? Number(p[1]) : 0, vn: vn ? vn[1] : '', srvs: [...new Set([...String(html || '').matchAll(/srv_num=(\d)\b/g)].map(x => x[1]))].filter(x => x !== '0'),
+    state: rows.length || bad ? 'found' : none ? 'none' : /captcha|провер(очн|яющ)\S* (код|числ)|код с картинки/i.test(html) || pageBlocked(html) ? 'captcha' : 'unknown' };
+}
+// Суды Москвы: один поиск портала — сразу по Мосгорсуду и всем районным. Портал ищет слово целиком и хранит инициалы: «Фамилия» и «Фамилия И.О.» находит,
+// «Фамилия Имя Отчество» — нет (проверено 27.12.2026), поэтому полное имя сокращается. Представителя портал показывает не во всех делах (27.12.2026 — только в материалах исполнения)
+const MOS_SITE = 'https://mos-gorsud.ru', MOS_ON_PAGE = 15;
+const mosName = n => { const w = String(n).trim().split(' '); return w.length >= 3 && w.slice(1, 3).every(x => /^[А-ЯЁа-яё-]{2,}$/.test(x)) ? w[0] + ' ' + w[1][0].toUpperCase() + '.' + w[2][0].toUpperCase() + '.' : w.length === 2 && /^[А-ЯЁа-яё-]{2,}$/.test(w[1]) ? w[0] : n; };
+const mosCasesUrl = (name, from, page) => MOS_SITE + '/search?formType=fullForm&participant=' + encodeURIComponent(mosName(name)) + (from ? '&caseDateFrom=' + from.split('-').reverse().join('.') : '') + (page > 1 ? '&page=' + page : '');
+function mosCasesPage(html, url, page) {
+  const h = visibleHtml(html), text = mcText(h), rows = [], tb = (h.match(/<table\b[^>]*search-form__table[\s\S]*?<\/table>/i) || [''])[0]; let bad = 0;
+  const th = [...tb.matchAll(/<th\b[^>]*>([\s\S]*?)<\/th>/gi)].map(x => mcText(x[1]).toLowerCase()), at = re => th.findIndex(x => re.test(x)), cols = { sides: at(/^сторон/), state: at(/состояни/), cat: at(/категори/), judge: at(/^судья/) };
+  for (const m of tb.matchAll(/<tr\b[\s\S]*?<\/tr>/gi)) {
+    if (!/\/details\//.test(m[0])) continue;
+    const td = [...m[0].matchAll(/<td\b[^>]*>([\s\S]*?)<\/td>/gi)].map(x => x[1]), a = (td[0] || '').match(/<a\b[^>]*href\s*=\s*"([^"]*\/details\/[^"]*)"[^>]*>([\s\S]*?)<\/a>/i); let u = null;
+    try { u = a ? new URL(decodeEntities(a[1]), url) : null; } catch (e) { u = null; }
+    const id = u && (u.pathname.match(/\/details\/([0-9a-f-]{20,40})$/i) || [])[1], no = a ? mcText(a[2]) : '';
+    if (!id || !no || cols.sides < 0 || !hostIn(u.hostname, 'mos-gorsud.ru')) { bad++; continue; }
+    if (rows.some(x => x.id === id)) continue;
+    const cell = k => (cols[k] >= 0 && td[cols[k]] !== undefined ? td[cols[k]] : '');
+    // «<p>Истец</p>имя<br/><p>Ответчик</p>имя» — роль и имя одной строкой
+    const sides = cell('sides').split(/<br\s*\/?>/i).map(x => { const r = x.match(/<p\b[^>]*>([\s\S]*?)<\/p>([\s\S]*)$/i); return r ? mcText(r[1]) + ': ' + mcText(r[2]) : mcText(x); }).filter(x => x && !/:\s*$/.test(x));
+    const nos = [...td[0].matchAll(/<nobr>([\s\S]*?)<\/nobr>/gi)].map(x => mcText(x[1])).filter(x => x && x !== no), p = u.pathname.split('/');
+    rows.push({ id, no: no.slice(0, 40), also: [...new Set(nos)].slice(0, 4), date: '', cat: mcText(cell('cat')).slice(0, 300), sides: sides.slice(0, 40).map(x => x.slice(0, 300)), court1: '', no1: '', judge: mcText(cell('judge')).slice(0, 80), done: '', res: mcText(cell('state')).slice(0, 160),
+      url: u.origin + u.pathname, court: mosCard({}, u.href).court || '', kind: (p[p.indexOf('cases') + 1] || '').slice(0, 40) });
+  }
+  const tot = text.match(/найдено записей:\s*(\d+)/i), none = !tb && /ничего не найдено/i.test(text), total = tot ? Number(tot[1]) : none ? 0 : -1, a = (page - 1) * MOS_ON_PAGE + 1, b = total > 0 ? Math.min(total, page * MOS_ON_PAGE) : 0;
+  return { rows, bad, total, a, b, next: b && b < total ? page + 1 : 0, vn: '', srvs: [], size: MOS_ON_PAGE, state: rows.length || bad ? 'found' : none ? 'none' : /smartcaptcha|не робот|код с картинки/i.test(text) || pageBlocked(html) ? 'captcha' : 'unknown' };
+}
+const mcName = v => { const n = String(v || '').replace(/\s+/g, ' ').trim().slice(0, 80); return n.replace(/[^А-Яа-яЁё]/g, '').length >= 3 && /^[А-Яа-яЁё][А-Яа-яЁё\-. ]+$/.test(n) ? n : ''; };
+// Запрос: { name, from: ГГГГ-ММ-ДД или '', items: [{ site, q, name?, srv?, page?, vn? }] }; q = 'mos' — все суды Москвы; name у строки — вместо общего. Ответ по каждой картотеке: state — found | none (сайт сам ответил
+// «не обнаружено») | captcha | unknown | error; full — прочитано всё, что сайт насчитал; next — откуда продолжить, если не хватило времени;
+// gap — пропущенное на уже прочитанных страницах (после продолжения список всё равно не полный); srvs — другие серверы картотеки, их программа спрашивает отдельно. Один суд — один запрос в каждый момент
+async function myCases(body) {
+  const name = mcName(body.name), from = String(body.from || ''), raw = Array.isArray(body.items) ? body.items : [], nameOf = it => (it.name === undefined ? name : mcName(it.name));
+  if (raw.some(it => it && !nameOf(it)) || (!raw.length && !name)) return { ok: false, error: 'фамилия — русскими буквами, от 3 знаков' };
+  if (from && !(/^\d{4}-\d{2}-\d{2}$/.test(from) && Date.parse(from) > 0)) return { ok: false, error: 'дата не распознана' };
+  const all = raw.filter(x => x && (x.q === 'mos' ? hostOf(x.site) === 'mos-gorsud.ru' : Object.prototype.hasOwnProperty.call(MC_NAME, x.q) && hostKind(String(x.site || '')) === 'sudrf') && /^https:/.test(String(x.site)));
+  if (!all.length) return { ok: false, error: 'нет сайтов судов: *.sudrf.ru или mos-gorsud.ru' };
+  const items = all.slice(0, MC_MAX), till = Date.now() + (Number(process.env.MC_BUDGET_MS) || MC_BUDGET_MS), left = () => till - Date.now(), out = new Array(items.length);
+  const pause = Number(process.env.MC_PAUSE_MS) || 1200;
+  const get = async url => { for (let i = 0; ; i++) {
+    if (left() < 3000) throw Object.assign(new Error('не хватило времени'), { time: true });
+    const p = await fetchPageSmart(url, Math.min(MC_PAGE_MS, left()));
+    if (!courtBusy(p) && p.status !== 429) { if (p.status >= 400) throw new Error('сайт не отдал страницу (HTTP ' + p.status + ')'); return p; }
+    if (i >= 2) throw new Error('сайт суда временно не отвечает (перегружен) — повторите позже'); await sleep(Math.min(2000 + i * 2000, Math.max(0, left())));
+  } };
+  const one = async (it, i) => {
+    const name = nameOf(it), mos = it.q === 'mos', urlOf = (srv, page, vn) => (mos ? mosCasesUrl(name, from, page) : myCasesUrl(it.site, it.q, name, from, srv, page, vn));
+    const srv = mcInt(it.srv, 9), first = mcInt(it.page, MC_PAGES); let vn = /^[0-9A-Za-z]{4,12}$/.test(String(it.vn || '')) ? String(it.vn) : '', page = first, seen = 0;
+    const r = out[i] = { site: hostOf(it.site), q: it.q, name, srv, page: first, state: '', full: false, total: -1, rows: [], next: null, srvs: [], err: '', open: urlOf(srv, 1, '') };
+    try {
+      for (;;) {
+        const url = urlOf(srv, page, vn), p = await get(url), m = mos ? mosCasesPage(p.text, p.url || url, page) : myCasesPage(p.text, p.url || url);
+        // продолжение не распознано — прочитанное остаётся, но полным список не считается
+        if (m.state !== 'found') { if (page === first) { r.state = m.state; r.total = m.total; r.full = m.state === 'none' && page === 1; if (page > 1) r.err = 'страница ' + page + ' не распознана'; } else r.err = 'страница ' + page + ' не распознана'; r.srvs = [...new Set(r.srvs.concat(m.srvs))].filter(x => x !== String(srv)); break; }
+        r.state = 'found'; r.total = m.total; r.srvs = [...new Set(r.srvs.concat(m.srvs))].filter(x => x !== String(srv));
+        const was = r.rows.length; for (const x of m.rows) if (!r.rows.some(y => y.id === x.id)) r.rows.push(x);
+        seen += m.rows.length; if (m.bad) { r.err = 'строк не прочитано: ' + m.bad; }
+        // сверка со счётом сайта: номера записей идут подряд, последняя — последняя из насчитанных
+        if (m.total < 0 || !m.b || m.a !== (page - 1) * (m.size || 25) + 1 || m.b - m.a + 1 !== m.rows.length + m.bad) { r.err = r.err || 'счёт записей на странице не сошёлся'; if (!m.next) break; }
+        if (!m.next || m.b >= m.total) { r.full = !r.err && m.b === m.total; if (!r.full && !r.err) r.err = 'сайт показал не все записи'; break; }
+        if (m.next !== page + 1 || r.rows.length === was || page >= MC_PAGES) { r.err = r.err || 'страницы идут не подряд'; break; }
+        page = m.next; vn = m.vn || vn; r.next = { page, vn }; await sleep(pause);
+      }
+      if (r.full || r.err) r.next = null;
+    } catch (e) { const gap = r.err; if (gap) r.gap = gap; if (e && e.time) { r.next = { page, vn }; if (!r.state) r.state = 'error'; r.err = 'не хватило времени'; } else { if (!r.rows.length) r.state = 'error'; r.err = errText(e); r.next = r.rows.length ? { page, vn } : null; } }
+    if (r.state === 'captcha') r.err = 'сайт просит код с картинки'; else if (r.state === 'unknown') r.err = 'страница не распознана';
+    return seen;
+  };
+  // очередь по судам: разные суды — одновременно, картотеки одного — по одной
+  const hosts = new Map(); items.forEach((it, i) => { const h = hostOf(it.site).replace(/--/g, '.'); if (!hosts.has(h)) hosts.set(h, []); hosts.get(h).push([it, i]); });
+  const queue = [...hosts.values()];
+  await Promise.all(Array.from({ length: Math.min(MC_PARALLEL, queue.length) }, async () => { while (queue.length) { const l = queue.shift(); for (let k = 0; k < l.length; k++) { if (k) await sleep(pause); await one(l[k][0], l[k][1]); } } }));
+  return { ok: true, name, from, results: out, rest: all.length - items.length, ver: COLLECTOR_VER };
+}
+
 // ── основной сценарий ────────────────────────────────────────────────
 async function main() {
   let cfg;
@@ -2427,6 +2539,7 @@ export async function handler(event, context) {
       if (d.action === 'courtsearch') return fnResp(200, await courtSearch(d.body)); // v3.28
       // v3.36 (O-292): дело в апелляции и кассации по УИД
       if (d.action === 'uidsearch') return fnResp(200, await uidSearch(d.body));
+      if (d.action === 'mycases') return fnResp(200, await myCases(d.body)); // v3.47
       // v3.45 (O-380): материалы по УИД — что найдено и проверка одного дела сейчас
       if (d.action === 'matstate') return fnResp(200, { ok: true, items: await matState(await iamToken(context)), ver: COLLECTOR_VER });
       if (d.action === 'matcheck') return fnResp(200, await matCheck(d.body, context));
