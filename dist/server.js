@@ -10,6 +10,7 @@
 //  v173: события хранят crmNumber — точная привязка к делу CRM (коллектор v3.6)
 //  v179: запись базы быстрее — независимые операции с хранилищем идут одновременно (при небольшом таймауте функции 178
 //  не успевал: «сервер не ответил»); порядок, от которого зависит сохранность, прежний.
+//  v217: судебный акт — полным текстом (до 200 000 знаков) и файлом Word; коллектор 3.48
 //  v216: онлайн-запись — заявка не пропускается, перенос приёма, устаревший ответ; Почта — чужая история не приписывается
 //  v215: напоминания — повтор при сбое Telegram; список со старой базы не заменяет более новый
 //  v214: действие usage — сколько занято в хранилище (файлы документов, база и её копии, остальное), только суммы (O-452).
@@ -377,7 +378,7 @@ module.exports.handler = async function (event, context) {
     // v198: «готовность» учитывает файл настроек
     await cfgLoad();
     return reply({
-      ok: true, service: 'CRM Адвоката — личный сервер', module: 'lichny-server', ver: 216,
+      ok: true, service: 'CRM Адвоката — личный сервер', module: 'lichny-server', ver: 217,
       ready: readiness()
     });
   }
@@ -410,7 +411,7 @@ module.exports.handler = async function (event, context) {
     if (body.action === 'cfgput') return reply(await cfgPut(body));
     if (body.action === 'tgfind') return reply(await tgFind());
     if (body.action === 'tgtest') return reply(await tgTest());
-    if (body.action === 'ping')  return reply({ ok: true, ready: readiness(), ver: 216, org: true, aiNoLog: true, pochtaToken: true, cal: true, ask: true, askCats: true, casePage: true, casePageReg: true, casePageGen: true, casePageGuard: true, ical: true, cfg: true, cfgReset: true });
+    if (body.action === 'ping')  return reply({ ok: true, ready: readiness(), ver: 217, org: true, aiNoLog: true, pochtaToken: true, cal: true, ask: true, askCats: true, casePage: true, casePageReg: true, casePageGen: true, casePageGuard: true, ical: true, cfg: true, cfgReset: true });
     if (body.action === 'track') return reply(await trackBarcodes(body.barcodes || []));
     if (body.action === 'ics')   return reply(await publishIcs(body.ics));
     if (body.action === 'calcheck') return reply(await calCheck());
@@ -938,13 +939,15 @@ async function dbGet() {
 function eventsKey() { return 'events-' + storeId() + '.json'; }
 const EV_MAX = 5000, EV_MAX_AGE_DAYS = 400;
 // v193: proceedingId — id рассмотрения дела, с чьей ссылки собрано событие (коллектор 3.24+)
-const EV_FIELDS = ['externalId', 'title', 'date', 'eventType', 'courtNo', 'caseUid', 'judge', 'source', 'raw', 'crmNumber', 'court', 'proceedingId', 'actText']; // v173: crmNumber; v175: court — суд страницы (коллектор v3.11)
+const EV_FIELDS = ['externalId', 'title', 'date', 'eventType', 'courtNo', 'caseUid', 'judge', 'source', 'raw', 'crmNumber', 'court', 'proceedingId', 'actText', 'actFile']; // v217: actFile — файл акта (base64, до 400 КБ); v173: crmNumber; v175: court — суд страницы (коллектор v3.11)
 
 function evNormalize(e) { // только известные поля, строки, разумной длины
   if (!e || typeof e !== 'object') return null;
   const out = {};
   // v192: карточка суда (JSON в raw) — до 16 000 знаков: обрезанный JSON не применялся
-  for (const f of EV_FIELDS) { const v = e[f]; if (v !== undefined && v !== null) { const t = String(v); out[f] = t.slice(0, f === 'raw' ? (/^\s*\{/.test(t) ? 16000 : 4000) : f === 'actText' ? 30000 : 400); } } // v200: actText — текст акта (коллектор 3.28, Ш-18)
+  for (const f of EV_FIELDS) { const v = e[f]; if (v !== undefined && v !== null) { const t = String(v); out[f] = t.slice(0, f === 'raw' ? (/^\s*\{/.test(t) ? 16000 : 4000) : f === 'actText' ? EV_ACT_TEXT : f === 'actFile' ? EV_ACT_FILE + 1 : 400); } } // v200: actText — текст акта (коллектор 3.28, Ш-18)
+  // v217: обрезанный файл — не файл: такой не хранится
+  if (out.actFile !== undefined && (out.actFile.length > EV_ACT_FILE || !/^[A-Za-z0-9+/]+={0,2}$/.test(out.actFile))) delete out.actFile;
   if (!out.externalId || !out.date) return null;
   // v193: id рассмотрения — только вид id программы; чужое значение отбрасывается, событие принимается без него
   if (out.proceedingId !== undefined && !/^[A-Za-z0-9_-]{1,80}$/.test(out.proceedingId)) delete out.proceedingId;
@@ -955,9 +958,10 @@ function evNormalize(e) { // только известные поля, стро�
 const evId = e => (e.source || '') + '|' + e.externalId;
 // v193: id рассмотрения входит в сравнение — повтор события с добавленным id обновляет запись
 // v201 (Д-07): текст акта — часть отпечатка: событие, лежавшее без текста, обновляется, когда текст пришёл
-const evSig = e => [e.title, e.date, e.eventType, e.courtNo, e.caseUid, e.judge, e.raw, e.proceedingId, e.actText].map(x => x || '').join('\u0001');
+const evSig = e => [e.title, e.date, e.eventType, e.courtNo, e.caseUid, e.judge, e.raw, e.proceedingId, e.actText, e.actFile].map(x => x || '').join('\u0001');
 // v201 (Д-48): тексты актов хранятся только у EV_ACT_KEEP последних событий (≈60 КБ на текст; ответ функции — до 3 МБ); у прочих — actCut
-const EV_ACT_KEEP = 40;
+const EV_ACT_KEEP = 40, EV_ACT_TEXT = 200000, EV_ACT_FILE = 600000, EV_ACT_BYTES = 1500000;
+const evActSize = e => Buffer.byteLength(e.actText || '', 'utf8') + String(e.actFile || '').length;
 
 async function eventsLoad() {
   if (!process.env.BUCKET || !process.env.S3_KEY_ID || !process.env.S3_SECRET) {
@@ -995,7 +999,9 @@ function eventsMerge(existing, incoming, mode) { // чистая функция 
     // v201 (Д-07): доставка без текста не стирает сохранённый текст; текст, снятый по объёму (actCut), не возвращается
     const prev = list[i];
     if (!e.actText && prev.actText) e.actText = prev.actText;
-    if (prev.actCut && e.actText && !prev.actText) { delete e.actText; e.actCut = 1; }
+    if (!e.actFile && prev.actFile) e.actFile = prev.actFile;
+    // v217: событие acttext коллектор присылает второй раз, только когда суд изменил акт, — новый текст принимается
+    if (prev.actCut && e.eventType !== 'acttext' && e.actText && !prev.actText) { delete e.actText; e.actCut = 1; }
     if (evSig(prev) !== evSig(e)) { list[i] = e; moved.add(k); updated++; }
   }
   // v201 (Д-48): обновлённые — в конец списка: выдача идёт с конца, обновление старого события не теряется за пределом ответа
@@ -1003,8 +1009,8 @@ function eventsMerge(existing, incoming, mode) { // чистая функция 
   const cutoff = new Date(Date.now() - EV_MAX_AGE_DAYS * 864e5).toISOString().slice(0, 10);
   let kept = order.filter(e => (e.date || '') >= cutoff);
   if (kept.length > EV_MAX) kept = kept.sort((a, b) => (a.date || '').localeCompare(b.date || '')).slice(-EV_MAX);
-  let acts = 0;
-  for (let j = kept.length - 1; j >= 0; j--) if (kept[j].actText && ++acts > EV_ACT_KEEP) { kept[j] = Object.assign({}, kept[j], { actCut: 1 }); delete kept[j].actText; }
+  let acts = 0, bytes = 0;
+  for (let j = kept.length - 1; j >= 0; j--) if (kept[j].actText || kept[j].actFile) { bytes += evActSize(kept[j]); if (++acts > EV_ACT_KEEP || bytes > EV_ACT_BYTES) { kept[j] = Object.assign({}, kept[j], { actCut: 1 }); delete kept[j].actText; delete kept[j].actFile; } }
   return { events: kept, added, updated, skipped };
 }
 // v184: объединение и запись событий — под своим замком; занято — повтор через случайную паузу, не дольше EV_LOCK_WAIT
