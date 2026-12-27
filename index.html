@@ -10,8 +10,8 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Санегор">
 <link rel="manifest" id="manifest-placeholder">
-<meta name="build" content="27.12.2026 02:47 · 7a16b365">
-<meta name="build-no" content="512">
+<meta name="build" content="27.12.2026 04:04 · e5991923">
+<meta name="build-no" content="513">
 <meta name="theme-color" content="#172c48">
 <title>Санегор</title>
 <style>
@@ -7457,25 +7457,33 @@ async function srvRemindBuild(nowTs) {
   return out.sort(byDate).slice(0, 300).concat(overdue.sort((a, b) => byDate(b, a)).slice(0, SRV_REMIND_OVERDUE_MAX).sort(byDate));
 }
 let SRV_REMIND_Q = Promise.resolve();
-function srvRemindSend(items) { const r = SRV_REMIND_Q.then(() => srvRemindSendOne(items)); SRV_REMIND_Q = r.catch(e => logErr('remind:queue', e)); return r; }
-async function srvRemindSendOne(items) {
+function srvRemindSend(items, opt) { const r = SRV_REMIND_Q.then(() => srvRemindSendOne(items, opt)); SRV_REMIND_Q = r.catch(e => logErr('remind:queue', e)); return r; }
+async function srvRemindSendOne(items, opt) {
   if (!(SRV.url && SRV.secret)) return { ok: false, error: 'сначала подключите личный сервер («Синхронизация», шаг 1)' };
   NEXT_REMIND.on = true;
-  try { const j = await srvCall('remindput', { items }); return j && j.ok ? j : { ok: false, error: j && j.error === 'unknown_action' ? 'сервер старой версии — напоминания есть с версии 177, обновите сервер' : nextSrvError(j) }; }
+  try { const j = await srvCall('remindput', Object.assign({ items }, opt || {})); return j && j.ok ? j : { ok: false, error: j && j.error === 'unknown_action' ? 'сервер старой версии — напоминания есть с версии 177, обновите сервер' : nextSrvError(j) }; }
   catch (e) { logErr('remind:send', e); return { ok: false, error: String((e && e.message) || e).slice(0, 120) }; }
   finally { NEXT_REMIND.on = false; }
 }
-async function srvRemindSync(silent) {
+const SRV_REMIND_STAMP = 'crm_srv_remind_stamp';
+async function srvRemindStamp() {
+  let t = Number(localStorage.getItem(SRV_REMIND_STAMP) || 0); if (typeof getAllRaw !== 'function') return t;
+  for (const s of ['cases', 'hearings', 'tasks', 'meetings', 'poa']) for (const x of await getAllRaw(s)) { const u = Number(x && x._upd) || 0; if (u > t && u <= Date.now()) t = u; }
+  return t;
+}
+const srvRemindLive = () => typeof nextAutoOn === 'function' && nextAutoOn() && typeof NEXT_AUTO === 'object' && !!NEXT_AUTO.fresh;
+async function srvRemindSync(silent, auto) {
   if (!srvRemindOn()) return null;
-  let items = null, j; try { items = await srvRemindBuild(); } catch (e) { logErr('remind:build', e); }
+  let items = null, stamp = 0, j; try { stamp = await srvRemindStamp(); items = await srvRemindBuild(); } catch (e) { logErr('remind:build', e); }
   if (!srvRemindOn()) return null;
-  j = items ? await srvRemindSend(items) : { ok: false, error: 'записи на этом устройстве не прочитались — на сервере остался прежний список' };
+  j = items ? await srvRemindSend(items, { stamp, auto: !!auto, live: srvRemindLive() }) : { ok: false, error: 'записи на этом устройстве не прочитались — на сервере остался прежний список' };
   if (!j.ok) { localStorage.setItem('crm_next_remind_err', JSON.stringify({ at: Date.now(), msg: j.error })); if (!silent) toast('Напоминания не переданы: ' + j.error, true); return j; }
+  if (!j.stale) localStorage.setItem(SRV_REMIND_STAMP, String(stamp));
   localStorage.setItem('crm_srv_remind_at', String(Date.now())); localStorage.setItem('crm_next_remind_n', String(j.n || 0)); localStorage.setItem('crm_next_remind_tg', j.telegram ? '1' : '0'); localStorage.removeItem('crm_next_remind_err');
   if (!silent) toast(`На сервер передано напоминаний: ${j.n}${j.telegram ? '' : ' · у сервера не заданы бот и чат Telegram (шаг 2 листа)'}`);
   return j;
 }
-function srvRemindTouch() { if (!srvRemindOn() || !(SRV.url && SRV.secret)) return; clearTimeout(SRV_REMIND_TIMER); SRV_REMIND_TIMER = setTimeout(() => srvRemindSync(true).catch(e => logErr('remind:touch', e)), 8000); }
+function srvRemindTouch() { if (!srvRemindOn() || !(SRV.url && SRV.secret)) return; clearTimeout(SRV_REMIND_TIMER); SRV_REMIND_TIMER = setTimeout(() => srvRemindSync(true, true).catch(e => logErr('remind:touch', e)), 8000); }
 { const srvdbTouchAuto = srvdbTouch; srvdbTouch = function () { srvdbTouchAuto(); srvRemindTouch(); }; }
 function srvRemindStart() {
   srvRemindTouch();
@@ -7971,7 +7979,7 @@ function devcalEvents(items, tz) {
     return { uid, h: devcalSig(v), v };
   }).filter(Boolean);
 }
-function devcalPlan(map, ids, marked, events, fromMs) {
+function devcalPlan(map, ids, marked, events, fromMs, known) {
   map = map || {};
   const have = new Set((ids || []).map(String)), byMark = {}, want = new Set();
   (marked || []).forEach(x => { if (x && x.uid != null) (byMark[x.uid] = byMark[x.uid] || []).push(String(x.id)); });
@@ -7990,7 +7998,14 @@ function devcalPlan(map, ids, marked, events, fromMs) {
     if (!have.has(String(m.id)) || Number(m.s) < fromMs) forget.push({ op: 'forget', uid });
     else del.push({ op: 'del', uid, id: Number(m.id) });
   });
+  if (known) Object.keys(byMark).forEach(uid => { if (!want.has(uid) && known.has(uid)) byMark[uid].filter(id => !(map[uid] && String(map[uid].id) === id)).forEach(id => del.push({ op: 'delm', uid, id: Number(id) })); });
   return del.concat(forget, upd, ins);
+}
+function devcalKnown(raw, from) {
+  const out = new Set(), add = (uid, date) => { if (!date || String(date) >= from) out.add(devcalUid(uid + '@crm-advocate')); };
+  for (const s of ['hearings', 'tasks', 'meetings']) (raw[s] || []).forEach(x => { if (x && x.id) add(String(x.id), s === 'tasks' ? x.due : x.date); });
+  (raw.cases || []).forEach(c => { if (!c || !c.id) return; (c.deadlines || []).forEach(d => { if (d && d.id) add('dl-' + c.id + '-' + d.id, d.date); }); Object.keys(c._delDl || {}).forEach(id => add('dl-' + c.id + '-' + id, '')); });
+  return out;
 }
 function devcalClearPlan(map, ids, marked, all) {
   const ops = devcalPlan(map, ids, [], [], 0), seen = new Set(ops.filter(o => o.op === 'del').map(o => String(o.id)));
@@ -8024,13 +8039,13 @@ async function devcalSync(force, nowTs) {
     let perm = false; try { perm = !!AndroidApp.calPermitted(); } catch (e) { logErr('devcal:perm', e); }
     if (!perm) return devcalFail('нет разрешения на календарь — нажмите «Разрешить доступ к календарю»');
     const tz = typeof tzId === 'function' ? tzId() : 'Europe/Moscow', w = devcalWindow(nowTs || Date.now(), tz);
-    const read = typeof getAllRaw === 'function' ? async s => (await getAllRaw(s)).filter(x => x && !x._deleted) : getAll;
+    const raw = {}, read = typeof getAllRaw === 'function' ? async s => (raw[s] = await getAllRaw(s)).filter(x => x && !x._deleted) : getAll;
     const data = {}; for (const st of ['cases', 'hearings', 'tasks', 'meetings']) data[st] = await read(st);
     if (typeof hearingsAt === 'function') data.hearings = hearingsAt(data.hearings, data.cases); // O-10: next/courttz.js
     const events = devcalEvents(calFeedModel(data, w.today, typeof calFeedAnon === 'function' && calFeedAnon(), { from: w.from }), tz);
     const st = await devcalCall(id => AndroidApp.calState(id, String(cal.id)), 60000);
     if (!st || !st.ok) return devcalFail(devcalWhy(st));
-    const ops = devcalPlan(st.map, st.ids, st.marked, events, w.fromMs);
+    const ops = devcalPlan(st.map, st.ids, st.marked, events, w.fromMs, typeof srvRemindLive === 'function' && srvRemindLive() ? devcalKnown(raw, w.from) : null);
     const r = ops.length ? await devcalApplyOps(cal.id, ops) : { added: 0, updated: 0, deleted: 0, errors: 0 };
     if (r.fail) return devcalFail(r.fail);
     const res = { at: Date.now(), n: events.length, added: r.added, updated: r.updated, deleted: r.deleted, errors: r.errors };
@@ -8267,12 +8282,12 @@ function devrAlarmsFit(list, max) {
 }
 async function devrAlarmsBuild(nowTs, opt) {
   const read = typeof getAllRaw === 'function' ? async s => (await getAllRaw(s)).filter(x => x && !x._deleted) : getAll;
-  const now = nowTs || Date.now(), horizon = now + 30 * 864e5, out = [], past = [], lead = devrLead(), plan = (opt && opt.plan) || {}, seen = {};
+  const now = nowTs || Date.now(), horizon = now + 30 * 864e5, out = [], past = [], lead = devrLead(), plan = (opt && opt.plan) || {}, dlSet = 's' + lead.d.join(), dlWas = plan._dl === dlSet, seen = { _dl: dlSet };
   const push = (id, ts, title, text) => { if (ts === null || ts > horizon) return; if (ts <= now) { if (now - ts < DEVR_PAST_MS) past.push({ id, at: ts, title, text }); return; } out.push({ id, at: ts, title, text }); };
-  const late = (key, date, time, ev, title, text) => {
+  const late = (key, date, time, ev, title, text, mute) => {
     if (ev === null || ev <= now || ev > horizon) return; const sig = date + '|' + (time || ''), was = String(plan[key] || '').split('@');
     if (out.some(x => x.id === key || x.id.startsWith(key + ':'))) { seen[key] = sig; return; }
-    const at = was[0] === sig ? Number(was[1]) || 0 : opt && opt.first ? 0 : now + 15000; seen[key] = at ? sig + '@' + at : sig; if (at) push(key + ':now', at, title(at), text);
+    const at = was[0] === sig ? Number(was[1]) || 0 : (opt && opt.first) || mute ? 0 : now + 15000; seen[key] = at ? sig + '@' + at : sig; if (at) push(key + ':now', at, title(at), text);
   };
   const cases = await read('cases'), byNum = {}, byId = {}; cases.forEach(c => { if (c && c.id) byId[c.id] = c; if (c && c.number) byNum[c.number] = c; });
   const hsAll = await read('hearings');
@@ -8280,8 +8295,11 @@ async function devrAlarmsBuild(nowTs, opt) {
     devrHearLeads(h, lead).forEach(m => push('h:' + h.id + ':' + m, devrAt(h.date, h.time, m), m >= 1440 || !/^\d{1,2}:\d{2}/.test(h.time || '') ? `Заседание ${m > 60 ? 'завтра' : 'сегодня'}${devrHearWhen(h)}` : `Заседание через ${devrLeadText(m)}${h.time ? ' (' + h.time + ')' : ''}`, text));
     const timed = /^\d{1,2}:\d{2}/.test(h.time || ''), ev = devrAt(h.date, timed ? h.time : '23:59', 0);
     if (devrHearLeads(h, lead).length) late('h:' + h.id, h.date, h.time, ev, at => (timed ? `Заседание через ${devrLeftText(ev - at)} (${h.time})` : 'Заседание сегодня' + devrHearWhen(h)), text); });
+  const dlDays = (dl, at) => Math.round((Date.parse(dl.date) - Date.parse(localISO(typeof tzNow === 'function' ? tzNow(at) : new Date(at)))) / 864e5);
   cases.filter(c => c && !c.archived && c.status !== 'Завершено').forEach(c => (c.deadlines || []).forEach(dl => { if (!dl || dl.done || !dl.date || (typeof dlStopped === 'function' && dlStopped(c, dl))) return;
-    lead.d.forEach(m => push('d:' + c.id + ':' + dl.date + ':' + String(dl.id || dl.title || '').slice(0, 40) + ':' + m, devrAt(dl.date, '09:00', m), devrDlTitle(dl, m > 0 ? devrLeadText(m) : ''), [c.number, c.client, typeof dlGoneText === 'function' ? dlGoneText(dl) : ''].filter(Boolean).join(' · '))); }));
+    const dt = [c.number, c.client, typeof dlGoneText === 'function' ? dlGoneText(dl) : ''].filter(Boolean).join(' · ');
+    lead.d.forEach(m => push('d:' + c.id + ':' + dl.date + ':' + String(dl.id || dl.title || '').slice(0, 40) + ':' + m, devrAt(dl.date, '09:00', m), devrDlTitle(dl, m > 0 ? devrLeadText(m) : ''), dt));
+    if (lead.d.length) late('d:' + c.id + ':' + dl.date + ':' + String(dl.id || dl.title || '').slice(0, 40), dl.date, '', devrAt(dl.date, '23:59', 0), at => { const d = dlDays(dl, at); return devrDlTitle(dl, d > 0 ? devrLeadText(d * 1440) : ''); }, dt, !dlWas || dlDays(dl, now) > 1); }));
   (await read('tasks')).forEach(x => { if (!x || x.done || !x.due) return; push('t:' + x.id, devrAt(x.due, x.time || '09:00', 0), 'Задача: ' + (x.title || 'без названия'), [x.caseNum, x.note].filter(Boolean).join(' · ')); });
   (await read('meetings')).forEach(mt => { if (!devrMeetingLive(mt)) return; push('m:' + mt.id, devrAt(mt.date, mt.time, 120), 'Встреча через 2 ч' + (mt.time ? ' (' + mt.time + ')' : ''), [mt.with, mt.place].filter(Boolean).join(' · '));
     const ev = devrAt(mt.date, mt.time, 0); if (mt.time) late('m:' + mt.id, mt.date, mt.time, ev, at => 'Встреча через ' + devrLeftText(ev - at) + ' (' + mt.time + ')', [mt.with, mt.place].filter(Boolean).join(' · ')); });
@@ -8322,7 +8340,7 @@ async function devrAlarmsSend(silent) {
   return n;
 }
 let DEVR_ALARM_T = 0;
-const DEVR_STORES = ['hearings', 'cases', 'tasks', 'meetings'];
+const DEVR_STORES = ['hearings', 'cases', 'tasks', 'meetings', 'refs'];
 function devrAlarmSoon() { if (!devrAlarms()) return; clearTimeout(DEVR_ALARM_T); DEVR_ALARM_T = setTimeout(() => { devrAlarmsSync(true).catch(e => logErr('devremind:alarms', e)); }, 6000); }
 if (typeof put === 'function') {
   const devrPutBase = put;
@@ -8421,6 +8439,7 @@ function openDevRemindSheetDesk(mode, msg) {
 
 // ▼▼▼ sync/widget.js
 const WIDGET_DAYS = 14, WIDGET_MAX = 300, WIDGET_STORES = ['hearings', 'cases', 'tasks', 'meetings'];
+const widgetOf = s => s === 'refs' || WIDGET_STORES.includes(s);
 const widgetApp = () => typeof AndroidApp !== 'undefined' && !!AndroidApp && typeof AndroidApp.widgetFeed === 'function' && typeof AndroidApp.widgetCount === 'function';
 function widgetCount() { if (!widgetApp()) return 0; try { return Number(AndroidApp.widgetCount()) || 0; } catch (e) { logErr('widget:count', e); return 0; } }
 function widgetStateText() { return !widgetApp() ? 'нужно приложение 1.36 или новее' : widgetCount() ? 'стоит на рабочем столе' : 'не добавлен'; }
@@ -8435,12 +8454,13 @@ function widgetModel(d, now) {
 }
 async function widgetSync() {
   if ((typeof drillOn === 'function' && drillOn()) || !widgetCount()) return false;
-  try { const d = {}; for (const st of WIDGET_STORES) d[st] = await getAll(st); if (typeof hearingsAt === 'function') d.hearings = hearingsAt(d.hearings, d.cases); AndroidApp.widgetFeed(JSON.stringify(widgetModel(d, new Date()))); return true; } catch (e) { logErr('widget:sync', e); return false; }
+  const read = typeof getAllRaw === 'function' ? async s => (await getAllRaw(s)).filter(x => x && !x._deleted) : getAll;
+  try { const d = {}; for (const st of WIDGET_STORES) d[st] = await read(st); if (typeof hearingsAt === 'function') d.hearings = hearingsAt(d.hearings, d.cases); AndroidApp.widgetFeed(JSON.stringify(widgetModel(d, typeof tzNow === 'function' ? tzNow() : new Date()))); return true; } catch (e) { logErr('widget:sync', e); return false; }
 }
 let WIDGET_T = 0;
 function widgetSoon() { if (!widgetApp()) return; clearTimeout(WIDGET_T); WIDGET_T = setTimeout(() => { widgetSync(); }, 3000); }
-if (typeof put === 'function') { const base = put; put = async function (store) { const r = await base.apply(this, arguments); if (WIDGET_STORES.includes(store)) widgetSoon(); return r; }; }
-if (typeof putRaw === 'function') { const base = putRaw; putRaw = async function (store) { const r = await base.apply(this, arguments); if (WIDGET_STORES.includes(store)) widgetSoon(); return r; }; }
+if (typeof put === 'function') { const base = put; put = async function (store) { const r = await base.apply(this, arguments); if (widgetOf(store)) widgetSoon(); return r; }; }
+if (typeof putRaw === 'function') { const base = putRaw; putRaw = async function (store) { const r = await base.apply(this, arguments); if (widgetOf(store)) widgetSoon(); return r; }; }
 if (typeof putMany === 'function') { const base = putMany; putMany = async function (list) { const r = await base.apply(this, arguments); if ((list || []).some(x => x && WIDGET_STORES.includes(x[0]))) widgetSoon(); return r; }; }
 if (typeof del === 'function') { const base = del; del = async function (store) { const r = await base.apply(this, arguments); if (WIDGET_STORES.includes(store)) widgetSoon(); return r; }; }
 function widgetStart() { if (!widgetApp()) return; widgetSoon(); document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') widgetSoon(); }); }
@@ -34777,15 +34797,15 @@ ${typeof helpFig === 'function' ? helpFig('matwatch') : ''}<br><b>До како�
 <p><b>На устройстве</b> — Настройки → «Напоминания на устройстве» → «Включить». Уведомления о заседаниях (за сутки и за 2 часа; время заседания не записано — только за сутки, со словами «время не указано»), сроках (за 7, 3, 1 день и в день срока), задачах и встречах приходят, пока программа открыта или свёрнута. В приложении для Android включать ничего не нужно: напоминания ставятся будильниками телефона и приходят, даже когда программа закрыта; в листе — когда они переданы последний раз и кнопка «Передать напоминания сейчас». На iPhone уведомления работают у программы, добавленной на экран «Домой».</p>
 <p id="help-devr-hide"><b>Скрывать подробности</b> (с версии 434). Уведомление видно и на заблокированном экране. Отметьте «Скрывать подробности» в том же листе — останется только, что и когда: «Заседание завтра в 10:20 — подробности в программе», без номера дела, доверителя, суда и названия срока. Настройка общая для ваших устройств. У Telegram — своя отметка, а в виджете на рабочем столе имена видны всегда.</p>
 <p><b>В приложении для компьютера</b> (версия 1.4 и новее) включать ничего не нужно: программа передаёт приложению напоминания на 30 дней вперёд, и оно показывает их уведомлениями Windows, пока запущено, — в том числе со свёрнутым окном. Отметка «Работать в фоне» в том же листе: при закрытии окна приложение остаётся значком у часов и продолжает напоминать (открыть окно — нажать на значок, выйти — правой кнопкой по значку → «Выйти»). Пока компьютер выключен или приложение не запущено, напоминания не приходят; с приложения 1.4.11 о пропущенных после включения говорит одна сводка.</p>
-<p id="help-devr-late"><b>Заседание назначили на сегодня</b> (с версии 453). Заседание или встреча записаны либо перенесены, когда обычное время напоминания уже прошло, — приложение для Android или компьютера напомнит сразу, один раз. Если в настройках телефона уведомления «Санегора» запрещены, на «Сегодня» появится «Напоминания не придут» с кнопкой «Разрешить уведомления» (приложение для Android 1.38 и новее).</p>
+<p id="help-devr-late"><b>Заседание назначили на сегодня</b> (с версии 453). Заседание или встреча записаны либо перенесены, когда обычное время напоминания уже прошло, — приложение для Android или компьютера напомнит сразу, один раз. С версии 513 так же — срок, который вы перенесли на сегодня или вернули в работу после 9:00. Если в настройках телефона уведомления «Санегора» запрещены, на «Сегодня» появится «Напоминания не придут» с кнопкой «Разрешить уведомления» (приложение для Android 1.38 и новее).</p>
 <h3>В Telegram — приходят, даже если программа не открывалась</h3>
 <p>Ваш сервер раз в день (08:05 по Москве) присылает в Telegram сроки, заседания и задачи на сегодня и завтра, с сервера 189 — и число просроченных задач. На сервер уходит список без имён доверителей — только номера дел, суды, даты; задача приходит как «Задача по делу …», срок — как «Срок по делу …». Полные названия задач и сроков, имена в уведомлении о записи на приём — по отметке «Полные названия задач и сроков, имена в Telegram» в том же листе (Telegram — зарубежный сервис).</p>
 <ol><li>Создайте бота: в Telegram откройте <a class="ext-link" href="https://t.me/BotFather" target="_blank" rel="noopener noreferrer">@BotFather</a> (с синей галочкой) → «Start» → команда <b>/newbot</b> → имя (любое) → имя пользователя (латиницей, заканчивается на bot). BotFather пришлёт <b>токен</b> вида 123456:ABC… — скопируйте его. Токен — секрет, никому не показывайте.</li>
 <li>Откройте своего бота по ссылке от BotFather и нажмите «Start» (или напишите ему любое слово) — иначе бот не сможет вам писать.</li>
 <li>В программе: Настройки → «Напоминания в Telegram» → шаг 2 — вставьте токен → <b>«Сохранить токен на сервере»</b>. Программа сама спросит Telegram, кто писал боту, и покажет чаты — нажмите свой; придёт пробное сообщение. Токен уходит только на ваш сервер (сервер 198 и новее) и хранится там в файле, зашифрованном ключом, которого нет в самом хранилище (с сервера 199); в программе его нет. Если файл на сервере перестал читаться (сменили ключ хранилища функции или он повреждён), строка в шаге 2 скажет об этом и предложит «Сбросить настройки на сервере»: прежний файл сохранится копией (с сервера 202 — копия каждой версии, которую заменил сброс, даже если файл в этот момент менялся с другого устройства), токен и чат нужно будет записать заново. Таймер 08:05 по Москве создаёт мастер «Свой сервер в Яндекс Облаке». Сервер старше 198 — «Вручную, через консоль Облака» в том же листе: номер чата — по адресу https://api.telegram.org/bot&lt;ТОКЕН&gt;/getUpdates, переменные <b>TG_TOKEN</b> и <b>TG_CHAT</b> функции crm-bridge, таймер — «Триггеры» функции.</li>
-<li>В программе: Настройки → «Напоминания в Telegram» → включите → «Передать сейчас»: в строке вверху должно быть «Включено · передано N … · Telegram у сервера настроен». Дальше список обновляется сам после каждой правки.</li></ol>
+<li>В программе: Настройки → «Напоминания в Telegram» → включите → «Передать сейчас»: в строке вверху должно быть «Включено · передано N … · Telegram у сервера настроен». Дальше список обновляется сам после каждой правки. С сервера 215 устройство со старой базой сам список, переданный устройством с включённым автообменом, не заменит; кнопка «Передать сейчас» передаёт всегда.</li></ol>
 ${typeof helpFig === 'function' ? helpFig('tgbot') : ''}
-<p>Если пишет «не заданы бот и чат» — повторите шаг 3. Если бот молчит в назначенное время — проверьте, что нажали «Start» у бота и что таймер есть: мастер сервера создаёт его сам, вручную — «Триггеры» функции crm-bridge. С сервера 201 вызов таймера принимается только с 07:30 до 10:00 по Москве (защита от чужого вызова функции): если ваш таймер стоит на другое время, задайте функции переменную TIMER_WINDOW, например 18:00-19:00, или переменную TIMER_KEY и то же значение в поле «Payload» таймера.</p>
+<p>Telegram временно не ответил — сервер 215 повторит до трёх раз, а остаток пришлёт, когда вы в этот день откроете программу. Если пишет «не заданы бот и чат» — повторите шаг 3. Если бот молчит в назначенное время — проверьте, что нажали «Start» у бота и что таймер есть: мастер сервера создаёт его сам, вручную — «Триггеры» функции crm-bridge. С сервера 201 вызов таймера принимается только с 07:30 до 10:00 по Москве (защита от чужого вызова функции): если ваш таймер стоит на другое время, задайте функции переменную TIMER_WINDOW, например 18:00-19:00, или переменную TIMER_KEY и то же значение в поле «Payload» таймера.</p>
 <h3>Экран «Календарь»</h3>
 <p>В таблице дел на компьютере предмет, ближайший срок и следующее действие занимают не больше двух строк и не переносятся по слогам; если текст длиннее — в конце многоточие, а весь текст виден в подсказке при наведении.</p>
 <p>Виды «Месяц», «Неделя» и «Список». В «Месяце» (с версии 410) названия записей видны в самих клетках: у заседания — доверитель (у организации — название без «ООО», «АО» и кавычек), на компьютере ещё и время; у задачи и срока — название. Цвет — вид записи: синий — заседание, зелёный — встреча, коричневый — задача, красный — срок; просроченный срок залит красным. Контрольная дата, то есть день, с которого действие возможно, подписана «Можно». Если всё не поместилось, рядом с числом стоит «+3» — сколько записей ещё. Мелкая цифра у понедельника — номер недели. Отменённое заседание в клетке зачёркнуто, проведённое — бледнее предстоящих. Выполненные задачи и сроки остаются в календаре зачёркнутыми, с отметкой «Выполнено»; в числе событий над сеткой их нет. Нажатие открывает саму задачу или срок; у срока там же — «Вернуть в работу». Сроки завершённых и архивных дел и сроки, которые программа сняла сама, в календаре не показываются. «Неделя» из «Месяца» открывается на неделе выбранного дня. Бледные дни по краям сетки — соседний месяц: нажатие открывает его на этом дне. Нажмите день — откроются все его записи целиком: на телефоне прямо под этой неделей (повторное нажатие или крестик закрывает), на компьютере — справа. Сначала заседания и встречи по времени, затем сроки, задачи и дни рождения, в конце — выполненное и отменённое. У записи видны доверитель, номер дела, суд и зал; портфель открывает дело; «+» добавляет заседание, задачу или встречу сразу на этот день.</p>
@@ -41074,14 +41094,14 @@ async function orgClean(ctx, ring) {
   return true;
 }
 function orgConflictOk(ring, me, c, where) { return !!c && typeof c.set === 'string' && !!c.set && where(c.store, String(c.id)) === c.set && orgHas(ring.sets, c.set) && orgMayWrite(ring, c.set, me.id); }
-const ORG_LS_KEEP = new Set(['crm_ya_token', 'crm_ya_client', 'crm_srv_url', 'crm_srv_secret', 'crm_srv_url_s2', 'crm_srv_secret_s2', 'crm_srvdb_on', 'crm_srv_ver', 'crm_srv_remind', 'crm_srv_remind_full', 'crm_dadata_token', 'crm_checko_key', 'crm_tg_token', 'crm_tg_chat', 'crm_tg_digest',
+const ORG_LS_KEEP = new Set(['crm_ya_token', 'crm_ya_client', 'crm_srv_url', 'crm_srv_secret', 'crm_srv_url_s2', 'crm_srv_secret_s2', 'crm_srvdb_on', 'crm_srv_ver', 'crm_srv_remind', 'crm_srv_remind_full', 'crm_srv_remind_stamp', 'crm_dadata_token', 'crm_checko_key', 'crm_tg_token', 'crm_tg_chat', 'crm_tg_digest',
   'crm_sync_pass', 'crm_fsync_pass', 'crm_monitor_url', 'crm_monitor_token', 'crm_collector_url', 'crm_collector_secret', 'crm_mon_auto', 'crm_mon_watch', 'crm_ai_key', 'crm_ai_endpoint', 'crm_ai_model', 'crm_ai_zdr', 'crm_enc_v3',
   'crm_license', 'crm_lic_server', 'crm_lic_block', 'crm_lic_checked_at', 'crm_lic_ok', 'crm_lic_limit', 'crm_lic_detached', 'crm_eula', 'crm_clock_max', 'crm_scan_app',
   'crm_lock_on', 'crm_lock_hash', 'crm_lock_salt', 'crm_lock_len', 'crm_lock_iter', 'crm_lock_bio', 'crm_lock_bio_id', 'crm_lock_fails', 'crm_lock_blocked', 'crm_lock_log', 'crm_sec_pin', 'crm_sec_pin_salt', 'crm_sec_pin_stale', 'crm_autolock_min', 'crm_secrets_upd', 'crm_secret_stamps',
   'crm_device_id', 'crm_device_name', 'crm_devreg', 'crm_lost_devices', 'crm_next_staff_me', 'crm_storage_persisted',
   'crm_theme', 'crm_theme_day', 'crm_theme_night', 'crm_theme_accent', 'crm_theme_boot', 'crm_court', 'crm_fontfam', 'crm_fontsize', 'crm_icons', 'crm_tz', 'crm_nav_dev', 'crm_next_nav', 'crm_next_navlook', 'crm_next_card_layout', 'crm_next_card_layout_own', 'crm_next_cal_list', 'crm_next_blocks', 'crm_next_cal_hide', 'crm_next_calext', 'crm_next_nav_w', 'crm_next_side_w', 'crm_next_side_full', 'crm_next_today_layout', 'crm_calview',
   'crm_settings_upd', 'crm_settings_stamps', 'crm_settings_seen', 'crm_last_write_stamp', 'crm_purged', 'crm_purged_late', 'crm_next_migrated', 'crm_mig_roles', 'crm_mig_kinds', 'crm_proc_mig_at', 'crm_refs_blank', 'crm_seen_ver', 'crm_first_done', 'crm_first_steps_hidden', 'crm_next_old_off',
-  'crm_prices', 'crm_checklists', 'crm_lawyer_profile', 'crm_pay_method', 'crm_docroot', 'crm_docpat', 'crm_holidays_ru', 'crm_next_prodcal', 'crm_next_prodcal_at', 'crm_notif', 'crm_notif_lead', 'crm_book', 'crm_ask', 'crm_ics_feed', 'crm_ics_anon', 'crm_ics_emoji', 'crm_ics_past',
+  'crm_prices', 'crm_checklists', 'crm_lawyer_profile', 'crm_pay_method', 'crm_docroot', 'crm_docpat', 'crm_holidays_ru', 'crm_next_prodcal', 'crm_next_prodcal_at', 'crm_notif', 'crm_notif_lead', 'crm_notif_hide', 'crm_book', 'crm_ask', 'crm_ics_feed', 'crm_ics_anon', 'crm_ics_emoji', 'crm_ics_past',
   'crm_devcal_on', 'crm_devcal_cal', 'crm_calimp_src', 'crm_calimp_url', 'crm_calimp_usid', 'crm_calimp_auto', 'crm_calimp_opt', 'crm_calext_urls', 'crm_inbox', 'crm_inbox_del',
   'crm_order_blanks', 'crm_pay_to', 'crm_env_from', 'crm_taxcal', 'crm_practice', 'crm_next_yc_bucket', 'crm_next_phone', 'crm_stale_days', 'crm_mon_pull_auto', 'crm_next_mail_auto', 'crm_next_autotitle_off', 'crm_egr_auto', 'crm_snap_on', 'crm_next_auto',
   'crm_next_cases_cols', 'crm_cases_view', 'crm_cases_sort', 'crm_clientsview', 'crm_mailview', 'crm_finview', 'crm_leadsview', 'crm_tasksview', 'crm_monview', 'crm_ios_home_hide', 'crm_voice_ok']);
@@ -41104,6 +41124,11 @@ async function orgWipeDerived(full, env, opt) {
   try { e.ss.clear(); } catch (x) { ok = false; }
   try { if (!await e.kvClean(full ? k => orgKvKeep(k) && !String(k).startsWith('org:stage') : orgKvKeep)) ok = false; } catch (x) { ok = false; }
   for (const n of ORG_WIPE_DBS) { try { if (await e.dbDelete(n) !== 'ok') ok = false; } catch (x) { ok = false; } }
+  if (!env) {
+    const run = async f => { try { if (f) await f(); } catch (x) { logErr('org:phone', x); } };
+    await Promise.race([Promise.all([run(typeof devrAlarmsSync === 'function' && devrAlarms() && (() => devrAlarmsSync(true))), run(typeof widgetSync === 'function' && widgetSync)]), new Promise(r => setTimeout(r, 10000))]);
+    await run(typeof devcalTouch === 'function' && devcalTouch);
+  }
   return ok;
 }
 async function orgSecPersist() {
