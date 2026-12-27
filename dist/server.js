@@ -10,6 +10,7 @@
 //  v173: события хранят crmNumber — точная привязка к делу CRM (коллектор v3.6)
 //  v179: запись базы быстрее — независимые операции с хранилищем идут одновременно (при небольшом таймауте функции 178
 //  не успевал: «сервер не ответил»); порядок, от которого зависит сохранность, прежний.
+//  v215: напоминания — повтор при сбое Telegram; список со старой базы не заменяет более новый
 //  v214: действие usage — сколько занято в хранилище (файлы документов, база и её копии, остальное), только суммы (O-452).
 //  v213: код сервера в адресе запроса (?secret=…) не принимается — только в заголовке или в теле (аудит 5, С1).
 //  v212: онлайн-запись — «сегодня», прошедшие часы и «не ранее чем через, ч» по поясу программы (tzMin, minLeadHours в настройках страницы;
@@ -375,7 +376,7 @@ module.exports.handler = async function (event, context) {
     // v198: «готовность» учитывает файл настроек
     await cfgLoad();
     return reply({
-      ok: true, service: 'CRM Адвоката — личный сервер', module: 'lichny-server', ver: 214,
+      ok: true, service: 'CRM Адвоката — личный сервер', module: 'lichny-server', ver: 215,
       ready: readiness()
     });
   }
@@ -408,7 +409,7 @@ module.exports.handler = async function (event, context) {
     if (body.action === 'cfgput') return reply(await cfgPut(body));
     if (body.action === 'tgfind') return reply(await tgFind());
     if (body.action === 'tgtest') return reply(await tgTest());
-    if (body.action === 'ping')  return reply({ ok: true, ready: readiness(), ver: 214, org: true, aiNoLog: true, pochtaToken: true, cal: true, ask: true, askCats: true, casePage: true, casePageReg: true, casePageGen: true, casePageGuard: true, ical: true, cfg: true, cfgReset: true });
+    if (body.action === 'ping')  return reply({ ok: true, ready: readiness(), ver: 215, org: true, aiNoLog: true, pochtaToken: true, cal: true, ask: true, askCats: true, casePage: true, casePageReg: true, casePageGen: true, casePageGuard: true, ical: true, cfg: true, cfgReset: true });
     if (body.action === 'track') return reply(await trackBarcodes(body.barcodes || []));
     if (body.action === 'ics')   return reply(await publishIcs(body.ics));
     if (body.action === 'calcheck') return reply(await calCheck());
@@ -1479,7 +1480,7 @@ async function snapGet(body) {
 // ════════════════════════════════════════════════════════════
 const remindKey = () => 'remind-' + storeId() + '.json';
 // v194: вместе со списком — ETag прочитанного файла и признак «файла не было»: условие записи (remindSave)
-async function remindLoad() { const r = await s3Get(remindKey()); if (r.status === 404) return { items: [], sent: {}, exists: false, etag: '' }; if (!r.ok) throw new Error('s3 ' + r.status); const etag = (r.headers && r.headers.get && r.headers.get('etag')) || ''; try { const j = JSON.parse(await r.text()); return { items: j.items || [], sent: j.sent || {}, updatedAt: j.updatedAt, claim: j.claim || null, exists: true, etag }; } catch (e) { return { items: [], sent: {}, exists: true, etag }; } }
+async function remindLoad() { const r = await s3Get(remindKey()); if (r.status === 404) return { items: [], sent: {}, exists: false, etag: '' }; if (!r.ok) throw new Error('s3 ' + r.status); const etag = (r.headers && r.headers.get && r.headers.get('etag')) || ''; try { const j = JSON.parse(await r.text()); return { items: j.items || [], sent: j.sent || {}, updatedAt: j.updatedAt, claim: j.claim || null, stamp: Number(j.stamp) || 0, live: !!j.live, fail: String(j.fail || ''), exists: true, etag }; } catch (e) { return { items: [], sent: {}, exists: true, etag }; } }
 // v194 (аудит сборки 194, R4): запись только если файл с чтения не менялся; изменился — { ok:false, changed:true }, вызывающий перечитывает
 async function remindSave(data, cur) {
   const body = JSON.stringify(data), CT = 'application/json', cond = cur.exists ? (cur.etag ? { 'If-Match': cur.etag } : null) : { 'If-None-Match': '*' };
@@ -1495,8 +1496,17 @@ async function remindPut(body) { // список от CRM: [{ id, date (ГГГГ
   // v189: отметка «строка о просрочке сегодня уже отправлена» (ov:<дата>) переживает новый список — иначе вторая сводка за день повторила бы её
   // v194: отметки «отправлено» — из файла, прочитанного непосредственно перед условной записью (таймер мог отметить отправку за это время)
   const ids = new Set(items.map(i => i.id)), ovFrom = 'ov:' + mskDateISO(-2);
+  // v215: stamp — самая поздняя правка в базе устройства; auto — передача сама, без нажатия; live — база сверена с сервером. Несверенная база,
+  // которая старее списка, переданного сверенной, сама его не заменяет.
+  // Список старше трёх дней уступает любому: устройство, которое его передало, могло больше не включиться
+  const stamp = Math.min(Number(body.stamp) || 0, Date.now()); let again = false;
   for (let i = 0; ; i++) {
-    const prev = await remindLoad(); const keep = {}; for (const k of Object.keys(prev.sent)) if (ids.has(k) || (k.startsWith('ov:') && k >= ovFrom)) keep[k] = prev.sent[k];
+    const prev = await remindLoad(); again = prev.fail === mskDateISO(0);
+    if (body.auto && !body.live && prev.live && stamp < (prev.stamp || 0) && Date.now() - Number(prev.updatedAt || 0) < 3 * 864e5) {
+      if (again) await remindTick(1).catch(() => {});
+      return { ok: true, stale: true, n: prev.items.length, telegram: !!(cv('TG_TOKEN') && cv('TG_CHAT')) };
+    }
+    const keep = {}; for (const k of Object.keys(prev.sent)) if (ids.has(k) || (k.startsWith('ov:') && k >= ovFrom)) keep[k] = prev.sent[k];
     // v197 (аудит сборки 201, R9): отметка прежнего сервера — только дата. Напоминание не менялось (та же версия в прежнем списке) — отметка
     // переводится в отметку версии; менялось или прежнего элемента нет — снимается, изменённое напоминание уйдёт следующим вызовом
     const before = new Map((prev.items || []).map(x => [x.id, x])), now = new Map(items.map(x => [x.id, x]));
@@ -1507,10 +1517,12 @@ async function remindPut(body) { // список от CRM: [{ id, date (ГГГГ
     }
     // v196 (N6): резерв отправки, действующий сейчас, сохраняется — иначе новый список во время отправки снимал бы его, и второй вызов отправил бы то же
     const claim = prev.claim && Number(prev.claim.until || 0) > Date.now() ? { claim: prev.claim } : {};
-    const r = await remindSave(Object.assign({ items, sent: keep, updatedAt: Date.now() }, claim), prev);
+    const r = await remindSave(Object.assign({ items, sent: keep, updatedAt: Date.now(), stamp, live: !!body.live }, prev.fail ? { fail: prev.fail } : {}, claim), prev);
     if (r.ok) break;
     if (!r.changed || i >= 4) throw new Error(r.changed ? 'список напоминаний меняется одновременно — повторите' : 's3 ' + r.status);
   }
+  // v215: утром сегодня отправить не вышло — остаток уходит сейчас, одной попыткой
+  if (again) await remindTick(1).catch(() => {});
   return { ok: true, n: items.length, telegram: !!(cv('TG_TOKEN') && cv('TG_CHAT')) };
 }
 function mskDateISO(offsetDays) { const d = new Date(Date.now() + 3 * 3600e3 + (offsetDays || 0) * 864e5); return d.toISOString().slice(0, 10); }
@@ -1532,31 +1544,43 @@ async function remindClaim(me) {
   for (let i = 0; i < 5; i++) {
     const cur = await remindLoad(), now = Date.now();
     if (cur.claim && cur.claim.by !== me && Number(cur.claim.until || 0) > now) return { busy: true };
-    const w = await remindSave({ items: cur.items, sent: cur.sent, updatedAt: cur.updatedAt || now, claim: { by: me, until: now + REMIND_CLAIM_MS } }, cur);
+    const w = await remindSave({ items: cur.items, sent: cur.sent, updatedAt: cur.updatedAt || now, stamp: cur.stamp || 0, live: !!cur.live, fail: cur.fail || '', claim: { by: me, until: now + REMIND_CLAIM_MS } }, cur);
     if (w.ok) { if (w.uncond) console.log('remind: резерв записан без условия — одновременный вызов может отправить то же'); return { cur }; }
     if (!w.changed) throw new Error('s3 ' + w.status);
   }
   return { busy: true };
 }
 // снять свой резерв (и записать отметки, если переданы); чужой или истёкший — не трогать
-async function remindRelease(me, marks) {
+// v215: fail — день, в который отправка не удалась ('' — удалась); не передан — прежний
+async function remindRelease(me, marks, fail) {
   let w = { ok: false, status: 0 };
   for (let i = 0; i < 5; i++) {
     const cur = await remindLoad(), have = new Set(cur.items.map(x => x.id));
     for (const [id, m] of Object.entries(marks || {})) if (have.has(id) || id.startsWith('ov:')) cur.sent[id] = m;
-    const data = { items: cur.items, sent: cur.sent, updatedAt: cur.updatedAt || Date.now() };
+    const data = { items: cur.items, sent: cur.sent, updatedAt: cur.updatedAt || Date.now(), stamp: cur.stamp || 0, live: !!cur.live, fail: fail === undefined ? cur.fail || '' : fail };
     if (cur.claim && cur.claim.by !== me) data.claim = cur.claim;
     w = await remindSave(data, cur);
     if (w.ok || !w.changed) break;
   }
   return w;
 }
-async function remindTick() { // сегодня и завтра — по одному сообщению
+// v215: временный сбой Telegram (429, 5xx, нет связи) — ещё попытки с паузой; иной отказ повтор не исправит. Не дождались ответа
+// (обрыв по времени) — сразу не повторяется: сообщение могло уйти
+async function remindSendTry(text, tries) {
+  for (let i = 1; ; i++) {
+    let r = null, err = null; try { r = await tgSend(text, 10000); } catch (e) { err = e; }
+    if (r && (r.ok || (r.status !== 429 && r.status < 500))) return r;
+    if (i >= tries || (err && err.name === 'AbortError')) { if (err) throw err; return r; }
+    let wait = i * 2000; if (r && r.status === 429) { try { wait = Math.max(wait, Math.min(10, Number((await r.json()).parameters.retry_after) || 0) * 1000); } catch (e) { /* без подсказки — обычная пауза */ } }
+    await new Promise(z => setTimeout(z, wait));
+  }
+}
+async function remindTick(tries) { // сегодня и завтра — по одному сообщению
   if (!cv('TG_TOKEN') || !cv('TG_CHAT')) return { ok: true, sent: 0, error: 'нет TG_TOKEN/TG_CHAT' };
   if (!process.env.BUCKET) return { ok: true, sent: 0, error: 'нет хранилища' };
   const today = mskDateISO(0), tomorrow = mskDateISO(1);
-  const first = remindDue(await remindLoad(), today, tomorrow);
-  if (!first.due.length && !first.ovNeed) return { ok: true, sent: 0 };
+  const st0 = await remindLoad(), first = remindDue(st0, today, tomorrow);
+  if (!first.due.length && !first.ovNeed) { if (st0.fail) await remindRelease('', null, ''); return { ok: true, sent: 0 }; }
   // v196 (N6-B): резерв до внешнего вызова; что отправлять — по состоянию, прочитанному при резерве (другой вызов мог успеть отправить)
   const me = crypto.randomBytes(8).toString('hex'), cl = await remindClaim(me);
   if (cl.busy) return { ok: true, sent: 0, busy: true };
@@ -1579,17 +1603,17 @@ async function remindTick() { // сегодня и завтра — по одн�
   for (const p of parts) {
     // резерв отправки — 120 с: новое сообщение после 60 с не начинается, остаток — следующим вызовом
     if (sent && Date.now() - began > 60000) { fail = 'telegram: не успели отправить всё'; break; }
-    let r; try { r = await tgSend(p.text, 10000); } catch (e) { fail = 'telegram: ' + String(e && e.message || e).slice(0, 80); break; }
+    let r; try { r = await remindSendTry(p.text, tries || 3); } catch (e) { fail = 'telegram: ' + String(e && e.message || e).slice(0, 80); break; }
     if (!r.ok) { fail = 'telegram ' + r.status; break; }
     p.list.forEach(x => { marks[x.id] = remindMark(x); }); sent += p.list.length;
     if (ovNeed && p === parts[parts.length - 1]) marks[ovKey] = today;
   }
-  if (!Object.keys(marks).length && fail) { await remindRelease(me, null).catch(() => {}); return { ok: false, error: fail }; }
+  if (!Object.keys(marks).length && fail) { await remindRelease(me, null, today).catch(() => {}); return { ok: false, error: fail }; }
   // v192: отметки «отправлено» — в список, перечитанный после отправки: список, переданный программой за это время, не затирается
   // v194 (аудит сборки 194, R4): запись отметок — условная по ETag перечитанного файла; список программы, записанный между чтением и записью,
   // не затирается: файл изменился — перечитать и отметить заново (отметка — только у пунктов, которые есть в новом списке)
   // v196 (N6-A): отметка — версии, которая ушла в сообщении; изменённая за это время остаётся ожидающей
-  const w = await remindRelease(me, marks);
+  const w = await remindRelease(me, marks, fail ? today : '');
   if (!w.ok) console.log('remind: отметки об отправке не записаны (' + (w.changed ? 'список всё время меняется' : 's3 ' + w.status) + ') — напоминание может прийти повторно');
   return Object.assign({ ok: !fail, sent, overdue: ovNeed ? over : 0 }, fail ? { error: fail } : {});
 }
