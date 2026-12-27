@@ -24,6 +24,7 @@
 //
 //  Требуется Node.js 18+ (https://nodejs.org, версия LTS). Зависимостей нет.
 //
+//  v3.50: апелляция по УИД на портале судов Москвы — Мосгорсуд и районные суды по жалобам на мировых судей (O-487).
 //  v3.49: код с картинки: действие captcha отдаёт картинку суда, поиск повторяется с кодом, который ввёл человек (O-486).
 //  v3.48: опубликованные судебные акты — полным текстом из карточки дела (вкладка «Судебные акты»), в Москве — файлом Word; нужен сервер 217.
 //  v3.47: «Найти мои дела» — действие mycases: дела по фамилии в картотеках суда, все страницы, «не проверено» отдельно от «ничего нет».
@@ -119,7 +120,7 @@ import dns from 'node:dns';
 import tls from 'node:tls';
 import crypto from 'node:crypto';
 
-const COLLECTOR_VER = '3.49';
+const COLLECTOR_VER = '3.50';
 // v3.27 (аудит сборки 188, R6): сетевые послабления (самоподписанные и просроченные сертификаты, устаревший TLS у многих *.sudrf.ru) —
 // ТОЛЬКО у запросов к сайтам судов ГАС «Правосудие» и только через отдельный транспорт (courtDispatcher). Процесс целиком их больше не
 // получает: личный сервер (с кодом), хранилище (с IAM-токеном), Telegram, API Assist, СУДиДЕЛО и загрузка обновлений проверяют сертификаты.
@@ -252,7 +253,7 @@ const CARD_LABELS = {
   judge: /^(судья|председательствующий судья|судья, рассматривающий дело|судья-докладчик|судья докладчик)\s*:?$/i, registered: /^(дата поступления|дата регистрации|дата поступления в суд)\s*:?$/i,
   category: /^(категория дела|категория)\s*:?$/i, subject: /^(предмет представления, ходатайства, жалобы|предмет ходатайства|предмет)\s*:?$/i, matKind: /^вид материала\s*:?$/i, result: /^(результат рассмотрения|результат)\s*:?$/i, decided: /^(дата рассмотрения|дата решения)\s*:?$/i
 };
-const ROLE_RE = /^(истец|ответчик|третье лицо|заявитель|заинтересованное лицо|должник|взыскатель|административный истец|административный ответчик|представитель|прокурор|потерпевший|подсудимый|обвиняемый)/i;
+const ROLE_RE = /^(привлекаемое лицо|истец|ответчик|третье лицо|заявитель|заинтересованное лицо|должник|взыскатель|административный истец|административный ответчик|представитель|прокурор|потерпевший|подсудимый|обвиняемый)/i;
 // v3.20: ячейка рядом с ролью, которая именем быть не может — подписи соседних таблиц и заголовки
 const PARTY_NOT_NAME = /^(вышестоящий|нижестоящий)\s+суд|^судебн\S*\s+акт|^(суд|дата|номер|результат|инстанция|категория|статья|перечень)(?![а-яёa-z])|^№|#\d|^вид лица|^лицо$|^фамилия|^наименование/i;
 function parseCaseCard(html) {
@@ -284,6 +285,8 @@ function parseCaseCard(html) {
   // v3.38: с реквизитами; запись того же имени без ИНН дополняется, одноимённое лицо с другим ИНН — отдельной записью
   const add = (role, name, req) => {
     name = norm(name); if (!name) return; req = req || {};
+    // v3.50: слова программы для дел КоАП
+    if (/^привлекаемое лицо/i.test(role)) role = 'Лицо, в отношении которого ведётся производство';
     const same = card.parties.filter(p => p.name === name);
     if (same.some(p => !req.inn || !p.inn || p.inn === req.inn)) { const p = same.find(p => req.inn && p.inn === req.inn) || same.find(p => !p.inn) || same[0]; if (!req.inn || !p.inn || p.inn === req.inn) for (const f of ['inn', 'kpp', 'ogrn']) if (req[f] && !p[f]) p[f] = req[f]; return; }
     card.parties.push({ role, name, ...req });
@@ -1349,13 +1352,47 @@ function uidSearchPage(html, url) {
   const t = stripTags(html);
   return { rows, state: rows.length ? 'found' : CAP_BAD.test(html) ? 'captcha' : /данных по запросу не (обнаружено|найдено)/i.test(t) ? 'none' : /captcha|провер(очн|яющ)\S* (код|числ)|код с картинки/i.test(html) || pageBlocked(html) ? 'captcha' : 'unknown' };
 }
+// v3.50 (O-487): апелляция на портале судов Москвы. none — портал сам ответил, что записей нет, или прочитан весь список и жалоб в нём нет.
+// part — прочитано не всё или попалось незнакомое; sure — искомый УИД стоит в своём поле карточки; vid — вид дела по разделу портала;
+// priv — в карточке частная жалоба. Без них программа сама в дело ничего не пишет (аудит 643).
+const MOS_UID_CARDS = 4, MOS_UID_PAGES = 4;
+const MOS_UP = /^(appeal|board|review)/, MOS_LOW = /^(civil|criminal|admin|kas|claim|material)(-|$)/;
+const mosVid = k => (/criminal/.test(k) ? 'Уголовное' : /civil/.test(k) ? 'Гражданское' : /kas/.test(k) ? 'КАС' : /^review/.test(k) ? 'КоАП' : '');
+async function mosUidSearch(uid, left) {
+  const open = MOS_SITE + '/search?formType=fullForm&uid=' + uid, r = { inst: 'ap', site: 'mos-gorsud.ru', q: 'mos', state: '', rows: [], part: false, open };
+  const get = async u => { for (let i = 0; ; i++) { if (left() < 3000) throw new Error('время поиска истекло'); const p = await fetchPageSmart(u, Math.min(45000, left())); if (!courtBusy(p) && p.status !== 429) { if (p.status >= 400) throw new Error('сайт не отдал страницу (HTTP ' + p.status + ')'); return p; } if (i >= 2) throw new Error('сайт суда временно не отвечает (перегружен) — повторите позже'); await sleep(Math.min(2000 + i * 2000, Math.max(0, left()))); } };
+  try {
+    const all = []; let full = false;
+    for (let page = 1; page <= MOS_UID_PAGES; page++) {
+      let p; try { p = await get(open + (page > 1 ? '&page=' + page : '')); } catch (e) { if (!all.length) throw e; break; }
+      const m = mosCasesPage(p.text, p.url || open, page);
+      if (m.state === 'none' && page === 1) { r.state = 'none'; return r; }
+      if (m.state !== 'found') { if (!all.length) { r.state = m.state; if (m.state === 'unknown') r.err = 'страница не распознана'; return r; } break; }
+      all.push(...m.rows.filter(x => !all.some(y => y.id === x.id))); if (m.bad) break; if (!m.next) { full = m.total >= 0 && all.length >= m.total; break; }
+    }
+    // жалобы и дела вышестоящей инстанции; остальное — первая инстанция и материалы; незнакомый раздел — список не полон
+    if (all.some(x => !MOS_UP.test(x.kind) && !MOS_LOW.test(x.kind))) full = false;
+    let cards = 0;
+    for (const x of all.filter(x => MOS_UP.test(x.kind))) {
+      let date = '', sure = false, priv = false;
+      if (cards < MOS_UID_CARDS) { cards++; try { const c = await get(x.url), text = mcText(visibleHtml(c.text)), own = (text.match(/Уникальный идентификатор дела\s*:?\s*(\d{2}[A-Z]{2}\d{4}-\d{2}-\d{4}-\d{6}-\d{2})/i) || [])[1] || '';
+        // портал искал по УИД, а в карточке — другой: не наше дело и не «дела нет»
+        if (own && own.toUpperCase() !== uid) { full = false; continue; }
+        sure = !!own; priv = /частная жалоба/i.test(text); date = (text.match(/Дата поступления[а-яё ]{0,60}:?\s*(\d{2}\.\d{2}\.\d{4})/i) || [])[1] || ''; } catch (e) { /* без даты и УИД: программа спросит */ } }
+      r.rows.push({ no: x.no, claim: '', date, sure, priv, vid: mosVid(x.kind), info: [x.court, x.cat, priv ? 'частная жалоба' : ''].filter(Boolean).join('; ').slice(0, 300), url: x.url });
+    }
+    r.part = !full; r.state = r.rows.length ? 'found' : full ? 'none' : 'error'; if (r.state === 'error') r.err = 'список дел прочитан не полностью';
+  } catch (e) { r.state = 'error'; r.rows = []; r.err = errText(e); }
+  return r;
+}
 async function uidSearch(body) {
   const uid = String(body.uid || '').trim().toUpperCase();
   if (!US_UID.test(uid)) return { ok: false, error: 'УИД не распознан' };
-  const items = (Array.isArray(body.items) ? body.items : []).filter(x => x && US_TABLES[x.q] && hostKind(String(x.site || '')) === 'sudrf' && /^https:/.test(String(x.site))).slice(0, US_MAX);
+  const items = (Array.isArray(body.items) ? body.items : []).filter(x => x && (x.q === 'mos' ? x.inst === 'ap' && hostOf(x.site) === 'mos-gorsud.ru' : Object.prototype.hasOwnProperty.call(US_TABLES, x.q) && hostKind(String(x.site || '')) === 'sudrf') && /^https:/.test(String(x.site))).slice(0, US_MAX);
   if (!items.length) return { ok: false, error: 'нет судов для поиска' };
   const started = Date.now();
   const out = await Promise.all(items.map(async it => {
+    if (it.q === 'mos') return mosUidSearch(uid, () => US_BUDGET_MS - (Date.now() - started));
     const r = { inst: String(it.inst || '').slice(0, 10), site: hostOf(it.site), q: it.q, state: '', rows: [], open: uidSearchUrl(it.site, it.q, uid) };
     try {
       const ask = async srv => { const url = capUrl(uidSearchUrl(it.site, it.q, uid, srv), capOf(it.cap)), left = US_BUDGET_MS - (Date.now() - started); if (left < 3000) throw new Error('время поиска истекло');
