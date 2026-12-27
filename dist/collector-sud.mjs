@@ -24,6 +24,7 @@
 //
 //  Требуется Node.js 18+ (https://nodejs.org, версия LTS). Зависимостей нет.
 //
+//  v3.51: дело первой инстанции по номеру — для дел, где УИД не записан (O-487).
 //  v3.50: апелляция по УИД на портале судов Москвы — Мосгорсуд и районные суды по жалобам на мировых судей (O-487).
 //  v3.49: код с картинки: действие captcha отдаёт картинку суда, поиск повторяется с кодом, который ввёл человек (O-486).
 //  v3.48: опубликованные судебные акты — полным текстом из карточки дела (вкладка «Судебные акты»), в Москве — файлом Word; нужен сервер 217.
@@ -120,7 +121,7 @@ import dns from 'node:dns';
 import tls from 'node:tls';
 import crypto from 'node:crypto';
 
-const COLLECTOR_VER = '3.50';
+const COLLECTOR_VER = '3.51';
 // v3.27 (аудит сборки 188, R6): сетевые послабления (самоподписанные и просроченные сертификаты, устаревший TLS у многих *.sudrf.ru) —
 // ТОЛЬКО у запросов к сайтам судов ГАС «Правосудие» и только через отдельный транспорт (courtDispatcher). Процесс целиком их больше не
 // получает: личный сервер (с кодом), хранилище (с IAM-токеном), Telegram, API Assist, СУДиДЕЛО и загрузка обновлений проверяют сертификаты.
@@ -1297,7 +1298,8 @@ function parseSearchResults(html, baseUrl) {
     const href = (tr.match(/href\s*=\s*["']([^"']*name_op=case[^"']*)["']/i) || [])[1]; let url = '';
     if (href) { try { url = new URL(decodeEntities(href), baseUrl).href; if (!sameCourtSite(url, baseUrl)) url = ''; } catch (e) { url = ''; } }
     const dm = text.match(RE_DATE);
-    out.push({ no, date: dm ? dm[1] : '', info: text.replace(no, '').replace(/\s+/g, ' ').trim().slice(0, 300), url });
+    const who = stripTags(([...tr.matchAll(/<td\b[^>]*>([\s\S]*?)<\/td>/gi)][2] || [])[1] || '').replace(/&nbsp;/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 600);
+    out.push({ no, date: dm ? dm[1] : '', info: text.replace(no, '').replace(/\s+/g, ' ').trim().slice(0, 300), who, url });
   }
   return out.slice(0, 50);
 }
@@ -1336,9 +1338,11 @@ const US_TABLES = { g2: [5, 'g2_case'], g33: [2800001, 'g33_case'], u2: [4, 'u2_
   m: [1610001, 'm_case', 0] };
 const US_UID = /^\d{2}[A-Z]{2}\d{4}-\d{2}-\d{4}-\d{6}-\d{2}$/;
 const US_MAX = 6, US_BUDGET_MS = 110000;
-function uidSearchUrl(site, q, uid, srv) {
+// v3.51: no — поиск по номеру дела вместо УИД; только картотеки первой инстанции
+const US_NO_Q = ['g1', 'p1', 'u1', 'adm'], US_NO = /^\d{1,2}[а-я]?-\d{1,6}\/\d{4}$/i;
+function uidSearchUrl(site, q, uid, srv, no) {
   const t = US_TABLES[q]; let o = ''; try { o = new URL(site).origin; } catch (e) { return ''; }
-  return t ? `${o}/modules.php?name=sud_delo&srv_num=${srv || 1}&name_op=r&delo_id=${t[0]}&case_type=0&new=${t.length > 2 ? t[2] : t[0]}&delo_table=${t[1]}&${t[1]}__JUDICIAL_UIDSS=${uid}` : '';
+  return t ? `${o}/modules.php?name=sud_delo&srv_num=${srv || 1}&name_op=r&delo_id=${t[0]}&case_type=0&new=${t.length > 2 ? t[2] : t[0]}&delo_table=${t[1]}&${t[1]}${no ? '__CASE_NUMBERSS=' + cp1251Url(no) : '__JUDICIAL_UIDSS=' + uid}` : '';
 }
 // found — строки с делами; none — сайт сам ответил «не обнаружено»; captcha — просит проверочный код; иначе страница не распознана
 function uidSearchPage(html, url) {
@@ -1347,7 +1351,7 @@ function uidSearchPage(html, url) {
     if (!x.url || rows.some(y => y.url === x.url)) continue;
     // «8Г-38183/2026 [88-33544/2026]»: номер дела в кассации — в скобках, первый — номер жалобы
     const br = x.info.match(/\[\s*([^\]\s]{3,30})\s*\]/);
-    rows.push({ no: br ? br[1] : x.no, claim: br ? x.no : '', date: x.date, info: x.info.replace(/\[[^\]]*\]/, ' ').replace(/&nbsp;/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 300), url: x.url });
+    rows.push({ no: br ? br[1] : x.no, claim: br ? x.no : '', date: x.date, info: x.info.replace(/\[[^\]]*\]/, ' ').replace(/&nbsp;/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 300), who: x.who, url: x.url });
   }
   const t = stripTags(html);
   return { rows, state: rows.length ? 'found' : CAP_BAD.test(html) ? 'captcha' : /данных по запросу не (обнаружено|найдено)/i.test(t) ? 'none' : /captcha|провер(очн|яющ)\S* (код|числ)|код с картинки/i.test(html) || pageBlocked(html) ? 'captcha' : 'unknown' };
@@ -1387,15 +1391,16 @@ async function mosUidSearch(uid, left) {
 }
 async function uidSearch(body) {
   const uid = String(body.uid || '').trim().toUpperCase();
-  if (!US_UID.test(uid)) return { ok: false, error: 'УИД не распознан' };
-  const items = (Array.isArray(body.items) ? body.items : []).filter(x => x && (x.q === 'mos' ? x.inst === 'ap' && hostOf(x.site) === 'mos-gorsud.ru' : Object.prototype.hasOwnProperty.call(US_TABLES, x.q) && hostKind(String(x.site || '')) === 'sudrf') && /^https:/.test(String(x.site))).slice(0, US_MAX);
+  const noOf = x => (x && x.no !== undefined ? String(x.no).replace(/\s+/g, '') : ''), sure = US_UID.test(uid);
+  if (!sure && !(Array.isArray(body.items) && body.items.some(noOf))) return { ok: false, error: 'УИД не распознан' };
+  const items = (Array.isArray(body.items) ? body.items : []).filter(x => x && (noOf(x) ? US_NO_Q.includes(x.q) && US_NO.test(noOf(x)) : sure) && (x.q === 'mos' ? x.inst === 'ap' && hostOf(x.site) === 'mos-gorsud.ru' : Object.prototype.hasOwnProperty.call(US_TABLES, x.q) && hostKind(String(x.site || '')) === 'sudrf') && /^https:/.test(String(x.site))).slice(0, US_MAX);
   if (!items.length) return { ok: false, error: 'нет судов для поиска' };
   const started = Date.now();
   const out = await Promise.all(items.map(async it => {
     if (it.q === 'mos') return mosUidSearch(uid, () => US_BUDGET_MS - (Date.now() - started));
-    const r = { inst: String(it.inst || '').slice(0, 10), site: hostOf(it.site), q: it.q, state: '', rows: [], open: uidSearchUrl(it.site, it.q, uid) };
+    const r = { inst: String(it.inst || '').slice(0, 10), site: hostOf(it.site), q: it.q, state: '', rows: [], open: uidSearchUrl(it.site, it.q, uid, 1, noOf(it)), ...(noOf(it) ? { no: noOf(it) } : {}) };
     try {
-      const ask = async srv => { const url = capUrl(uidSearchUrl(it.site, it.q, uid, srv), capOf(it.cap)), left = US_BUDGET_MS - (Date.now() - started); if (left < 3000) throw new Error('время поиска истекло');
+      const ask = async srv => { const url = capUrl(uidSearchUrl(it.site, it.q, uid, srv, noOf(it)), capOf(it.cap)), left = US_BUDGET_MS - (Date.now() - started); if (left < 3000) throw new Error('время поиска истекло');
         let p = await fetchPageSmart(url, Math.min(45000, left));
         // v3.39: перегруженный сервер — ещё до двух попыток в пределах общего времени
         for (let i = 0; i < 2 && courtBusy(p); i++) { const pause = 2000 + i * 2000; if (US_BUDGET_MS - (Date.now() - started) < pause + 3000) break; await sleep(pause); p = await fetchPageSmart(url, Math.min(45000, US_BUDGET_MS - (Date.now() - started))); }
