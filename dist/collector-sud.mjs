@@ -24,6 +24,7 @@
 //
 //  Требуется Node.js 18+ (https://nodejs.org, версия LTS). Зависимостей нет.
 //
+//  v3.49: код с картинки: действие captcha отдаёт картинку суда, поиск повторяется с кодом, который ввёл человек (O-486).
 //  v3.48: опубликованные судебные акты — полным текстом из карточки дела (вкладка «Судебные акты»), в Москве — файлом Word; нужен сервер 217.
 //  v3.47: «Найти мои дела» — действие mycases: дела по фамилии в картотеках суда, все страницы, «не проверено» отдельно от «ничего нет».
 //  v3.46: сайт суда — по имени домена целиком (не по окончанию); суд Москвы — по адресу страницы mos-gorsud.ru.
@@ -118,7 +119,7 @@ import dns from 'node:dns';
 import tls from 'node:tls';
 import crypto from 'node:crypto';
 
-const COLLECTOR_VER = '3.48';
+const COLLECTOR_VER = '3.49';
 // v3.27 (аудит сборки 188, R6): сетевые послабления (самоподписанные и просроченные сертификаты, устаревший TLS у многих *.sudrf.ru) —
 // ТОЛЬКО у запросов к сайтам судов ГАС «Правосудие» и только через отдельный транспорт (courtDispatcher). Процесс целиком их больше не
 // получает: личный сервер (с кодом), хранилище (с IAM-токеном), Telegram, API Assist, СУДиДЕЛО и загрузка обновлений проверяют сертификаты.
@@ -1265,6 +1266,26 @@ function courtSearchUrl(site, name) {
   let o = ''; try { o = new URL(site).origin; } catch (e) { return ''; }
   return o + '/modules.php?name=sud_delo&srv_num=1&name_op=r&delo_id=1540005&case_type=0&new=0&delo_table=g1_case&G1_PARTS__NAMESS=' + cp1251Url(name);
 }
+// v3.49 (O-486): проверочный код вводит человек. cap — { id: номер картинки, code: что введено }; другое в адрес не попадает
+const CAP_RE = /неверно указан проверочный код|captcha|провер(очн|яющ)\S* (код|числ)|код с картинки/i;
+const CAP_BAD = /неверно указан проверочный код/i;
+const capOf = v => { const id = String((v && v.id) || ''), code = String((v && v.code) || '').trim(); return /^[0-9A-Za-z,-]{8,128}$/.test(id) && /^[0-9A-Za-z]{3,10}$/.test(code) ? { id, code } : null; };
+const capUrl = (url, cap) => (url && cap ? url + '&captcha=' + cap.code + '&captchaid=' + cap.id : url);
+// картинка с формы поиска: { ok, img, id }; none — форма открылась, кода на ней нет
+async function captchaForm(body) {
+  const q = String(body.q || 'g1'), site = String(body.site || ''), t = Object.prototype.hasOwnProperty.call(US_TABLES, q) ? US_TABLES[q] : null;
+  if (!t || !/^https:/.test(site) || hostKind(site) !== 'sudrf') return { ok: false, error: 'нет сайта суда *.sudrf.ru' };
+  const url = `${new URL(site).origin}/modules.php?name=sud_delo&srv_num=${mcInt(body.srv, 9)}&name_op=sf&delo_id=${t[0]}`;
+  try {
+    let p = await fetchPageSmart(url, 30000); if (courtBusy(p)) { await sleep(2000); p = await fetchPageSmart(url, 30000); }
+    if (courtBusy(p)) return { ok: false, error: 'сайт суда временно не отвечает (перегружен) — повторите позже' }; if (p.status >= 400) return { ok: false, error: 'сайт не отдал страницу (HTTP ' + p.status + ')' };
+    const tags = [...String(p.text || '').matchAll(/<(?:img|input)\b[^>]*>/gi)].map(m => m[0]), attr = (x, n) => decodeEntities(((x || '').match(new RegExp('\\b' + n + '\\s*=\\s*(?:"([^"]*)"|\'([^\']*)\'|([^\\s>]+))', 'i')) || []).slice(1).find(v => v !== undefined) || '');
+    const id = attr(tags.find(x => /^<input/i.test(x) && attr(x, 'name') === 'captchaid'), 'value'), m = tags.map(x => (/^<img/i.test(x) ? attr(x, 'src') : '')).map(x => x.match(/^data:\s*image\/(png|jpe?g|gif)\s*;\s*base64\s*,\s*([A-Za-z0-9+\/=\s]+)$/i)).find(Boolean);
+    if (!id && !tags.some(x => /^<input/i.test(x) && attr(x, 'name') === 'captcha')) return /name=["']?(?:name_op|delo_id)\b/i.test(p.text) ? { ok: true, none: true, ver: COLLECTOR_VER } : { ok: false, error: 'форма поиска на сайте суда не распознана' };
+    const b64 = m ? m[2].replace(/\s/g, '') : ''; if (!b64 || b64.length > 200000 || !capOf({ id, code: '000' })) return { ok: false, error: 'картинка с кодом на сайте суда не распознана' };
+    return { ok: true, site: hostOf(site), q, id, img: 'data:image/' + m[1].toLowerCase() + ';base64,' + b64, ver: COLLECTOR_VER };
+  } catch (e) { return { ok: false, error: errText(e) }; }
+}
 // строки результатов поиска: { no, date, info, url }
 function parseSearchResults(html, baseUrl) {
   const out = [];
@@ -1284,16 +1305,19 @@ async function courtSearch(body) {
   if (!sites.length) return { ok: false, error: 'нет сайтов судов ГАС «Правосудие» (*.sudrf.ru)' };
   // v3.29 (Д-56): суды — разные сайты, опрашиваются до CS_PARALLEL одновременно, с повтором по http и общим бюджетом CS_BUDGET_MS
   // (программа ждёт ответа 200 с); не успели — названы в ошибках
+  const caps = body.caps && typeof body.caps === 'object' ? body.caps : {};
   const results = [], errors = [], started = Date.now(), budget = Number(process.env.CS_BUDGET_MS) || CS_BUDGET_MS, queue = sites.slice();
   async function worker() {
     while (queue.length) {
       const site = queue.shift(), left = budget - (Date.now() - started);
       if (left < 3000) { errors.push({ site, err: 'не опрошен — время поиска истекло, повторите для этого суда' }); continue; }
-      const url = courtSearchUrl(site, name);
+      const url = capUrl(courtSearchUrl(site, name), Object.prototype.hasOwnProperty.call(caps, hostOf(site)) ? capOf(caps[hostOf(site)]) : null);
       try { const r = await fetchPageSmart(url, Math.min(20000, left)); const blocked = pageBlocked(r.text);
         // мелочь 12: страница капчи приходит с кодом 200 — так и сказано
         if (r.status >= 400 || blocked) { errors.push({ site, err: blocked ? 'похоже на капчу/блокировку' : 'сайт не отдал страницу (HTTP ' + r.status + ')' }); continue; }
-        for (const x of parseSearchResults(r.text, r.url || url)) results.push(Object.assign({ site: new URL(site).hostname }, x)); }
+        const found = parseSearchResults(r.text, r.url || url);
+        if (!found.length && (CAP_BAD.test(r.text) || !/данных по запросу не (обнаружено|найдено)/i.test(stripTags(r.text)))) { const c = CAP_RE.test(r.text); errors.push({ site, err: c ? 'сайт просит код с картинки' : 'страница не распознана', ...(c ? { cap: true } : {}) }); continue; }
+        for (const x of found) results.push(Object.assign({ site: new URL(site).hostname }, x)); }
       catch (e) { errors.push({ site, err: errText(e) }); }
     }
   }
@@ -1323,7 +1347,7 @@ function uidSearchPage(html, url) {
     rows.push({ no: br ? br[1] : x.no, claim: br ? x.no : '', date: x.date, info: x.info.replace(/\[[^\]]*\]/, ' ').replace(/&nbsp;/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 300), url: x.url });
   }
   const t = stripTags(html);
-  return { rows, state: rows.length ? 'found' : /данных по запросу не (обнаружено|найдено)/i.test(t) ? 'none' : /captcha|провер(очн|яющ)\S* (код|числ)|код с картинки/i.test(html) || pageBlocked(html) ? 'captcha' : 'unknown' };
+  return { rows, state: rows.length ? 'found' : CAP_BAD.test(html) ? 'captcha' : /данных по запросу не (обнаружено|найдено)/i.test(t) ? 'none' : /captcha|провер(очн|яющ)\S* (код|числ)|код с картинки/i.test(html) || pageBlocked(html) ? 'captcha' : 'unknown' };
 }
 async function uidSearch(body) {
   const uid = String(body.uid || '').trim().toUpperCase();
@@ -1334,7 +1358,7 @@ async function uidSearch(body) {
   const out = await Promise.all(items.map(async it => {
     const r = { inst: String(it.inst || '').slice(0, 10), site: hostOf(it.site), q: it.q, state: '', rows: [], open: uidSearchUrl(it.site, it.q, uid) };
     try {
-      const ask = async srv => { const url = uidSearchUrl(it.site, it.q, uid, srv), left = US_BUDGET_MS - (Date.now() - started); if (left < 3000) throw new Error('время поиска истекло');
+      const ask = async srv => { const url = capUrl(uidSearchUrl(it.site, it.q, uid, srv), capOf(it.cap)), left = US_BUDGET_MS - (Date.now() - started); if (left < 3000) throw new Error('время поиска истекло');
         let p = await fetchPageSmart(url, Math.min(45000, left));
         // v3.39: перегруженный сервер — ещё до двух попыток в пределах общего времени
         for (let i = 0; i < 2 && courtBusy(p); i++) { const pause = 2000 + i * 2000; if (US_BUDGET_MS - (Date.now() - started) < pause + 3000) break; await sleep(pause); p = await fetchPageSmart(url, Math.min(45000, US_BUDGET_MS - (Date.now() - started))); }
@@ -1488,7 +1512,7 @@ function myCasesPage(html, url) {
   const tot = text.match(/Всего по запросу найдено\D{0,12}(\d+)/i), ab = text.match(/записи с\s*(\d+)\s*по\s*(\d+)/i), nx = [...String(html || '').matchAll(/<a\b[^>]*>/gi)].map(x => decodeEntities(x[0])).find(x => /title\s*=\s*["']?Следующая страница/i.test(x));
   const none = /данных по запросу не (обнаружено|найдено)/i.test(text), p = nx && nx.match(/[?&]page=(\d+)/), vn = nx && nx.match(/[?&]vnkod=([0-9A-Za-z]{4,12})/);
   return { rows, bad, total: tot ? Number(tot[1]) : none ? 0 : -1, a: ab ? Number(ab[1]) : 0, b: ab ? Number(ab[2]) : 0, next: p ? Number(p[1]) : 0, vn: vn ? vn[1] : '', srvs: [...new Set([...String(html || '').matchAll(/srv_num=(\d)\b/g)].map(x => x[1]))].filter(x => x !== '0'),
-    state: rows.length || bad ? 'found' : none ? 'none' : /captcha|провер(очн|яющ)\S* (код|числ)|код с картинки/i.test(html) || pageBlocked(html) ? 'captcha' : 'unknown' };
+    state: rows.length || bad ? 'found' : CAP_BAD.test(html) ? 'captcha' : none ? 'none' : /captcha|провер(очн|яющ)\S* (код|числ)|код с картинки/i.test(html) || pageBlocked(html) ? 'captcha' : 'unknown' };
 }
 // Суды Москвы: один поиск портала — сразу по Мосгорсуду и всем районным. Портал ищет слово целиком и хранит инициалы: «Фамилия» и «Фамилия И.О.» находит,
 // «Фамилия Имя Отчество» — нет (проверено 27.12.2026), поэтому полное имя сокращается. Представителя портал показывает не во всех делах (27.12.2026 — только в материалах исполнения)
@@ -1513,7 +1537,7 @@ function mosCasesPage(html, url, page) {
       url: u.origin + u.pathname, court: mosCard({}, u.href).court || '', kind: (p[p.indexOf('cases') + 1] || '').slice(0, 40) });
   }
   const tot = text.match(/найдено записей:\s*(\d+)/i), none = !tb && /ничего не найдено/i.test(text), total = tot ? Number(tot[1]) : none ? 0 : -1, a = (page - 1) * MOS_ON_PAGE + 1, b = total > 0 ? Math.min(total, page * MOS_ON_PAGE) : 0;
-  return { rows, bad, total, a, b, next: b && b < total ? page + 1 : 0, vn: '', srvs: [], size: MOS_ON_PAGE, state: rows.length || bad ? 'found' : none ? 'none' : /smartcaptcha|не робот|код с картинки/i.test(text) || pageBlocked(html) ? 'captcha' : 'unknown' };
+  return { rows, bad, total, a, b, next: b && b < total ? page + 1 : 0, vn: '', srvs: [], size: MOS_ON_PAGE, state: rows.length || bad ? 'found' : CAP_BAD.test(html) ? 'captcha' : none ? 'none' : /smartcaptcha|не робот|код с картинки/i.test(text) || pageBlocked(html) ? 'captcha' : 'unknown' };
 }
 const mcName = v => { const n = String(v || '').replace(/\s+/g, ' ').trim().slice(0, 80); return n.replace(/[^А-Яа-яЁё]/g, '').length >= 3 && /^[А-Яа-яЁё][А-Яа-яЁё\-. ]+$/.test(n) ? n : ''; };
 // Запрос: { name, from: ГГГГ-ММ-ДД или '', items: [{ site, q, name?, srv?, page?, vn? }] }; q = 'mos' — все суды Москвы; name у строки — вместо общего. Ответ по каждой картотеке: state — found | none (сайт сам ответил
@@ -1534,12 +1558,13 @@ async function myCases(body) {
     if (i >= 2) throw new Error('сайт суда временно не отвечает (перегружен) — повторите позже'); await sleep(Math.min(2000 + i * 2000, Math.max(0, left())));
   } };
   const one = async (it, i) => {
-    const name = nameOf(it), mos = it.q === 'mos', urlOf = (srv, page, vn) => (mos ? mosCasesUrl(name, from, page) : myCasesUrl(it.site, it.q, name, from, srv, page, vn));
+    const name = nameOf(it), mos = it.q === 'mos', cap = mos ? null : capOf(it.cap), urlOf = (srv, page, vn) => (mos ? mosCasesUrl(name, from, page) : myCasesUrl(it.site, it.q, name, from, srv, page, vn));
     const srv = mcInt(it.srv, 9), first = mcInt(it.page, MC_PAGES); let vn = /^[0-9A-Za-z]{4,12}$/.test(String(it.vn || '')) ? String(it.vn) : '', page = first, seen = 0;
     const r = out[i] = { site: hostOf(it.site), q: it.q, name, srv, page: first, state: '', full: false, total: -1, rows: [], next: null, srvs: [], err: '', open: urlOf(srv, 1, '') };
     try {
       for (;;) {
-        const url = urlOf(srv, page, vn), p = await get(url), m = mos ? mosCasesPage(p.text, p.url || url, page) : myCasesPage(p.text, p.url || url);
+        const url = capUrl(urlOf(srv, page, vn), cap), p = await get(url), m = mos ? mosCasesPage(p.text, p.url || url, page) : myCasesPage(p.text, p.url || url);
+        if (m.state === 'captcha' && page !== first && !r.err) { r.next = { page, vn }; break; }
         // продолжение не распознано — прочитанное остаётся, но полным список не считается
         if (m.state !== 'found') { if (page === first) { r.state = m.state; r.total = m.total; r.full = m.state === 'none' && page === 1; if (page > 1) r.err = 'страница ' + page + ' не распознана'; } else r.err = 'страница ' + page + ' не распознана'; r.srvs = [...new Set(r.srvs.concat(m.srvs))].filter(x => x !== String(srv)); break; }
         r.state = 'found'; r.total = m.total; r.srvs = [...new Set(r.srvs.concat(m.srvs))].filter(x => x !== String(srv));
@@ -2520,7 +2545,7 @@ function matPage(html, url) {
     const id = (u.match(/[?&]case_id=(\d+)/) || [])[1]; if (!id || !sameCourtSite(u, url) || rows.some(x => x.id === id)) continue;
     const d = stripTags(m[0].slice(m[0].indexOf(a[0]) + a[0].length)).match(RE_DATE); rows.push({ id, no: stripTags(a[2]).replace(/\s+/g, ' ').trim().slice(0, 40), date: d ? egDate(d[1]) : '', url: u });
   }
-  return { rows, state: rows.length ? 'found' : /данных по запросу не (обнаружено|найдено)/i.test(stripTags(html)) ? 'none' : /captcha|провер(очн|яющ)\S* (код|числ)|код с картинки/i.test(html) || pageBlocked(html) ? 'captcha' : 'unknown' };
+  return { rows, state: rows.length ? 'found' : CAP_BAD.test(html) ? 'captcha' : /данных по запросу не (обнаружено|найдено)/i.test(stripTags(html)) ? 'none' : /captcha|провер(очн|яющ)\S* (код|числ)|код с картинки/i.test(html) || pageBlocked(html) ? 'captcha' : 'unknown' };
 }
 function matField(html, name) { const m = String(html || '').match(new RegExp('<td[^>]*>(?:(?!</td>)[\\s\\S])*?' + name + '(?:(?!</td>)[\\s\\S])*</td>\\s*<td[^>]*>([\\s\\S]*?)</td>', 'i')); return m ? stripTags(m[1]).replace(/&nbsp;/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 200) : ''; }
 // одно дело: { ...прежнее, tried, state, err, ok?, rows }, fresh — найденное впервые
@@ -2657,6 +2682,7 @@ export async function handler(event, context) {
       // v3.36 (O-292): дело в апелляции и кассации по УИД
       if (d.action === 'uidsearch') return fnResp(200, await uidSearch(d.body));
       if (d.action === 'mycases') return fnResp(200, await myCases(d.body)); // v3.47
+      if (d.action === 'captcha') return fnResp(200, await captchaForm(d.body)); // v3.49
       // v3.45 (O-380): материалы по УИД — что найдено и проверка одного дела сейчас
       if (d.action === 'matstate') return fnResp(200, { ok: true, items: await matState(await iamToken(context)), ver: COLLECTOR_VER });
       if (d.action === 'matcheck') return fnResp(200, await matCheck(d.body, context));
