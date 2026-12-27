@@ -24,6 +24,7 @@
 //
 //  Требуется Node.js 18+ (https://nodejs.org, версия LTS). Зависимостей нет.
 //
+//  v3.48: опубликованные судебные акты — полным текстом из карточки дела (вкладка «Судебные акты»), в Москве — файлом Word; нужен сервер 217.
 //  v3.47: «Найти мои дела» — действие mycases: дела по фамилии в картотеках суда, все страницы, «не проверено» отдельно от «ничего нет».
 //  v3.46: сайт суда — по имени домена целиком (не по окончанию); суд Москвы — по адресу страницы mos-gorsud.ru.
 //  v3.45: материалы по УИД после решения (судебные расходы и другие) — раз в три дня на сайте суда первой инстанции; действия matstate и matcheck.
@@ -117,7 +118,7 @@ import dns from 'node:dns';
 import tls from 'node:tls';
 import crypto from 'node:crypto';
 
-const COLLECTOR_VER = '3.47';
+const COLLECTOR_VER = '3.48';
 // v3.27 (аудит сборки 188, R6): сетевые послабления (самоподписанные и просроченные сертификаты, устаревший TLS у многих *.sudrf.ru) —
 // ТОЛЬКО у запросов к сайтам судов ГАС «Правосудие» и только через отдельный транспорт (courtDispatcher). Процесс целиком их больше не
 // получает: личный сервер (с кодом), хранилище (с IAM-токеном), Telegram, API Assist, СУДиДЕЛО и загрузка обновлений проверяют сертификаты.
@@ -668,6 +669,7 @@ function snapshotOf(events, at, src) {
   for (const e of events) {
     const raw = safeJson(e.raw);
     const it = { d: e.date, t: String(e.title || '').slice(0, 160), r: String(raw.result || '').slice(0, 160), k: e.eventType, c: e.courtNo || '' };
+    if (e.eventType === 'acttext' && raw.base) it.b = 1;
     if (e.eventType === 'complaint') { it.s = cmpStateOf(raw); it.x = String(e.raw || '').slice(0, 4000); }
     if (src && src.get(e.externalId)) it.u = src.get(e.externalId); // v3.41: ссылка — чтобы известное о деле перешло в недельный слепок
     items[e.externalId] = it;
@@ -689,7 +691,7 @@ function diffEvents(prev, events, todayISO) {
     const o = old[id];
     if (!o) {
       if (e.k === 'hearing' && e.d >= today) (byCaseNewFuture[e.c] = byCaseNewFuture[e.c] || []).push(e);
-      else if (e.k === 'notice') out.acts.push(e);
+      else if (e.k === 'notice' || (e.k === 'acttext' && !e.b)) out.acts.push(e);
       else if (e.k === 'caseflow') { out.newFlow.push(e); if (e.r && e.d >= since) out.results.push(e); }
       else if (e.k === 'complaint' && cmpFresh(e)) out.complaints.push({ ...e, chg: false });
       continue;
@@ -943,7 +945,7 @@ async function readCapped(r, max) {
   if (buf.length > max) throw pageTooBig(max);
   return buf;
 }
-async function fetchPage(url, timeoutMs) {
+async function fetchPage(url, timeoutMs, bin) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs || 25000);
   try {
@@ -970,7 +972,7 @@ async function fetchPage(url, timeoutMs) {
         cur = next; continue;
       }
       const buf = await readCapped(r, PAGE_MAX);
-      return { status: r.status, text: decodeBody(buf), url: cur };
+      return bin ? { status: r.status, buf: Buffer.from(buf), url: cur } : { status: r.status, text: decodeBody(buf), url: cur };
     }
   } finally { clearTimeout(timer); }
 }
@@ -1041,7 +1043,7 @@ async function collectRun(pack, cfg, logf, deadlineMs) {
   const queue = [...groups.values()].map(list => ({ busy: false, list: list.map(t => ({ ...t, r: rankOf(t) })).sort((a, b) => a.r < b.r ? -1 : a.r > b.r ? 1 : 0) }));
   stats.tried = new Map(); stats.read = new Set(); stats.left = 0; stats.off = 0; stats.offHosts = []; stats.why = new Map();
   // v3.43: счёт неудач сайта продолжается с прежней части цепочки: молчавший остаётся отложенным
-  stats.dead = {};
+  stats.dead = {}; stats.akts = new Map();
   const setOff = (g, host) => { stats.off += g.list.length; stats.offHosts.push({ host, n: g.list.length }); for (const x of g.list) stats.why.set(seenKey(x.c, x.l), 'сайт суда ' + host + ' не отвечает'); g.list = []; };
   for (const g of queue) { const host = hostOf(g.list[0].l.url); g.dead = stats.dead[host] = Number(pack.dead && pack.dead[host]) || 0; if (g.dead >= DEAD_MAX) setOff(g, host); }
   // v3.37 (Су5): номер суда, который стоит у разных дел программы (одинаковые номера в разных судах), — ключи их событий различаются
@@ -1142,6 +1144,13 @@ async function collectRun(pack, cfg, logf, deadlineMs) {
         if (!page.hearings.length && !page.acts.length && !flow.length && !cmpP.length && AA.mode !== 'primary' && await tryAA('таблицы не распознаны')) return;
         apply(page, flow, cardP, parseUid(r.text) || c.uid || '', '', cmpP);
         if (kind === 'sudrf') await extras(r.text, page, cardP, r.url);
+        // v3.48: судебные акты страницы; что уже известно — в pack.akts (слепок)
+        if (kind === 'sudrf' || kind === 'mos') {
+          const sk = seenKey(c, l), ctx = { number: c.number, uid: parseUid(r.text) || c.uid || '', courtNo: l.courtNo || (l.mat ? cardP.number || '' : c.courtNo) || '', stage: l.stage, url: l.url, judge: page.judge || cardP.judge || '', court: cardP.court || '', pageNo: cardP.number || '', pageUid: parseUid(r.text) || '' };
+          const x = await aktEvents(aktList(r.text, kind, r.url, cardP, todayISO()), ctx, { known: pack.akts && pack.akts[sk], wk: !!c.wk, timeoutMs: cfg.timeoutMs, pause: Math.min(delay, 1500), logf });
+          stats.akts.set(sk, x.known); stats.actTexts = (stats.actTexts || 0) + x.events.length; stats.actTextErrors = (stats.actTextErrors || 0) + x.errors;
+          for (const e of x.events) { mk(e); byId.set(e.externalId, e); }
+        }
       }
     } catch (e) {
       if (await tryAA(`сайт суда: ${errText(e)}`)) return;
@@ -1338,6 +1347,109 @@ async function uidSearch(body) {
     return r;
   }));
   return { ok: true, uid, results: out, ver: COLLECTOR_VER };
+}
+
+// ── v3.48 (O-485): опубликованные судебные акты ────────────────────────
+const AKT_MAX = 200000, AKT_FILE_MAX = 400000, AKT_BASE_DAYS = 30, AKT_FILES = 5;
+const AKT_MON = ['январ', 'феврал', 'март', 'апрел', 'ма', 'июн', 'июл', 'август', 'сентябр', 'октябр', 'ноябр', 'декабр'];
+const AKT_NOTEXT_RE = /текст[а-я]*\s+(?:[а-яё]+\s+){0,3}не\s+(?:опубликован|размещ|подлежит)/i;
+// только буквы: «Р Е Ш Е Н И Е» и «РЕШЕНИЕ» — одно слово
+const aktLetters = s => String(s || '').toLowerCase().replace(/ё/g, 'е').replace(/[^а-я]/g, '');
+const AKT_HEAD_RE = /^(именемроссийскойфедерации)?(апелляционн|кассационн|заочн|дополнительн|частн)?(?:ое|ый)?(решение|определение|постановление|приговор|судебныйприказ)(именемроссийскойфедерации|суда(?:апелляционной|кассационной)инстанции|поделуобадминистративномправонарушении|оназначенииадминистративногонаказания|опрекращениипроизводстваподелу\S{0,40}|ожалобе\S{0,60}|пожалобе\S{0,60}|поделу\S{0,20})?$/;
+const AKT_NOUN = { 'решение': 'Решение', 'определение': 'Определение', 'постановление': 'Постановление', 'приговор': 'Приговор', 'судебныйприказ': 'Судебный приказ' };
+// текст блока: абзацы — строками; перенос строки внутри разметки — пробел, а не новый абзац
+function aktText(html) {
+  const t = String(html || '').replace(/<!--[\s\S]*?-->/g, ' ').replace(/<(script|style|title|head)\b[\s\S]*?<\/\1\s*>/gi, ' ').replace(/\s+/g, ' ').replace(/<br\s*\/?>|<\/?(?:p|div|tr|li|h\d|table|ul|ol|blockquote|pre)\b[^>]*>/gi, '\n').replace(/<\/t[dh]\s*>/gi, ' ');
+  return decodeEntities(t.replace(/<\/?[a-z!][^>]*>/gi, '')).split('\n').map(x => x.replace(/[\s ]+/g, ' ').trim()).filter(Boolean).join('\n');
+}
+// блоки вкладки «Судебные акты»: [{ label, html }]; конец блока — конец вложенного документа (если он в блоке начат: </body> самой страницы — не он), иначе — парный </div>
+function aktBlocks(html) {
+  const h = String(html || ''), at = [...h.matchAll(/<div\b[^>]*\bid\s*=\s*["']?cont_doc(\d+)["']?[^>]*>/gi)], out = [];
+  at.forEach((m, i) => {
+    const from = m.index + m[0].length, seg = h.slice(from, i + 1 < at.length ? at[i + 1].index : h.length), b = /<body\b/i.test(seg.slice(0, Math.max(0, seg.search(/<\/body\s*>/i)))) ? seg.search(/<\/body\s*>/i) : -1; let end = b;
+    if (b < 0) { let dep = 1, x; const re = /<(\/?)div\b[^>]*>/gi; while (dep && (x = re.exec(seg))) { dep += x[1] ? -1 : 1; if (!dep) end = x.index; } }
+    const li = h.match(new RegExp('<li\\b[^>]*\\bid\\s*=\\s*["\']?tab_doc' + m[1] + '["\']?[^>]*>([\\s\\S]*?)</li>', 'i')), lab = li ? (stripTags(li[1]).match(/\(([^)]{3,60})\)/) || [])[1] || '' : '';
+    out.push({ label: lab, html: end < 0 ? '' : seg.slice(0, end) });
+  });
+  return out;
+}
+// вид акта — по заголовку самого текста; нет заголовка — по подписи вкладки («Решения» → «Решение»)
+function aktKind(text, label) {
+  for (const line of String(text || '').split('\n').slice(0, 40)) {
+    if (line.length > 140) continue; const m = aktLetters(line).match(AKT_HEAD_RE); if (!m) continue;
+    const noun = AKT_NOUN[m[3]], adj = m[2] && m[3] !== 'судебныйприказ' ? m[2][0].toUpperCase() + m[2].slice(1) + (m[3] === 'приговор' ? 'ый' : 'ое') : ''; return adj ? adj + ' ' + noun.toLowerCase() : noun;
+  }
+  const l = aktLetters(label), k = [['судебныйприказ', /приказ/], ['решение', /решени/], ['определение', /определени/], ['постановление', /постановлени/], ['приговор', /приговор/]].find(x => x[1].test(l));
+  return k ? AKT_NOUN[k[0]] : 'Судебный акт';
+}
+function aktDates(text) {
+  const out = [];
+  for (const m of String(text || '').slice(0, 2500).matchAll(/(\d{1,2})[»"\s]+(январ|феврал|март|апрел|ма|июн|июл|август|сентябр|октябр|ноябр|декабр)[а-я]{1,2}\s+(\d{4})|(\d{1,2}\.\d{1,2}\.\d{4})/gi)) {
+    const iso = m[4] ? isoOf(m[4]) : m[3] + '-' + String(AKT_MON.indexOf(m[2].toLowerCase()) + 1).padStart(2, '0') + '-' + m[1].padStart(2, '0');
+    if (/^(19|20)\d\d-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/.test(iso || '')) out.push(iso);
+  }
+  return out;
+}
+// только резолютивная часть: так названа в начале текста или в коротком тексте есть «решил», а «установил» нет
+function aktPart(text, kind) {
+  if (/приказ/i.test(kind)) return false; const t = String(text || ''); if (/резолютивн\S* част/i.test(t.slice(0, 500))) return true;
+  const l = aktLetters(t); return t.length < 5000 && /решил|определил|постановил|приговорил/.test(l) && !/установил|мотивировочн/.test(l);
+}
+// акты страницы: [{ kind, part, date, text, len } | { kind, part, date, file: адрес }]
+function aktList(html, site, url, card, today) {
+  const out = [];
+  if (site === 'mos') {
+    for (const m of String(html || '').matchAll(/<tr\b[\s\S]*?<\/tr>/gi)) {
+      const href = (m[0].match(/href\s*=\s*["']([^"']*\/docs\/content\/[^"']+)["']/i) || [])[1]; if (!href) continue;
+      const td = [...m[0].matchAll(/<td\b[^>]*>([\s\S]*?)<\/td>/gi)].map(x => stripTags(x[1])), dm = (td[0] || '').match(RE_DATE); let u = ''; try { u = new URL(decodeEntities(href), url).href; } catch (e) { continue; }
+      if (!dm || hostKind(u) !== 'mos' || !sameCourtSite(url, u)) continue;
+      const lab = norm(td[1] || '') || 'Судебный акт', name = /[а-яё]/.test(lab) ? lab : lab[0] + lab.slice(1).toLowerCase();
+      out.push({ kind: name.slice(0, 120), part: /резолютивн/i.test(lab), date: isoOf(dm[1]), file: u });
+    }
+    return out;
+  }
+  const blocks = aktBlocks(html), done = card && card.decided || '';
+  for (const b of blocks) {
+    const text = aktText(b.html); if (text.length < 200 || AKT_NOTEXT_RE.test(text.slice(0, 600)) || !/[а-яё]{4}/i.test(text)) continue;
+    const kind = aktKind(text, b.label), ds = aktDates(text).filter(x => !today || x <= today);
+    out.push({ kind, part: aktPart(text, kind), date: ds.includes(done) ? done : ds[0] || done || '', text: text.slice(0, AKT_MAX), len: text.length });
+  }
+  return out;
+}
+const aktExt = b => { const h = b.subarray(0, 5).toString('latin1'); return b.length > 8 && b.readUInt32BE(0) === 0xD0CF11E0 ? 'doc' : h.startsWith('PK\x03\x04') ? 'docx' : h === '%PDF-' ? 'pdf' : h === '{\\rtf' ? 'rtf' : ''; };
+// какой акт просит программа: дата, вид и номер из его externalId, без отметок рассмотрения
+const aktWant = id => (String(id || '').replace(/\|[cnp]:[^|]*/g, '').match(/([^|]*\|-\|akt:.*)$/) || [])[1] || '';
+// карточка на сайте суда — в ключе события: у двух судов совпадают и номер дела, и дата, и вид акта
+const aktCard = url => { try { const u = new URL(url); return h8(u.hostname + '/' + (u.searchParams.get('case_id') || u.searchParams.get('case_uid') || u.pathname)).slice(0, 8); } catch (e) { return ''; } };
+// события acttext. o.known — что уже было на этой ссылке ({ ключ: { h, f, b } }); нет — первое чтение. o.hand — чтение по кнопке: все акты;
+// o.want — акт, у которого нужен текст, o.wantH — его отпечаток. Прежний акт узнаётся по содержанию, а не по месту на странице: суд добавил акт того же
+// дня или в карточке появилась дата — ключ прежнего не меняется. Акт, пропавший со страницы, из памяти не уходит. Ответ: { events, known, errors }
+async function aktEvents(list, ctx, o) {
+  const today = todayISO(), known = {}, events = [], no = ctx.courtNo || '', from = shiftISO(today, -AKT_BASE_DAYS); let errors = 0, files = 0;
+  const byH = new Map(o.hand ? (o.want && o.wantH ? [[o.wantH, o.want.replace('|-|akt:', '|')]] : []) : Object.entries(o.known || {}).map(([k, v]) => [v.h, k])), taken = new Set(), keys = new Map();
+  for (const a of list) { const k = byH.get(h8(a.file || a.text)); if (k && !taken.has(k)) { taken.add(k); keys.set(a, k); } }
+  for (const a of list) if (!keys.has(a)) { const k0 = (a.date || '-') + '|' + a.kind.toLowerCase().replace(/[^а-яёa-z0-9]+/g, '-').slice(0, 60) + (a.part ? '|рез' : ''); let k = k0, n = 2; while (taken.has(k)) k = k0 + '|' + n++; taken.add(k); keys.set(a, k); }
+  // файлов больше, чем за один раз, — каждый обход начинает с другого: недоступные не загораживают остальные
+  const turn = !o.hand && list.filter(a => a.file).length > AKT_FILES ? Math.floor(Date.now() / 36e5) % list.length : 0;
+  for (const a of list.slice(turn).concat(list.slice(0, turn))) {
+    const key = keys.get(a), was = o.known && o.known[key], h = h8(a.file || a.text), base = !!o.hand || !!(o.wk && was && was.b), first = (was && was.f) || today, ext = key.replace('|', '|-|akt:'), full = o.hand ? o.want === ext : !base;
+    if (was && was.h === h) { known[key] = was; continue; }
+    // первое чтение: давние акты запоминаются, свежие приходят; дело, которое проверяется раз в неделю, завершено — его прежние акты не присылаются вовсе
+    if (!o.hand && !o.known && (o.wk || !a.date || a.date < from)) { known[key] = { h, f: first, b: 1 }; continue; }
+    const info = { st: ctx.stage || '', url: ctx.url || '', kind: a.kind, first, h, ...(ctx.pageNo ? { no: ctx.pageNo } : {}), ...(ctx.pageUid ? { pu: 1 } : {}), ...(a.part ? { part: 1 } : {}), ...(base ? { base: 1 } : {}), ...(a.date ? {} : { nodate: 1 }), ...(a.len ? { len: a.len } : {}) }, add = {};
+    if (full && a.file) {
+      const lost = why => { errors++; if (o.logf) o.logf(`   файл акта ${a.date}: ${why}`); if (was) known[key] = was; };
+      if (files >= AKT_FILES) { lost('за один раз — не больше ' + AKT_FILES + ' файлов, остальные — при следующем обходе'); continue; } files++;
+      let r = null; try { await sleep(o.pause || 0); r = await fetchPage(a.file, o.timeoutMs, true); } catch (e) { lost(errText(e)); continue; }
+      const x = r.status < 400 && r.buf ? aktExt(r.buf) : ''; if (!x) { lost('сайт не отдал файл (HTTP ' + r.status + ')'); continue; }
+      info.file = x; info.size = r.buf.length; if (r.buf.length <= AKT_FILE_MAX) add.actFile = r.buf.toString('base64'); else info.big = 1;
+    } else if (full) add.actText = a.text;
+    known[key] = { h, f: first, ...(base ? { b: 1 } : {}) };
+    events.push({ externalId: `sud|${no || ctx.number || ctx.url}|${ext}|c:${aktCard(ctx.url)}`, title: `Опубликован судебный акт: ${a.kind}${a.part ? ' (резолютивная часть)' : ''}${a.date ? ' от ' + a.date.split('-').reverse().join('.') : ''}`, date: a.date || first, eventType: 'acttext',
+      courtNo: no, caseUid: ctx.uid || '', judge: ctx.judge || '', source: 'Коллектор судов', crmNumber: ctx.number || '', court: ctx.court || '', raw: JSON.stringify(info), ...add });
+  }
+  for (const [k, v] of Object.entries(o.known || {})) if (!known[k]) known[k] = v;
+  return { events, known, errors };
 }
 
 // ── v3.47 (O-483): «Найти мои дела» ────────────────────────────────────
@@ -2033,6 +2145,7 @@ async function cloudCollect(context, reason, opt) {
   if (since) pack.done = (c, l) => (c.wk ? '' : seenOld[seenKey(c, l)] || '') >= since;
   // прежние части этой же цепочки: их итоги складываются с нынешними — иначе последняя часть выдала бы частичный сбор за полный
   if (part) pack.dead = part.dead;
+  pack.akts = (prevState && prevState.akts) || {};
   const { events, stats } = await collectRun(pack, cfg, logf, deadline), P = k => (part && Number(part[k])) || 0, ownFailed = stats.failed;
   if (part) {
     for (const [k, f] of [['pages', 'pages'], ['flowRows', 'flowRows'], ['blocked', 'blocked'], ['unparsed', 'unparsed'], ['failed', 'failedCount'], ['linkMismatch', 'linkMismatch'], ['kadViaSudodelo', 'kadViaSudodelo'], ['kadCreated', 'kadCreated'], ['actTexts', 'actTexts'], ['actTextErrors', 'actTextErrors'], ['judgeDays', 'judgeDays']]) stats[k] = (Number(stats[k]) || 0) + P(f);
@@ -2081,6 +2194,8 @@ async function cloudCollect(context, reason, opt) {
     if (pack.done && pack.done(c, l)) { if (!was.at) continue; wait[k] = was; } else wait[k] = { at: was.at || status.at, why: stats.why.get(k) || was.why || 'до ссылки не дошла очередь' };
     if (Date.parse(status.at) - Date.parse(wait[k].at) >= 24 * 3600000) stale.push({ number: c.number, stage: l.stage, since: wait[k].at, why: wait[k].why });
   }
+  // v3.48: известные акты — по ссылкам перечня; непрочитанная ссылка держит прежнюю запись
+  nextState.akts = {}; for (const c of pack.cases.concat(pack.weekly)) for (const l of c.links) { const k = seenKey(c, l), a = stats.akts.get(k) || pack.akts[k]; if (a) nextState.akts[k] = a; }
   nextState.run = status.at; nextState.wait = wait; stale.sort((a, b) => a.since < b.since ? -1 : 1); status.staleCount = stale.length; status.stale = stale.slice(0, 60);
   const pend = [...missU].filter(u => !Object.keys(prevItems).length || pendOld.has(u)); if (pend.length) nextState.pending = pend;
   if (stateBad) status.noState = 1;
@@ -2145,7 +2260,7 @@ async function collectOne(body) {
   // v3.18 (урок 99): о СУДиДЕЛО — только когда ключ задан; без него называется путь, который действительно работает
   if (kind === 'kad') return { ok: false, error: (ENV.SUDODELO_API_KEY ? 'КАД Арбитр: карточка читается через СУДиДЕЛО при плановом сборе' : 'КАД Арбитр не отдаёт карточку дела скриптам — коллектор её не читает; карточку читает приложение для Android (кнопка «Карточка КАД» в деле)') };
   const timeoutMs = Number(ENV.TIMEOUT_MS) || 25000;
-  let card, page, flow, via = 'сайт суда', cmp = [], match = null;
+  let card, page, flow, via = 'сайт суда', cmp = [], match = null, akts = [], aktErr = 0, aktUid = '';
   const viaAA = async () => { const j = await aaFetchCase(url, timeoutMs); const m = aaToPage(j); card = m.card; page = m.page; flow = m.flow; via = 'API Assist'; }; // v3.13
   if (kind === 'sudrf' && aaEnabled() && AA.mode === 'primary') { try { await viaAA(); } catch (e) { /* ниже — сайт суда */ } }
   if (!page) {
@@ -2156,7 +2271,7 @@ async function collectOne(body) {
     const pm = bad ? null : pageMatchesCase(r.text, { courtNo }, { uid: uidIn, numbers });
     if (pm && !pm.ok) { const found = pm.found; return found.length ? { ok: false, error: `ссылка ведёт на другое дело: на странице номер ${found.join(', ')}, а в деле ${pm.known.join(', ')}${uidIn ? ' (и УИД дела на странице нет)' : ''}`, mismatch: true, found } : { ok: false, error: `страница не распознана: на ней нет номера дела ${courtNo} — получено ${pageBrief(r)}`, unparsed: true }; }
     if (pm && (pm.byUid || pm.byOther)) match = { byUid: pm.byUid, byOther: pm.byOther, found: pm.found, link: courtNo };
-    if (!bad) { card = mosCard(parseCaseCard(r.text), url); page = parseCasePage(r.text); flow = parseFlow(r.text); cmp = parseComplaints(r.text); }
+    if (!bad) { card = mosCard(parseCaseCard(r.text), url); page = parseCasePage(r.text); flow = parseFlow(r.text); cmp = parseComplaints(r.text); akts = aktList(r.text, kind, r.url, card, todayISO()); aktUid = parseUid(r.text) || ''; }
     if ((bad || (!page.hearings.length && !page.acts.length && !flow.length && !cmp.length)) && kind === 'sudrf' && aaEnabled() && AA.mode !== 'primary') { try { await viaAA(); } catch (e) { if (bad) return { ok: false, error: `сайт суда не отдал страницу (HTTP ${r ? r.status : '—'}); ${errText(e)}` }; } }
     else if (bad) return { ok: false, error: `сайт суда не отдал страницу (HTTP ${r ? r.status : '—'})` };
   }
@@ -2164,13 +2279,15 @@ async function collectOne(body) {
   const ctx = { number, uid: card.uid || '', courtNo: courtNo || card.number || '', stage, url, sinceDays: full ? 36500 : 45, allPast: full, judge: page.judge || card.judge || '', court: card.court || '' };
   // v3.20: события жалоб; match — номер своей инстанции на странице не найден, дело узнано по УИД или другому номеру
   const today0 = todayISO(), events = [...buildEvents(page, { ...ctx, today: today0 }), ...buildFlowEvents(flow, ctx), ...buildComplaintEvents(cmp, ctx)];
+  // v3.48: акты дела — все, с отметкой base и без текста; текст или файл — только у того, который просит программа (act — его externalId)
+  if (akts.length) { const x = await aktEvents(akts, { ...ctx, pageNo: (card && card.number) || '', pageUid: aktUid }, { hand: true, want: aktWant(body.act), wantH: String(body.actH || ''), timeoutMs, pause: 500, logf: () => {} }); events.push(...x.events); aktErr = x.errors; }
   // v3.37 (Су3): список будущих заседаний — когда таблица заседаний на странице узнана
   if (page.hearings.length) events.push(hearListEvent([], ctx, today0));
   // v3.32: события ссылки рассмотрения — с его id (ключ «|p:<id>»), как в плановом сборе; v3.37 (Су5): общий номер — отметка дела
   const dupNo = body.dupNo === true || body.dupNo === '1';
   for (const e of events) { if (dupNo && !/^jd\|/.test(e.externalId)) e.externalId += '|n:' + h8(number); pidMark(e, pid, cpid); }
   { const hl = events.find(e => e.eventType === 'hearlist'); if (hl) { const r0 = JSON.parse(hl.raw); const fu = events.filter(e => e.eventType === 'hearing' && e.date >= today0).map(e => e.externalId); r0.ids = fu.slice(0, 100); if (fu.length > 100) r0.more = true; hl.raw = JSON.stringify(r0); hl.title = hl.title.replace(/\d+$/, String(r0.ids.length)); } }
-  return Object.assign({ ok: true, card, events, hearings: page.hearings.length, flow: flow.length, complaints: cmp.length, via, ver: COLLECTOR_VER, matOk: true }, mat ? { mat: '1' } : {}, pid ? { pid } : {}, match ? { match } : {});
+  return Object.assign({ ok: true, card, events, hearings: page.hearings.length, flow: flow.length, complaints: cmp.length, via, ver: COLLECTOR_VER, matOk: true, ...(aktErr ? { aktErr } : {}) }, mat ? { mat: '1' } : {}, pid ? { pid } : {}, match ? { match } : {});
 }
 // v3.33 (O-178): контакты суда со страницы суда. Страница — по ссылке дела: sudrf.ru — «Общая информация», суды Москвы — страница суда,
 // арбитражный суд — главная его сайта. Мировые судьи и kad.arbitr.ru не читаются (O-180), причина — в ответе.
