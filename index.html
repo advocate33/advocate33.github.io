@@ -10,8 +10,8 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Санегор">
 <link rel="manifest" id="manifest-placeholder">
-<meta name="build" content="27.12.2026 07:35 · a334ea88">
-<meta name="build-no" content="516">
+<meta name="build" content="27.12.2026 08:33 · 94555994">
+<meta name="build-no" content="520">
 <meta name="theme-color" content="#172c48">
 <title>Санегор</title>
 <style>
@@ -2688,6 +2688,12 @@ function mergeClientPair(m, x, y, ch) {
   for (const k of ['client', 'clientId']) { if (s[k] === undefined) delete m[k]; else m[k] = s[k]; if (st(s, k)) ch[k] = st(s, k); else delete ch[k]; }
 }
 function mergeRestored(m, x, y) { const R = Math.max(Number(x._restoredAt || 0), Number(y._restoredAt || 0)); if (R) m._restoredAt = R; }
+const POA_REVOKE_F = ['revoked', 'revokedAt', 'revokeReason'];
+function mergePoaRevoke(m, x, y, ch) {
+  if (!('revokedAt' in x || 'revokedAt' in y) || !('revoked' in x || 'revoked' in y)) return;
+  const st = r => Math.max(...(r.revoked ? POA_REVOKE_F : ['revoked']).map(k => Number((r._ch || {})[k] || 0))), pr = r => JSON.stringify(POA_REVOKE_F.map(k => r[k] === undefined ? null : r[k])), d = st(x) - st(y), s = d ? (d > 0 ? x : y) : (pr(x) <= pr(y) ? x : y);
+  const t = st(s); for (const k of POA_REVOKE_F) { if (s[k] === undefined) delete m[k]; else m[k] = s[k]; if (t) ch[k] = t; else delete ch[k]; }
+}
 function mergeByFields(cur, rec) {
   const newer = recNewer(cur, rec), older = newer === rec ? cur : rec;
   const m = JSON.parse(JSON.stringify(newer)); mergeRestored(m, newer, older); const chN = newer._ch || {}, chO = older._ch || {}; const ch = Object.assign({}, chO, chN);
@@ -2704,7 +2710,7 @@ function mergeByFields(cur, rec) {
     if (tO || tN) ch[k] = Math.max(tO, tN);
   }
   for (const f of Object.keys(dels)) if (Array.isArray(m[f])) m[f] = m[f].filter(x => !(x && dels[f][x.id] > Number(x.createdAt || 0)));
-  finMergeFormula(m, newer, older); mergeClientPair(m, newer, older, ch);
+  finMergeFormula(m, newer, older); mergeClientPair(m, newer, older, ch); if (typeof mergePoaRevoke === 'function') mergePoaRevoke(m, newer, older, ch);
   if (Array.isArray(m.payments) && typeof finRecalc === 'function' && (m.payments.length || !(Number(m.paid) > 0) || Object.keys(dels.payments || {}).length)) finRecalc(m);
   else if (typeof finRecalc === 'function' && Number(m.paid) > 0 && (Array.isArray(m.payments) || m.amount !== newer.amount)) { const t = { amount: m.amount, payments: [{ sum: Number(m.paid) }] }; finRecalc(t); m.status = t.status; }
   m._ch = ch; m._upd = Math.max(newer._upd || 0, older._upd || 0) + 1;
@@ -6815,6 +6821,7 @@ async function nextSnapSend(enc, baseVer, encDelta, slot) {
 }
 async function nextServerPush(slot) {
   const S = slot ? SRV2 : SRV, D = slot ? SRVDB2 : SRVDB, sk = k => slot ? k + '_s2' : k, note = (k, e) => slot ? srvNote(slot, k, e) : srvdbNote(k, e);
+  if (typeof dbAside === 'function' && dbAside()) return { ok: false, error: 'в демонстрации и учебной базе обмен с сервером отключён — откройте свою базу' };
   if (NEXT_SYNC.busy) return { ok: false, error: 'идёт обмен с сервером — дождитесь его окончания' };
   if (!S.url || !S.secret) return { ok: false, error: slot ? 'сначала укажите адрес и код запасного сервера' : 'сначала укажите адрес сервера и секретный код' };
   if (!SRVDB.pass) return { ok: false, error: 'сначала укажите пароль шифрования' };
@@ -7444,8 +7451,8 @@ function srvRemindTaskItem(t, full) {
 }
 const SRV_REMIND_POA_STEPS = [30, 7, 0];
 function srvRemindPoaItems(p, today, toIso, full) {
-  if (!p || p._deleted || p.revoked) return [];
-  const until = poaUntil(p); if (!/^\d{4}-\d{2}-\d{2}$/.test(until || '')) return [];
+  if (!p || p._deleted || (p.revoked && !(p.issued && typeof poaRevLater === 'function' && poaRevLater(p, today)))) return [];
+  const until = typeof poaEnd === 'function' ? poaEnd(p) : poaUntil(p); if (!/^\d{4}-\d{2}-\d{2}$/.test(until || '')) return [];
   const num = String(p.caseNum || '').trim(), who = full ? 'Доверенность ' + String(p.clientName || 'без доверителя').slice(0, 80) + (num ? ' по делу ' + num : '') : (num ? 'Доверенность по делу ' + num : 'Доверенность без дела');
   return SRV_REMIND_POA_STEPS.map(n => ({ n, date: addDaysLocalISO(until, -n) })).filter(x => x.date >= today && x.date <= toIso)
     .map(x => ({ id: 'p:' + p.id + ':' + x.n, date: x.date, title: who + (x.n ? ' действует до ' + fmtDate(until) : ' — последний день действия ' + fmtDate(until)), text: '' }));
@@ -7774,10 +7781,11 @@ function calFeedModel(data, today, anon, opt) {
   }));
   return out.sort((a, b) => (a.date + (a.time || '99')).localeCompare(b.date + (b.time || '99')) || a.uid.localeCompare(b.uid));
 }
-function calFeedText(items, stampTs, today) {
+const CALF_ANON = 'X-SANEGOR-ANON:1';
+function calFeedText(items, stampTs, today, anon) {
   const stamp = new Date(stampTs || Date.now()).toISOString().replace(/[-:]/g, '').slice(0, 15) + 'Z';
   const tz = typeof tzId === 'function' ? tzId() : '';
-  const head = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//CRM Advokata//RU', 'CALSCALE:GREGORIAN', 'METHOD:PUBLISH', 'X-WR-CALNAME:Санегор'].concat(tz ? ['X-WR-TIMEZONE:' + tz].concat(calFeedVtz(tz, tzOffsetMin(tz))) : []), tail = 'END:VCALENDAR';
+  const head = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//CRM Advokata//RU', 'CALSCALE:GREGORIAN', 'METHOD:PUBLISH', 'X-WR-CALNAME:Санегор'].concat(anon ? [CALF_ANON] : [], tz ? ['X-WR-TIMEZONE:' + tz].concat(calFeedVtz(tz, tzOffsetMin(tz))) : []), tail = 'END:VCALENDAR';
   let text = head.map(calFeedFold).join('\r\n'), n = 0;
   const evs = items.map(it => {
     const dt = calFeedDt(it.date, it.time, it.min, tz);
@@ -7797,10 +7805,10 @@ async function calFeedBuild(nowTs) {
     if (typeof hearingsAt === 'function') data.hearings = hearingsAt(data.hearings, data.cases); // O-10: next/courttz.js
   const today = !nowTs && typeof tzNow === 'function' && typeof localISO === 'function' ? localISO(tzNow()) : typeof todayISO === 'function' && !nowTs ? todayISO() :(() => { const d = new Date(nowTs || Date.now()); return d.getFullYear() + '-' + calFeedP2(d.getMonth() + 1) + '-' + calFeedP2(d.getDate()); })();
   const past = calFeedPast(), items = calFeedModel(data, today, calFeedAnon(), past ? { from: calFeedPastFrom(today, past), marks: true } : undefined); CALF.lastBuild = Date.now();
-  return Object.assign(calFeedText(items, nowTs, today), { items });
+  return Object.assign(calFeedText(items, nowTs, today, calFeedAnon()), { items });
 }
 async function calFeedHash(ics) {
-  const src = String(SRV.url || '') + '\n' + String(ics).replace(/\r\nDTSTAMP:[^\r]*/g, '');
+  const src = String(SRV.url || '') + '\n' + String(ics).replace(/\r\nDTSTAMP:[^\r]*/g, '').replace('\r\n' + CALF_ANON, '');
   const d = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(src)));
   return Array.from(d, b => b.toString(16).padStart(2, '0')).join('');
 }
@@ -7827,11 +7835,16 @@ async function calFeedSrvSame(h) {
   if (!calFeedAnon() || typeof fetch !== 'function') return true;
   if (Date.now() - (CALF.seenAt || 0) < CALF_SEEN_MS) return true;
   calFeedSeenLater();
-  try { const u = await calFeedUrl(); if (!u) return true; const r = await fetch(u, { cache: 'no-store' }); if (!r || !r.ok) return true; const t = await r.text(); CALF.seenAt = Date.now(); return !/^BEGIN:VCALENDAR/.test(t) || (await calFeedHash(t)) === h; }
+  try { const u = await calFeedUrl(); if (!u) return true; const r = await fetch(u, { cache: 'no-store' }); if (!r || !r.ok) return true; const t = await r.text(); CALF.seenAt = Date.now();
+    return !/^BEGIN:VCALENDAR/.test(t) || t.split(/\r?\n/, 40).includes(CALF_ANON) || (await calFeedHash(t)) === h; }
   catch (e) { logErr('cal:seen', e); return true; }
 }
 async function calFeedPublish(force) {
   if (!calFeedSrvOk()) return { ok: false, error: 'сначала подключите личный сервер («Синхронизация», шаг 1)' };
+  if (!force && typeof nextAutoOn === 'function' && nextAutoOn() && !NEXT_AUTO.fresh) {
+    if (!CALF.waitPull) { CALF.waitPull = true; nextAfterPull(() => { CALF.waitPull = false; return calFeedPublish(false); }); }
+    return { ok: true, same: true, wait: true };
+  }
   if (CALF.busy) { try { await CALF.busy; } catch (e) { logErr('cal:wait', e); } }
   const run = (async () => {
     let b; try { b = await calFeedBuild(); } catch (e) { logErr('cal:build', e); return { ok: false, error: 'не удалось прочитать записи на этом устройстве — лента на сервере оставлена прежней' }; }
@@ -8352,6 +8365,7 @@ async function devrAlarmsSync(silent) {
   try { return await run; } finally { if (DEVR_SYNC === run) DEVR_SYNC = null; }
 }
 async function devrAlarmsSend(silent) {
+  if (typeof dbAside === 'function' && dbAside()) { if (!silent) toast('Это не ваша рабочая база — напоминания устройства не меняются', true); return 0; }
   if (!devrAlarms()) { if (!silent) toast('Напоминания по расписанию работают в приложении для Android и в приложении для компьютера', true); return 0; }
   let n = 0;
   try {
@@ -8478,7 +8492,7 @@ function widgetModel(d, now) {
   return { v: 1, to, days: days.filter(x => x.rows.length) };
 }
 async function widgetSync() {
-  if ((typeof drillOn === 'function' && drillOn()) || !widgetCount()) return false;
+  if ((typeof dbAside === 'function' && dbAside()) || !widgetCount()) return false;
   const read = typeof getAllRaw === 'function' ? async s => (await getAllRaw(s)).filter(x => x && !x._deleted) : getAll;
   try { const d = {}; for (const st of WIDGET_STORES) d[st] = await read(st); if (typeof hearingsAt === 'function') d.hearings = hearingsAt(d.hearings, d.cases); AndroidApp.widgetFeed(JSON.stringify(widgetModel(d, typeof tzNow === 'function' ? tzNow() : new Date()))); return true; } catch (e) { logErr('widget:sync', e); return false; }
 }
@@ -8651,6 +8665,12 @@ function backupSizeNote(bytes) {
   if (bytes > BACKUP_WARN) return `Копия ${backupMb(bytes)} МБ — восстановление займёт несколько минут`;
   return '';
 }
+function backupRowsNote(data) {
+  let total = 0; const over = [];
+  for (const [st, rows] of Object.entries(data || {})) { const n = Array.isArray(rows) ? rows.length : 0; total += n; if (n > 50000) over.push(((typeof PREVIEW_TITLES === 'object' && PREVIEW_TITLES[st]) || st) + ' — ' + n.toLocaleString('ru-RU')); }
+  if (!over.length && total <= 200000) return '';
+  return 'Из этой копии базу не восстановить: записей больше, чем принимает программа (' + (over.length ? over.join('; ') + ' при пределе 50 000 в разделе' : total.toLocaleString('ru-RU') + ' при пределе 200 000') + '). Удалите лишнее и сохраните копию ещё раз';
+}
 const BACKUP_NEW_PASS = 12;
 function backupPassCheck(p1, p2) {
   if (Array.from(String(p1 || '')).length < BACKUP_NEW_PASS) return 'Пароль копии — не короче ' + BACKUP_NEW_PASS + ' знаков: удобно взять три-четыре слова подряд';
@@ -8752,7 +8772,7 @@ async function backupSrvConnect(parsed) {
   localStorage.removeItem('crm_next_srv_checked'); if (typeof SRVDB === 'object') SRVDB.ver = 0;
   const ck = await nextServerCheck();
   const en = ck.ok && ck.dbVer && typeof syncEnableAuto === 'function' ? await syncEnableAuto('подключение из копии') : { ok: false };
-  return ck.ok ? { ok: true, text: ' Сервер из копии подключён' + (en.ok ? ', обмен включён.' : '.') } : { ok: false, text: ' Сервер из копии записан, но связи с ним нет: ' + ck.error + '. Проверить — «Синхронизация» → «Сохранить и проверить связь».' };
+  return ck.ok ? { ok: true, text: ' Сервер из копии подключён' + (en.ok ? ', обмен включён.' : ', но обмен ещё не включён: «Синхронизация» → «Включить обмен»' + (en.error ? ' (' + String(en.error).slice(0, 100) + ')' : '') + '.') } : { ok: false, text: ' Сервер из копии записан, но связи с ним нет: ' + ck.error + '. Проверить — «Синхронизация» → «Сохранить и проверить связь».' };
 }
 function backupExtraCounts(parsed) {
   const st = (parsed && parsed.settings) || {}, n = k => { try { const v = JSON.parse(st[k] || 'null'); return Array.isArray(v) ? v.length : v && typeof v === 'object' ? Object.keys(v).length : 0; } catch (e) { return 0; } };
@@ -8796,7 +8816,7 @@ async function backupPreviewModel(text, pass) {
   let safe = null;
   if (block === 'blobs') { try { safe = await backupSafePrepare({ parsed: checked.parsed, verify }); const sd = await mergeIncoming(JSON.parse(JSON.stringify(safe.plan)), false, backupMergeOpts({ dryRun: true })); safe.added = sd.added; safe.updated = sd.updated; safe.skipped = sd.skipped; } catch (e) { logErr('backup:safe-preview', e); safe = null; } }
   let restore = null; try { restore = backupRestoreReport(checked.parsed.data); } catch (e) { logErr('backup:restore-report', e); }
-  const srv = backupSrvModel(checked.parsed, encrypted, typeof SRV === 'object' ? SRV : null, typeof drillOn === 'function' && drillOn());
+  const srv = backupSrvModel(checked.parsed, encrypted, typeof SRV === 'object' ? SRV : null, typeof dbAside === 'function' && dbAside());
   return { ok: true, srv, losses: checked.losses || [], stampsFixed: checked.stampsFixed || 0, encrypted, parsed: checked.parsed, exportedAt: checked.parsed._exportedAt || 0, per, restore, added: dry.added, updated: dry.updated, skipped: dry.skipped, willPurge: dry.willPurge || 0, willTrash: dry.willTrash || 0, inboxNew: dry.inboxNew || 0, settingsNew: backupSettingsNew(checked.parsed.settings), marksNew: backupMarksNew(checked.parsed.settings), conflicts: dry.conflicts || 0, files, verify, block, safe };
 }
 function backupBlockOf(v) {
@@ -8983,7 +9003,7 @@ async function backupSaveNow(noFiles, share) {
     if (how === 'again') { const g = document.getElementById('bk-share-go'); if (g) g.hidden = false; fErr('Копия готова. Нажмите «Открыть меню «Поделиться»» — браузер открывает меню только сразу после нажатия'); return { name, bytes: text.length, how }; }
     try { localStorage.setItem('crm_next_backup_at', String(Date.now())); } catch (e) { logErr('backup:saved-at', e); }
     const filesText = files && files.total ? ` Документов: ${files.total}, файлов в копии: ${files.have}` + (files.failed ? `, не хватает: ${files.failed} (${[...new Set(files.why)].join('; ')})` : '') + '.' : '';
-    const sizeNote = backupSizeNote(text.length), status = st.text.charAt(0).toUpperCase() + st.text.slice(1) + '.' + (sizeNote ? ' ' + sizeNote + '.' : '');
+    const sizeNote = [typeof backupRowsNote === 'function' ? backupRowsNote(dump.data) : '', backupSizeNote(text.length)].filter(Boolean).join('. '), status = st.text.charAt(0).toUpperCase() + st.text.slice(1) + '.' + (sizeNote ? ' ' + sizeNote + '.' : '');
     const el = document.getElementById('bk-files'); if (el) el.textContent = (filesText.trim() + ' ' + status).trim();
     const nf = document.getElementById('bk-nofiles'); if (nf) nf.hidden = noFiles || text.length <= (backupIsMobile() ? BACKUP_MOBILE_MAX : BACKUP_MAX);
     toast((how === 'saved-as' ? 'Копия сохранена: ' + FILE_DESK_PATH + '.' : how === 'shared' ? 'Копия передана в меню «Поделиться»: ' + name + ' — выберите, куда отправить.' : (share ? 'Меню «Поделиться» на этом устройстве нет — копия сохранена в загрузки: ' + name + '. Отправьте файл вручную.' : 'Скачивание копии запущено: ' + name + ' — проверьте файл в папке загрузок.')) + filesText + ' ' + status, st.state !== 'full' || !!sizeNote); fErr('');
@@ -8997,13 +9017,16 @@ function backupLossHtml(m) {
     + (n ? `<p class="small muted" id="bk-stamps">Отметок времени из будущего или повреждённых исправлено: ${n}.</p>` : '');
 }
 async function backupCheckFile() {
+  const run = backupCheckFile.run = (backupCheckFile.run || 0) + 1, gone = () => run !== backupCheckFile.run || !!(box && box.isConnected === false);
   const inp = document.getElementById('bk-file'), box = document.getElementById('bk-preview'), file = inp && inp.files && inp.files[0];
   BACKUP_PENDING = null; if (box) box.innerHTML = '';
   if (!file) { fErr('Выберите файл копии'); return null; }
   { const bad = backupSizeCheck(Number(file.size || 0), backupIsMobile()); if (bad) { fErr(bad); return null; } }
   let text; try { text = await file.text(); } catch (e) { logErr('backup:read', e); fErr('Файл не прочитан'); return null; }
+  if (gone()) return null;
   toast('Проверяю файл…');
   const m = await backupPreviewModel(text, fv('bk-pass'));
+  if (gone()) return null;
   if (m.error) { fErr(m.error); return m; }
   fErr(''); BACKUP_PENDING = m; try { localStorage.setItem('crm_next_backup_checked', String(Date.now())); } catch (e) { logErr('backup:checked-at', e); }
   const filesNote = m.files && m.files.text ? ' ' + m.files.text.charAt(0).toUpperCase() + m.files.text.slice(1) + '.' : (m.files === null ? ' Полнота копии по файлам документов не записана (копия прежней программы или старого выпуска).' : '');
@@ -9022,12 +9045,14 @@ async function backupApply(mode) {
   if (blk === 'all' || (blk === 'blobs' && mode !== 'safe')) { fErr('Контрольные суммы копии не сошлись — обычное объединение закрыто. ' + backupVerifyText(m.verify)); return null; }
   let safe = null;
   if (blk === 'blobs') { try { safe = await backupSafePrepare(m); } catch (e) { logErr('backup:safe', e); fErr('Не удалось проверить файлы документов на устройстве — объединение не выполнено: ' + String((e && e.message) || e).slice(0, 100)); return null; } }
+  if (safe && BACKUP_PENDING !== m) return null;
   if (typeof NEXT_SYNC === 'object' && NEXT_SYNC.busy) { fErr('Идёт обмен с сервером — дождитесь его окончания и нажмите ещё раз'); return null; }
   const b = document.getElementById('bk-apply'); if (b) { if (b.disabled) return null; b.disabled = true; }
-  const srvNow = m.srv && m.srv.state === 'connect' ? backupSrvModel(m.parsed, m.encrypted, SRV, typeof drillOn === 'function' && drillOn()) : null;
+  const srvNow = m.srv && m.srv.state === 'connect' ? backupSrvModel(m.parsed, m.encrypted, SRV, typeof dbAside === 'function' && dbAside()) : null;
   const srvBox = document.getElementById('bk-srv'), allowSrv = !!(srvNow && srvNow.state === 'connect' && srvBox && srvBox.checked);
   const keysOn = !!(m.encrypted && m.srv && m.srv.state === 'keys' && (document.getElementById('bk-keys') || {}).checked);
   if (typeof fileMergeMark === 'function') fileMergeMark('start');
+  let held = true; const free = () => { if (!held) return; held = false; if (typeof NEXT_SYNC === 'object') { NEXT_SYNC.busy = false; if (typeof syncStatusRender === 'function') syncStatusRender(); } };
   if (typeof NEXT_SYNC === 'object') { NEXT_SYNC.busy = true; if (typeof syncStatusRender === 'function') syncStatusRender(); }
   try {
     if (typeof premergeSave === 'function') await premergeSave('объединение с копией из файла');
@@ -9037,19 +9062,19 @@ async function backupApply(mode) {
     if (typeof fileMergeMark === 'function') fileMergeMark(r.failed ? 'part' : 'done');
     if (r.failed) { fErr((typeof mergeFailText === 'function' ? mergeFailText(r, 'Не записано записей: ' + r.failed) : 'Не записано записей: ' + r.failed).replace(/^./, ch => ch.toUpperCase()) + ' — повторите загрузку файла'); if (b) b.disabled = false; return r; }
     let srvText = '';
-    if (allowSrv) { try { r.srv = await backupSrvConnect(m.parsed); srvText = r.srv.text; } catch (e) { logErr('backup:srv', e); r.srv = { ok: false }; srvText = ' Сервер из копии не подключён: ' + String((e && e.message) || e).slice(0, 100) + '.'; } }
     if (keysOn) { try { if (await backupKeysPut(m.parsed)) srvText = ' Пропуск и ключи сервисов взяты из копии.'; } catch (e) { logErr('backup:keys', e); srvText = ' Ключи сервисов из копии не записаны — внесите их в настройках.'; } }
     BACKUP_PENDING = null;
     try { await loadRefs(); await refreshCasesCache(); } catch (e) { logErr('backup:refresh', e); }
     try { if (typeof hearingDedupe === 'function') await hearingDedupe(); } catch (e) { logErr('backup:heardup', e); }
     try { if (typeof deadlineDedupe === 'function') await deadlineDedupe(); } catch (e) { logErr('backup:dldup', e); }
+    if (allowSrv) { free(); try { r.srv = await backupSrvConnect(m.parsed); srvText = r.srv.text; } catch (e) { logErr('backup:srv', e); r.srv = { ok: false }; srvText = ' Сервер из копии не подключён: ' + String((e && e.message) || e).slice(0, 100) + '.'; } }
     toast('Из файла: добавлено ' + r.added + ', обновлено ' + r.updated + (m.inboxNew ? ', быстрых записей: ' + m.inboxNew : '') + (r.settingsChanged ? ', настройки обновлены' : '') + (safe ? backupSafeNote(safe) : '') + srvText, !!(safe && safe.noLocal) || !!(r.srv && !r.srv.ok));
     closeSheet(); if (UI.ready) nav(UI.screen);
     return r;
   } catch (e) {
     if (typeof fileMergeMark === 'function') fileMergeMark('error');
     logErr('backup:apply', e); fErr('Загрузка не выполнена: ' + String((e && e.message) || e).slice(0, 100)); if (b) b.disabled = false; return null; }
-  finally { if (typeof NEXT_SYNC === 'object') { NEXT_SYNC.busy = false; if (typeof syncStatusRender === 'function') syncStatusRender(); } }
+  finally { free(); }
 }
 async function srvSnapshotSave(ver) {
   toast('Скачиваю снимок с сервера…');
@@ -9390,7 +9415,7 @@ async function premergeBoxFill() {
 const FSYNC_MAIN = 'crm-advocate-sync.crm';
 const FSYNC_FILE_RE = /^crm-advocate-sync.*\.crm$/i;
 const FSYNC_DELAY = 5000, FSYNC_POLL_MS = 2 * 60000, FSYNC_BACK_MS = 20000;
-const FS_K = { on: 'crm_fsync_bound', kind: 'crm_fsync_kind', dir: 'crm_fsync_dir', base: 'crm_merge_base_fs', fwd: 'crm_next_fwd_fs', rev: 'crm_fsync_rev', mine: 'crm_fsync_mine', map: 'crm_fsync_map', sig: 'crm_fsync_sig', seen: 'crm_fsync_seen', readAt: 'crm_fsync_read_at', writeAt: 'crm_fsync_write_at', takeAt: 'crm_fsync_take_at', putAt: 'crm_fsync_put_at', err: 'crm_fsync_err', filesOut: 'crm_fsync_files', filesIn: 'crm_fsync_files_in', fillAt: 'crm_fsync_fill_at' };
+const FS_K = { on: 'crm_fsync_bound', kind: 'crm_fsync_kind', dir: 'crm_fsync_dir', base: 'crm_merge_base_fs', fwd: 'crm_next_fwd_fs', rev: 'crm_fsync_rev', mine: 'crm_fsync_mine', map: 'crm_fsync_map', sig: 'crm_fsync_sig', seen: 'crm_fsync_seen', readAt: 'crm_fsync_read_at', writeAt: 'crm_fsync_write_at', takeAt: 'crm_fsync_take_at', putAt: 'crm_fsync_put_at', err: 'crm_fsync_err', filesOut: 'crm_fsync_files', filesIn: 'crm_fsync_files_in', fillAt: 'crm_fsync_fill_at', fresh: 'crm_fsync_fresh' };
 const FSYNC = { handle: null, perm: '', busy: false, timer: null, loop: null, backAt: 0 };
 const fsyncDirOk = () => typeof window === 'object' && typeof window.showDirectoryPicker === 'function';
 const fsyncFileOk = () => typeof window === 'object' && typeof window.showOpenFilePicker === 'function';
@@ -9547,10 +9572,20 @@ async function fsyncBuild(ctx) {
   dump._fsync = { v: 1, map: Object.assign({}, lsJSON(FS_K.map, {}), { [fsyncDev()]: stamp }) };
   const files = fsyncFilesMark(dump, Object.assign({ server: fsyncSrvOn() }, ctx || {})); dump._files = files;
   if (typeof backupSums === 'function') dump._sums = await backupSums(dump);
-  return { text: await encryptDump(dump, pass), stamp, map: dump._fsync.map, files };
+  let text = await encryptDump(dump, pass);
+  if (typeof BACKUP_MAX === 'number' && text.length > BACKUP_MAX) {
+    if (((dump.data || {}).docBlobs || []).length) {
+      delete dump.data.docBlobs; Object.assign(files, { state: 'partial', inFile: 0, missing: files.total, onServer: 0, nowhere: 0, big: 1, text: '0 из ' + files.total + ' — с ними файл больше ' + backupMb(BACKUP_MAX) + ' МБ, и его не открыло бы ни одно устройство; записи в нём есть все. Файлы документов храните на сервере или в папках дел' });
+      if (typeof backupSums === 'function') dump._sums = await backupSums(dump);
+      text = await encryptDump(dump, pass);
+    }
+    if (text.length > BACKUP_MAX) throw new Error('база больше ' + backupMb(BACKUP_MAX) + ' МБ — такой файл не откроет ни одно устройство; прежний файл в облаке не изменён');
+  }
+  return { text, stamp, map: dump._fsync.map, files };
 }
-async function fsyncWriteMain(h, fillMs, seen) {
+async function fsyncWriteMain(h, fillMs, seen, made) {
   const fh0 = await fsyncMainHandle(h, true), f0 = await fh0.getFile(), sig0 = fsyncSig(f0);
+  if (made && !f0.size) localStorage.setItem(FS_K.fresh, '1');
   if (seen !== undefined && (seen ? sig0 !== seen : f0.size > 0)) { fsyncLater(); throw new Error('файл изменило другое устройство — объединю и запишу при следующем обмене'); }
   const fill = fillMs ? await fsyncFilesFill(fillMs) : { fetched: 0, err: '' };
   const revAt = syncRevision(), at = Date.now(); localStorage.removeItem(FS_K.fwd);
@@ -9568,7 +9603,7 @@ async function fsyncWriteMain(h, fillMs, seen) {
     else { localStorage.removeItem(FS_K.sig); fsyncWriteMain.miss = (fsyncWriteMain.miss || 0) + 1; if (fsyncWriteMain.miss <= 3) fsyncLater(); throw new Error('файл изменило другое устройство — объединю и запишу при следующем обмене'); }
     if (at > Number(localStorage.getItem(FS_K.base) || 0)) localStorage.setItem(FS_K.base, String(at));
     localStorage.setItem(FS_K.sig, fsyncSig(f)); localStorage.setItem(FS_K.mine, String(b.stamp)); localStorage.setItem(FS_K.map, JSON.stringify(b.map));
-    localStorage.setItem(FS_K.rev, revAt); localStorage.setItem(FS_K.writeAt, String(Date.now())); localStorage.setItem(FS_K.filesOut, JSON.stringify(b.files));
+    localStorage.setItem(FS_K.rev, revAt); localStorage.setItem(FS_K.writeAt, String(Date.now())); localStorage.setItem(FS_K.filesOut, JSON.stringify(b.files)); localStorage.removeItem(FS_K.fresh);
     return { ok: true, bytes: b.text.length, files: b.files, fetched: fill.fetched };
   } catch (e) { localStorage.setItem(FS_K.fwd, '1'); throw e; }
 }
@@ -9595,14 +9630,15 @@ async function fsyncExchange(reason, opts) {
     const hadLocal = fsyncHadLocal(), revBefore = syncRevision();
     const m = await fsyncReadMain(h, !!o.force);
     if (m.state !== 'empty') FSYNC.fresh = null;
+    if (m.state !== 'empty') localStorage.removeItem(FS_K.fresh);
     if (m.state === 'bad') { fsyncNote('err', 'файл ' + FSYNC_MAIN + ': ' + m.error); return { ok: false, error: m.error, badPass: m.badPass }; }
     if (m.state === 'failed') { fsyncNote('err', 'из файла не записано записей: ' + m.r.failed + ' — повторю'); return { ok: false, error: 'не записано записей: ' + m.r.failed }; }
-    if (m.state === 'empty' && !o.fresh && FSYNC.fresh !== h) { fsyncNote('err', 'файл ' + FSYNC_MAIN + ' пуст — облако ещё не скачало его; повторю'); return { ok: false, error: 'файл пуст — облако ещё не скачало его' }; }
+    if (m.state === 'empty' && !o.fresh && FSYNC.fresh !== h && localStorage.getItem(FS_K.fresh) !== '1') { fsyncNote('err', 'файл ' + FSYNC_MAIN + ' пуст — облако ещё не скачало его; повторю'); return { ok: false, error: 'файл пуст — облако ещё не скачало его' }; }
     if (m.state === 'merged') { res.added += m.r.added || 0; res.updated += m.r.updated || 0; if (!hadLocal && !m.lost) localStorage.setItem(FS_K.rev, syncRevisionAfterPull(revBefore, m.r)); }
     const inc = await fsyncReadIncoming(h, !!o.force);
     res.files = inc.files; res.added += inc.added; res.updated += inc.updated; res.bad = inc.bad;
     const fillDue = fsyncFillDue() || (!!o.ask && !!(fsyncFilesGet(FS_K.filesOut) || {}).onServer && fsyncSrvOn());
-    if (m.state === 'none' || fsyncNeedsWrite() || fillDue) { const w = await fsyncWriteMain(h, fsyncFillMs(!!o.ask), m.sig || ''); res.wrote = true; FSYNC.fresh = null; res.bytes = w.bytes; res.filesMark = w.files; res.fetched = w.fetched; }
+    if (m.state === 'none' || m.state === 'empty' || fsyncNeedsWrite() || fillDue) { const w = await fsyncWriteMain(h, fsyncFillMs(!!o.ask), m.sig || '', m.state === 'none'); res.wrote = true; FSYNC.fresh = null; res.bytes = w.bytes; res.filesMark = w.files; res.fetched = w.fetched; }
     FSYNC.again = res.wrote && fsyncNeedsWrite() ? (FSYNC.again || 0) + 1 : 0;
     if (FSYNC.again && FSYNC.again <= 3) fsyncTouch();
     fsyncNote(inc.bad.length ? 'err' : 'ok', inc.bad.length ? 'не прочитан файл: ' + inc.bad[0] : '');
@@ -9661,13 +9697,14 @@ function fsyncStatusModel(now) {
 }
 
 const FSYNC_NEW_PASS = 12;
-function fsyncPassFromForm(needRepeat) {
-  if (fsyncPass()) return { pass: fsyncPass() };
+function fsyncPassFromForm(needRepeat, typed) {
+  if (typeof dbAside === 'function' && dbAside()) return { error: 'В демонстрации и учебной базе обмен через файл отключён — откройте свою базу.' };
   const p1 = fv('fs-p1'), p2 = fv('fs-p2');
+  if (fsyncPass() && !typed && (needRepeat || !p1 || p1 === fsyncPass())) return { pass: fsyncPass() };
   if (String(p1 || '').length < BACKUP_MIN_PASS) return { error: 'Пароль файла — не короче ' + BACKUP_MIN_PASS + ' знаков' };
   if (needRepeat && String(p1).length < FSYNC_NEW_PASS) return { error: 'Пароль нового файла — не короче ' + FSYNC_NEW_PASS + ' знаков' };
   if (needRepeat && p1 !== p2) return { error: 'Пароли не совпадают' };
-  return { pass: p1, fresh: true };
+  return { pass: p1, fresh: true, over: !!fsyncPass() };
 }
 async function fsyncPickDir() {
   if (!fsyncDirOk()) { openFsyncSheet('replace', { text: 'Этот браузер не даёт программе выбрать папку. На компьютере откройте программу в Chrome или Edge' + (fsyncFileOk() ? '; здесь можно привязать сам файл облака' : '; здесь — кнопки «Взять из облака» и «Положить в облако»') + '.', bad: true }); return null; }
@@ -9675,12 +9712,14 @@ async function fsyncPickDir() {
   let h; try { h = await window.showDirectoryPicker({ id: 'crm-sync', mode: 'readwrite' }); } catch (e) { if (e && e.name === 'AbortError') return null; logErr('fsync:pick', e, [e && e.name, fsyncPickInfo()].filter(Boolean).join(' · ')); openFsyncSheet('replace', { text: 'Папка не выбрана: ' + fsyncErrText(e), bad: true }); return null; }
   if ((await fsyncPerm(h, true)) !== 'granted') { openFsyncSheet('replace', { text: 'Браузер не дал доступа к папке — без него программа не сможет записывать файл. Выберите папку ещё раз и разрешите изменение файлов.', bad: true }); return null; }
   let main = null; try { main = await (await h.getFileHandle(FSYNC_MAIN)).getFile(); } catch (e) { if (!(e && (e.name === 'NotFoundError' || e.name === 'TypeError'))) logErr('fsync:pick', e); }
+  let own = false; if (main && !main.size && localStorage.getItem(FS_K.fresh) === '1') { const was = await fsyncHandleGet(); try { own = !!was && typeof h.isSameEntry === 'function' && await h.isSameEntry(was); } catch (e) { logErr('fsync:same', e); } if (own) main = null; }
   if (main && !main.size) { openFsyncSheet('replace', { text: 'Файл ' + FSYNC_MAIN + ' в этой папке пуст — облако, вероятно, ещё не скачало его. Подождите минуту-две и выберите папку снова.', bad: true }); return null; }
   if (main) { const big = fsyncTooBig(main.size); if (big) { openFsyncSheet('replace', { text: 'Файл ' + FSYNC_MAIN + ' не открыт: ' + big + '. Папка не подключена, файл не изменён.', bad: true }); return null; } }
-  if (main) { const d = await fsyncDecrypt(await main.text(), pp.pass); if (!d.ok) { openFsyncSheet('replace', { text: 'В папке есть ' + FSYNC_MAIN + ', но открыть его не удалось: ' + d.error + '. Нужен тот же пароль, что на других устройствах. Папка не подключена, файл не изменён.', bad: true }); return null; } }
-  else if (pp.fresh) { const again = fsyncPassFromForm(true); if (again.error) { openFsyncSheet('replace', { text: again.error + ' — в папке ещё нет файла, программа создаст его с этим паролем', bad: true }); return null; } }
+  if (main) { const d = await fsyncDecrypt(await main.text(), pp.pass); if (!d.ok) { openFsyncSheet('replace', { text: 'В папке есть ' + FSYNC_MAIN + ', но открыть его не удалось: ' + d.error + '. Нужен тот же пароль, что на других устройствах. Папка не подключена, файл не изменён.', bad: true, pass: d.badPass }); return null; } }
+  else if (pp.fresh) { const again = fsyncPassFromForm(true, pp.over); if (again.error) { openFsyncSheet('replace', { text: again.error + ' — в папке ещё нет файла, программа создаст его с этим паролем', bad: true }); return null; } }
   try { await fsyncHandleSave(h); } catch (e) { logErr('fsync:save', e); openFsyncSheet('replace', { text: 'Папка не подключена: браузер не сохранил привязку — возможно, на устройстве мало места. Повторите.', bad: true }); return null; }
   if (pp.fresh) fsyncPassSet(pp.pass);
+  if (!own) localStorage.removeItem(FS_K.fresh);
   FSYNC.handle = h; FSYNC.perm = 'granted';
   localStorage.setItem(FS_K.on, '1'); localStorage.setItem(FS_K.kind, 'dir'); localStorage.setItem(FS_K.dir, String(h.name || '').slice(0, 80));
   for (const k of [FS_K.sig, FS_K.seen, FS_K.mine, FS_K.map, FS_K.err, FS_K.filesOut, FS_K.filesIn]) localStorage.removeItem(k);
@@ -9705,12 +9744,12 @@ async function fsyncPickFile(create) {
   if (!create && !f.size) { openFsyncSheet('replace', { text: 'Файл пуст — облако, вероятно, ещё не скачало его. Подождите минуту-две и выберите файл снова. Файл не привязан.', bad: true }); return null; }
   { const big = fsyncTooBig(f.size); if (big) { openFsyncSheet('replace', { text: 'Файл «' + (h.name || '') + '» не открыт: ' + big + '. Файл не привязан и не изменён.', bad: true }); return null; } }
   if (f.size) { let d; try { d = await fsyncDecrypt(await f.text(), pp.pass); } catch (e) { logErr('fsync:pickfile', e, why(e)); d = { ok: false, error: fsyncErrText(e) }; }
-    if (!d.ok) { openFsyncSheet('replace', { text: 'Файл «' + (h.name || '') + '» не открыт: ' + d.error + '. Нужен файл ' + FSYNC_MAIN + ' и тот же пароль, что на других устройствах. Файл не привязан и не изменён.', bad: true }); return null; } }
-  else if (pp.fresh) { const again = fsyncPassFromForm(true); if (again.error) { openFsyncSheet('replace', { text: again.error + ' — файл новый, программа зашифрует его этим паролем', bad: true }); return null; } }
+    if (!d.ok) { openFsyncSheet('replace', { text: 'Файл «' + (h.name || '') + '» не открыт: ' + d.error + '. Нужен файл ' + FSYNC_MAIN + ' и тот же пароль, что на других устройствах. Файл не привязан и не изменён.', bad: true, pass: d.badPass }); return null; } }
+  else if (pp.fresh) { const again = fsyncPassFromForm(true, pp.over); if (again.error) { openFsyncSheet('replace', { text: again.error + ' — файл новый, программа зашифрует его этим паролем', bad: true }); return null; } }
   const local = /providers\.downloads|externalstorage|providers\.media/.test(fsyncPickInfo());
   try { await fsyncHandleSave(h); } catch (e) { logErr('fsync:save', e); openFsyncSheet('replace', { text: 'Файл не привязан: браузер не сохранил привязку — возможно, на устройстве мало места. Повторите.', bad: true }); return null; }
   if (pp.fresh) fsyncPassSet(pp.pass);
-  FSYNC.handle = h; FSYNC.perm = 'granted'; FSYNC.fresh = f.size ? null : h;
+  FSYNC.handle = h; FSYNC.perm = 'granted'; FSYNC.fresh = f.size ? null : h; if (f.size) localStorage.removeItem(FS_K.fresh); else localStorage.setItem(FS_K.fresh, '1');
   localStorage.setItem(FS_K.on, '1'); localStorage.setItem(FS_K.kind, 'file'); localStorage.setItem(FS_K.dir, String(h.name || '').slice(0, 80));
   for (const k of [FS_K.sig, FS_K.seen, FS_K.mine, FS_K.map, FS_K.err, FS_K.filesOut, FS_K.filesIn]) localStorage.removeItem(k);
   localStorage.setItem(FS_K.fwd, '1');
@@ -9742,11 +9781,11 @@ function fsyncForget() {
 }
 async function fsyncForgetGo() {
   clearInterval(FSYNC.loop); clearTimeout(FSYNC.timer); FSYNC.handle = null; FSYNC.perm = ''; await fsyncHandleClear();
-  for (const k of [FS_K.on, FS_K.kind, FS_K.dir, FS_K.sig, FS_K.seen, FS_K.err, FS_K.fwd, FS_K.mine, FS_K.map, FS_K.filesOut, FS_K.filesIn, FS_K.fillAt]) localStorage.removeItem(k);
+  for (const k of [FS_K.on, FS_K.kind, FS_K.dir, FS_K.sig, FS_K.seen, FS_K.err, FS_K.fwd, FS_K.mine, FS_K.map, FS_K.filesOut, FS_K.filesIn, FS_K.fillAt, FS_K.fresh]) localStorage.removeItem(k);
   try { syncStatusRender(); } catch (e) { logErr('syncStatus', e); }
   sheetBack(true); openFsyncSheet('replace', { text: 'Файл в облаке отключён на этом устройстве.' });
 }
-async function fsyncProcessed(h) { const seen = lsJSON(FS_K.seen, {}), out = []; if (!h || h.kind === 'file' || typeof h.values !== 'function') return out; for await (const e of h.values()) { if (e && e.kind === 'file' && e.name !== FSYNC_MAIN && FSYNC_FILE_RE.test(e.name)) { try { const f = await e.getFile(); if (seen[e.name] === fsyncSig(f)) out.push(e.name); } catch (er) { logErr('fsync:list', er); } } } return out; }
+async function fsyncProcessed(h) { const seen = lsJSON(FS_K.seen, {}), out = []; if (localStorage.getItem(FS_K.fwd) === '1' || localStorage.getItem(FS_K.fwd + '_w') || (fsyncFilesGet(FS_K.filesOut) || {}).big) return out; if (!h || h.kind === 'file' || typeof h.values !== 'function') return out; for await (const e of h.values()) { if (e && e.kind === 'file' && e.name !== FSYNC_MAIN && FSYNC_FILE_RE.test(e.name)) { try { const f = await e.getFile(); if (seen[e.name] === fsyncSig(f)) out.push(e.name); } catch (er) { logErr('fsync:list', er); } } } return out; }
 async function fsyncCleanup() {
   let h = null; try { h = await fsyncHandleNow(); } catch (e) { logErr('fsync:cleanup', e); }
   if (!h || (await fsyncPerm(h, true)) !== 'granted') { openFsyncSheet('replace', { text: 'Нет доступа к папке', bad: true }); return 0; }
@@ -9767,8 +9806,9 @@ async function fsyncTake() {
   if (typeof NEXT_SYNC === 'object') NEXT_SYNC.busy = true;
   try {
     let text; try { text = await file.text(); } catch (e) { logErr('fsync:take', e, e && e.name); fErr('Файл не прочитан: ' + fsyncErrText(e)); return null; }
-    const d = await fsyncDecrypt(text, pp.pass); if (!d.ok) { fErr('Файл не открыт: ' + d.error); return null; }
-    if (pp.fresh) fsyncPassSet(pp.pass);
+    const d = await fsyncDecrypt(text, pp.pass); if (!d.ok && d.badPass && fsyncPass()) { openFsyncSheet('replace', { text: 'Файл не открыт: ' + (pp.over ? 'введённый пароль' : 'сохранённый на этом устройстве пароль') + ' не подошёл или файл повреждён. Введите пароль, с которым создан этот файл, выберите файл ещё раз и нажмите «Взять из облака».', bad: true, pass: true }); return null; }
+    if (!d.ok) { fErr('Файл не открыт: ' + d.error); return null; }
+    if (pp.fresh && !(pp.over && fsyncBound())) fsyncPassSet(pp.pass);
     const hadLocal = fsyncHadLocal(), revBefore = syncRevision();
     const r = await fsyncMergeDump(d.dump);
     if (r.failed) { fErr('Не записано записей: ' + r.failed + ' — возьмите файл ещё раз'); return r; }
@@ -9791,9 +9831,9 @@ async function fsyncPut() {
     const built = await fsyncBuild(), name = fsyncPutName();
     const how = await fileShare(name, built.text);
     if (how === 'shared' || how === 'saved' || how === 'saved-as') {
-      localStorage.setItem(FS_K.rev, revAt); if (fwdBefore && syncRevision() === revAt && (localStorage.getItem('crm_next_fwd_fs_seq') || '') === fwdSeq) localStorage.removeItem(FS_K.fwd);
+      const auto = fsyncBound() && fsyncSupported(); if (!auto) localStorage.setItem(FS_K.rev, revAt); if (!auto && fwdBefore && syncRevision() === revAt && (localStorage.getItem('crm_next_fwd_fs_seq') || '') === fwdSeq) localStorage.removeItem(FS_K.fwd);
       localStorage.setItem(FS_K.mine, String(built.stamp)); localStorage.setItem(FS_K.putAt, String(Date.now())); localStorage.setItem(FS_K.filesOut, JSON.stringify(built.files)); fsyncNote('ok');
-      const fNote = built.files && built.files.state === 'partial' ? ' Файлов документов в файле: ' + built.files.text + '. Недостающие файлы положит в общий файл компьютер с подключённой папкой (если на нём подключён сервер).' : '';
+      const fNote = built.files && built.files.state === 'partial' ? ' Файлов документов в файле: ' + built.files.text + (built.files.big ? '.' : '. Недостающие файлы положит в общий файл компьютер с подключённой папкой (если на нём подключён сервер).') : '';
       openFsyncSheet('replace', { text: (how === 'saved-as' ? 'Файл сохранён: ' + (typeof FILE_DESK_PATH === 'string' && FILE_DESK_PATH ? FILE_DESK_PATH : name) + '. Если это не папка облака, переложите его туда (туда же, где лежит ' + FSYNC_MAIN + ') — компьютер с подключённой папкой сам объединит его с базой.' : how === 'shared' ?'Файл ' + name + ' передан в меню «Поделиться» — сохраните его в папку облака (туда же, где лежит ' + FSYNC_MAIN + '). Компьютер сам объединит его с базой.' : 'Файл ' + name + ' сохранён в загрузки. Переложите его в папку облака (туда же, где лежит ' + FSYNC_MAIN + ') — компьютер сам объединит его с базой.') + fNote });
     } else if (how === 'again') { const g = document.getElementById('bk-share-go'); if (g) g.hidden = false; fErr('Файл готов. Нажмите «Открыть меню «Поделиться»» — браузер открывает меню только сразу после нажатия'); }
     else if (how === 'cancel') toast(typeof fileDeskApp === 'function' && fileDeskApp() ? 'Окно сохранения закрыто — файл не сохранён' : 'Отправка отменена — в облако ничего не ушло');
@@ -9807,10 +9847,10 @@ async function openFsyncSheet(sub, msg) {
   const bound = fsyncBound(), kind = fsyncKind(), sup = fsyncSupported(), dirOk = fsyncDirOk(), fileOk = fsyncFileOk(), newOk = fsyncNewOk();
   const st = fsyncState(), e = lsJSON(FS_K.err, null), saved = fsyncPass();
   let processed = 0; if (bound && sup && kind === 'dir' && FSYNC.handle && FSYNC.perm === 'granted') { try { FSYNC.listed = FSYNC.handle; processed = (await fsyncProcessed(FSYNC.listed)).length; } catch (er) { logErr('fsync:list', er); } }
-  const passHtml = !saved || (e && e.pass) ? `<div class="section-label step-label">Пароль файла</div>
-    <p class="small muted">Придумайте пароль и запишите его: без него файл не открыть. На всех устройствах он один.</p><details class="help-text set-more"><summary>Подробнее</summary><p class="small muted">Файл шифруется этим паролем: облако хранит файл, но прочитать его не может. Пароль одинаковый на всех устройствах, для нового файла — не короче ${FSYNC_NEW_PASS} знаков; запишите его — без пароля файл не открыть.${saved ? ' Сохранённый пароль не подошёл к файлу — введите тот, что на других устройствах.' : ''}</p></details>
+  const ask = !!(msg && msg.pass), passHtml = !saved || ask || (e && e.pass) ? `<div class="section-label step-label">Пароль файла</div>
+    <p class="small muted">${ask ? 'Введите пароль, с которым создан выбранный файл.' : 'Придумайте пароль и запишите его: без него файл не открыть. На всех устройствах он один.'}</p><details class="help-text set-more"><summary>Подробнее</summary><p class="small muted">Файл шифруется этим паролем: облако хранит файл, но прочитать его не может. Пароль одинаковый на всех устройствах, для нового файла — не короче ${FSYNC_NEW_PASS} знаков; запишите его — без пароля файл не открыть.${saved ? ' Сохранённый пароль не подошёл к файлу — введите тот, что на других устройствах.' : ''}</p></details>
     <div class="form-grid">${fInput('fs-p1', 'Пароль файла', '', 'type="password" autocomplete="new-password"')}${fInput('fs-p2', 'Пароль ещё раз (для нового файла)', '', 'type="password" autocomplete="new-password"')}</div>
-    ${saved ? `<div class="form-actions">${btn('Заменить пароль на этом устройстве', 'fsyncPassReplace()', '', 'shield-check')}</div>` : ''}` : '';
+    ${saved && !(ask && !(e && e.pass)) ? `<div class="form-actions">${btn('Заменить пароль на этом устройстве', 'fsyncPassReplace()', '', 'shield-check')}</div>` : ''}` : '';
   const m = fsyncStatusModel() || { cls: '', icon: 'files', title: 'Файл в облаке ещё не используется на этом устройстве' };
   const android = typeof navigator === 'object' && /Android/i.test(String(navigator.userAgent || ''));
   const appNote = fsyncOldApp() && (fileOk || dirOk) ? `<p class="small muted">Приложение для Android ниже 1.23 даёт выбранный файл временно: после перезапуска приложения файл может перестать читаться. Обновите приложение: «Настройки» → «Проверить обновления».</p>` : '';
@@ -12498,8 +12538,9 @@ async function openHearMove(id) {
   openSheet('Перенос заседания', `<p class="small muted">Дело ${esc(h.caseNum || '')}</p>${hearMoveHtml(h, old)}<p class="small muted">«Перенесено» — останется одно заседание, с новой датой; ваши заметки и подготовка сохранятся. «Это два заседания» — останутся оба. Пока ответа нет, в календаре стоят обе даты.</p>`, sheetIsOpen() ? true : undefined);
 }
 function hearMoveInto(o, h) {
+  const day = o.date !== h.date;
   o.movedFrom = { date: o.date, time: o.time || '', room: o.room || '' }; o.date = h.date; o.status = 'Назначено'; delete o.autoDone;
-  if (h.time) o.time = h.time; if (h.room) o.room = h.room; if (h.judge) o.judge = h.judge;
+  if (h.time || day) o.time = h.time || ''; if (h.room || day) o.room = h.room || ''; if (h.judge) o.judge = h.judge;
   for (const k of ['court', 'stage', 'proceedingId', 'participation', 'duration', 'vks', 'vksCourt', 'result']) if (!o[k] && h[k]) o[k] = h[k];
   if (!o.prep && h.prep) for (const k of ['prep', 'prepDays', 'prepDone']) o[k] = h[k]; else if (h.prep && h.prep !== o.prep) { o.prep += '\n' + h.prep; o.prepDone = ''; }
   if (h.comment && h.comment !== o.comment) o.comment = [o.comment, h.comment].filter(Boolean).join('\n');
@@ -12522,7 +12563,7 @@ async function hearMoveYes(id, shown) {
     await crmCaseLogByNum(old0.caseNum || h.caseNum, 'hearing_upd', `Заседание ${was} перенесено на ${hearMoveAt(rec)} — подтверждено вами`);
   } catch (e) { logErr('hear:move', e); toast('Не удалось сохранить: ' + ((e && e.message) || 'ошибка записи'), true); return; }
   if (typeof icsTouch === 'function') icsTouch();
-  toast('Заседание перенесено на ' + hearMoveAt(h)); closeSheet(); await nav(UI.screen);
+  toast('Заседание перенесено на ' + hearMoveAt(h) + (h.time ? '' : '. Часа на сайте нет — впишите, когда узнаете')); closeSheet(); await nav(UI.screen);
 }
 async function hearMoveNo(id) {
   try { await crmRecUpdate('hearings', id, h => { if (!h.moveAsk) return false; h.moveAsk = ''; }); } catch (e) { logErr('hear:move', e); toast('Не удалось сохранить: ' + ((e && e.message) || 'ошибка записи'), true); return; }
@@ -13546,14 +13587,15 @@ function bookAvailability(cfg, hearings, meetings, nowTs) {
     if (sp === 'off') continue;
     if (!(cfg.days || []).includes(d.getDay()) && sp !== 'work') continue;
     const busy = [];
-    (hearings || []).filter(h => h && !h._deleted && h.date === iso && h.status !== 'Отменено').forEach(h => {
-      const t = bookMin(h.time); if (t === null) { busy.push([0, 1440]); return; }
+    const prev = localISO(new Date(d.getFullYear(), d.getMonth(), d.getDate() - 1)), at = x => { const t = bookMin(x.time); return t === null ? null : x.date === prev ? t - 1440 : t; };
+    (hearings || []).filter(h => h && !h._deleted && (h.date === iso || (h.date === prev && h.time)) && h.status !== 'Отменено').forEach(h => {
+      const t = at(h); if (t === null) { if (h.date === iso) busy.push([0, 1440]); return; }
       const len = Number(h.duration) > 0 ? Number(h.duration) : hMin, pl = typeof hearPlaceOf === 'function' ? hearPlaceOf(h) : h.court;
       if (pl === null) { busy.push([t - gap, t + len + gap]); return; }
       const ci = typeof courtInfoWith === 'function' ? courtInfoWith(pl, 'travel') : typeof courtInfoGet === 'function' ? courtInfoGet(pl) : null, tr = ci && Number(ci.travel) > 0 ? Number(ci.travel) : 0;
       busy.push([t - Math.max(beforeC, tr), t + len + Math.max(afterC, tr)]);
     });
-    (meetings || []).filter(m => m && !m._deleted && m.date === iso && m.status !== 'Отменено' && m.bookingStatus !== 'declined').forEach(m => { const t = bookMin(m.time); if (t === null) return; busy.push([t - gap, t + (Number(m.duration) || 30) + gap]); });
+    (meetings || []).filter(m => m && !m._deleted && (m.date === iso || m.date === prev) && m.status !== 'Отменено' && m.bookingStatus !== 'declined').forEach(m => { const t = at(m); if (t === null) return; busy.push([t - gap, t + (Number(m.duration) || 30) + gap]); });
     if (b1 !== null && b2 !== null) busy.push([b1, b2]);
     const minStart = i === 0 ? now.getHours() * 60 + now.getMinutes() + (Number(cfg.minLeadHours) || 0) * 60 : 0, slots = [];
     for (let t = start; t + dur <= end; t += dur) { if (t < minStart) continue; if (busy.some(([a, b]) => t < b && t + dur > a)) continue; slots.push(bookHm(t)); }
@@ -13633,12 +13675,14 @@ async function bookPoll(quiet) {
         if (b.status === 'declined' || b.status === 'cancelled') continue;
         if (await getOne('meetings', 'В-book-' + b.id)) continue;
         const phone = bookPhone(b.phone);
-        let lead = leads.find(x => x.bookingId === b.id) || (phone ? leads.find(x => !x._deleted && x.phone && bookPhone(x.phone) === phone && bookSameName(x.name, b.name)) : null);
-        const kin = !lead && phone ? leads.find(x => !x._deleted && x.phone && bookPhone(x.phone) === phone) : null;
+        const own = x => !x._deleted && x.phone && bookPhone(x.phone) === phone && bookSameName(x.name, b.name), openLead = x => typeof leadIsActive !== 'function' || leadIsActive(x);
+        let lead = leads.find(x => x.bookingId === b.id) || (phone ? leads.find(x => own(x) && openLead(x)) : null);
+        const past = !lead && phone ? leads.filter(own).sort((x, y) => (y.createdAt || 0) - (x.createdAt || 0))[0] : null;
+        const kin = !lead && !past && phone ? leads.find(x => !x._deleted && x.phone && bookPhone(x.phone) === phone) : null;
         if (lead && lead._deleted) lead = { id: lead.id };
         const consent = Number(b.consentAt) > 0 ? { consentAt: Number(b.consentAt), consentVer: String(b.consentVer || '').slice(0, 24) } : null;
         let newLead = null;
-        if (!lead) { newLead = lead = { id: 'О-book-' + b.id, name: String(b.name || 'Без имени'), phone: String(b.phone || ''), email: '', topic: b.topic || 'Консультация', summary: [b.comment || '', kin ? 'Тот же телефон у обращения «' + (kin.name || '') + '» — проверьте, не одно ли это лицо' : ''].filter(Boolean).join('\n'), kind: '', status: 'Новое', source: 'Онлайн-запись', bookingId: b.id, createdAt: Date.now(), ...(consent || {}) }; }
+        if (!lead) { newLead = lead = { id: 'О-book-' + b.id, name: String(b.name || 'Без имени'), phone: String(b.phone || ''), email: '', topic: b.topic || 'Консультация', summary: [b.comment || '', past ? 'Уже обращался: «' + (past.topic || past.name || '') + '» — ' + String(past.status || '').toLowerCase() : '', kin ? 'Тот же телефон у обращения «' + (kin.name || '') + '» — проверьте, не одно ли это лицо' : ''].filter(Boolean).join('\n'), kind: '', status: 'Новое', source: 'Онлайн-запись', bookingId: b.id, createdAt: Date.now(), ...(consent || {}) }; }
         else if (consent) {
           const cur = await getOne('leads', lead.id);
           if (cur && !cur._deleted && consent.consentAt > (Number(cur.consentAt) || 0)) { cur.consentAt = consent.consentAt; cur.consentVer = consent.consentVer; cur.updatedAt = Date.now(); await put('leads', cur); }
@@ -13651,7 +13695,11 @@ async function bookPoll(quiet) {
         } catch (e) { if (await getOne('meetings', m.id)) continue; throw e; }
         if (newLead) leads.push(newLead); meetings.push(m); n++;
       } else for (const x0 of same) {
-        if (x0._deleted && !x0._purged && typeof bookTakeTime === 'function') { const y = { ...x0 }; if (bookTakeTime(y, b)) await put('meetings', y); continue; }
+        if (x0._deleted && !x0._purged && typeof bookTakeTime === 'function') {
+          const y = { ...x0 }; let ch = bookTakeTime(y, b);
+          if (['cancelled', 'declined'].includes(b.status) && y.bookingStatus !== b.status && !(Number(y.bookingSetAt) > (Number(b.updatedAt) || 0))) { y.bookingStatus = b.status; y.status = 'Отменено'; ch = true; }
+          if (ch) await put('meetings', y); continue;
+        }
         const x = await getOne('meetings', x0.id); if (!x || x._deleted) continue;
         const moved = typeof bookTakeTime === 'function' && bookTakeTime(x, b); if (x.bookingStatus === b.status) { if (moved) await put('meetings', x); continue; }
         if (Number(x.bookingSetAt) > (Number(b.updatedAt) || 0)) { if (moved) await put('meetings', x); continue; }
@@ -14547,6 +14595,7 @@ async function calImpRead(src, from, to, fileText) {
     const url = localStorage.getItem(CALIMP.keyUrl); if (!url) return { ok: false, error: 'ссылка на календарь не сохранена' };
     let j; try { j = await srvCall('icalget', { url, from, to }); } catch (e) { logErr('calimp:url', e); j = { ok: false, error: 'network' }; }
     if (!j || !j.ok) return { ok: false, error: calImpWhy(j) };
+    if (!/BEGIN:VCALENDAR[\s\S]*END:VCALENDAR\s*$/i.test(String(j.ics || ''))) return { ok: false, error: 'календарь пришёл не целиком — ничего не изменено' };
     const p = calImpParseIcs(String(j.ics || ''), tz);
     return { ok: true, events: p.events, complete: !Number(j.cut), name: p.name || j.name || '' };
   }
@@ -14855,17 +14904,23 @@ function calExtDays(items, tz) {
   return out;
 }
 const calExtClock = ms => { const z = new Date(ms); return calImpP2(z.getUTCHours()) + ':' + calImpP2(z.getUTCMinutes()); };
+const CALEXT_PLAIN = new Set(['заседание', 'встреча', 'задача', 'срок', 'напоминание', 'можно действовать']);
 function calExtEvents(data, list, cache, tz, seen) {
   const all = [], dates = new Set(), off = calImpOffOf(tz) * 60000;
   for (const c of list) if (c.on) for (const x of calExtDays(((cache || {})[c.id] || {}).items, tz)) { all.push([c, x]); dates.add(x.date); }
   if (!all.length) return [];
-  const key = (d, t, s) => d + '|' + (t || '') + '|' + calImpNorm(s), own = new Set(), part = (a, f) => (a || []).filter(x => x && dates.has(x[f]));
+  const key = (d, t, s) => d + '|' + (t || '') + '|' + calImpNorm(s), own = new Set(), ownMin = new Map(), part = (a, f) => (a || []).filter(x => x && dates.has(x[f]));
   const d = { cases: (data.cases || []).map(c => (c && (c.deadlines || []).some(x => x && !dates.has(x.date)) ? Object.assign({}, c, { deadlines: c.deadlines.filter(x => x && dates.has(x.date)) }) : c)), hearings: part(data.hearings, 'date'), meetings: part(data.meetings, 'date'), tasks: part(data.tasks, 'due') };
-  for (const anon of [false, true]) for (const x of calFeedModel(d, '1900-01-01', anon, { from: '1900-01-01', names: true })) for (const n of x.names) own.add(key(x.date, x.time, n));
+  for (const anon of [false, true]) for (const x of calFeedModel(d, '1900-01-01', anon, { from: '1900-01-01', names: true })) for (const n of x.names) {
+    const k = key(x.date, x.time, n); if (!CALEXT_PLAIN.has(calImpNorm(n))) { own.add(k); continue; }
+    if (!ownMin.has(k)) ownMin.set(k, []); ownMin.get(k).push([Number(x.min) || 0, calImpNorm(x.location)]);
+  }
+  const ownCopy = (k, x) => (ownMin.get(k) || []).some(([min, loc]) => (x.it.d ? calExtMs(x.it.e) - calExtMs(x.it.d) <= CALEXT_DAY : !min || Math.round((x.it.b - x.it.a) / 60000) === min) && (!x.it.p || calImpNorm(x.it.p) === loc));
+
   for (const s of Object.values(seen || {})) { const r = s && s.st === 'done' && calImpRecOf(s.rec, data); if (r && (r.r.date || r.r.due) === s.d && (r.r.time || '') === (s.t || '')) own.add(key(s.d, s.t, s.s)); }
   const from = {}, out = [], ids = {}, idOf = (c, x) => { const s = [c.id, x.it.k || '', x.it.t, x.it.d || x.it.a, x.it.e || x.it.b, x.it.p, x.date].join('|'); let h = 2166136261; for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 16777619); const id = 'e' + (h >>> 0).toString(36); ids[id] = (ids[id] || 0) + 1; return ids[id] > 1 ? id + '-' + ids[id] : id; };
   for (const [c, x] of all) {
-    const k = key(x.date, x.time, x.it.t), u = k + '|' + (x.it.d ? x.it.e : x.it.b); if (own.has(k) || (from[u] && from[u] !== c.id)) continue; from[u] = c.id;
+    const k = key(x.date, x.time, x.it.t), u = k + '|' + (x.it.d ? x.it.e : x.it.b); if (own.has(k) || ownCopy(k, x) || (from[u] && from[u] !== c.id)) continue; from[u] = c.id;
     const till = !x.it.d && x.it.b > x.it.a ? (x.cont ? 'продолжается, до ' : 'до ') + calExtClock(x.it.b + off) : x.it.d ? 'весь день' : '';
     out.push(Object.assign({ date: x.date, time: x.time, type: 'ext', id: idOf(c, x), title: x.it.t, sub: [c.name, till, x.it.p].filter(Boolean).join(' · '), status: '', soft: true, cal: c.id, color: c.color, it: x.it }, x.m === undefined ? {} : { m: x.m, n: x.n }, x.it.f ? { free: true } : {}));
   }
@@ -14908,6 +14963,7 @@ async function calExtRead(c, from, to) {
     const url = calExtUrls()[c.id]; if (!url) return { ok: false, error: 'ссылка не сохранена — добавьте календарь заново' };
     let j; try { j = await srvCall('icalget', { url, from, to }); } catch (e) { logErr('calext:url', e); j = { ok: false, error: 'network' }; }
     if (!j || !j.ok) return { ok: false, error: calImpWhy(j) };
+    if (!/BEGIN:VCALENDAR[\s\S]*END:VCALENDAR\s*$/i.test(String(j.ics || ''))) return { ok: false, error: 'календарь пришёл не целиком — показано прежнее' };
     const p = calExtParseIcs(String(j.ics || ''), tz, from, to); return Object.assign({ ok: true }, p, { name: p.name || j.name || '', cut: p.cut + (Number(j.cut) || 0) });
   }
   if (!calImpDevApp()) return { ok: false, error: 'календарь телефона читает приложение «Санегор» для Android' };
@@ -17689,7 +17745,7 @@ async function syncEnableCore(on) {
 }
 async function syncEnableAuto(why) {
   if (typeof nextAutoOn === 'function' && nextAutoOn()) return { ok: true };
-  if (typeof drillOn === 'function' && drillOn()) return { ok: false };
+  if (typeof dbAside === 'function' && dbAside()) return { ok: false };
   try { if (typeof premergeSave === 'function') await premergeSave(why); return await syncEnableCore(); } catch (e) { logErr('sync:enable-auto', e); return { ok: false, error: String((e && e.message) || e) }; }
 }
 async function syncEnableGo() {
@@ -21060,6 +21116,7 @@ async function openLicenseSheet(sub, msg, prefill) {
   const cur = await licCurrent(), v = cur.v, today = localISO(new Date()), days = v ? licDaysLeft(v.until, today) : null;
   const state = !cur.key ? ['', 'Пропуск не введён на этом устройстве'] : !v ? ['bad', 'Пропуск не подлинный или повреждён — проверьте, что он скопирован целиком'] : v.expired ? ['bad', 'Срок лицензии истёк ' + fmtDate(v.until)]
     : (typeof licBlocked === 'function' && licBlocked()) ? ['bad', 'Лицензия не действует на этом устройстве: ' + licBlockText(licBlocked())]
+    : (typeof licSrvExpired === 'function' && licSrvExpired()) ? ['bad', LIC_EXPIRED_HINT.replace(/^./, ch => ch.toUpperCase())]
     : (typeof licPending === 'function' && licPending()) ? ['', 'Пропуск введён, но сервер лицензий ещё не подтвердил это устройство — нужен интернет']
     : ['good', (v.until && v.until !== 'бессрочно' ? 'Лицензия действует до ' + fmtDate(v.until) + (days !== null && days <= 30 ? ' — осталось ' + days + ' ' + plural(days, 'день', 'дня', 'дней') : '') : 'Бессрочная лицензия')];
   const info = v ? `<div class="list-rows" id="lic-info"><div><span>${licIsEmailKey(v) ? 'Почта' : 'Лицензиат'}</span><span class="muted">${esc(v.name || '—')}</span></div>${v.reg && !licIsEmailKey(v) ?`<div><span>Рег. номер</span><span class="muted">${esc(v.reg)}</span></div>` : ''}<div><span>Срок</span><span class="muted">${v.until && v.until !== 'бессрочно' ? 'до ' + esc(fmtDate(v.until)) : 'бессрочно'}</span></div><div><span>Устройств по лицензии</span><span class="muted num">${v.limit}</span></div></div>` : '';
@@ -21088,6 +21145,7 @@ async function licSave() {
   if (oldKey && oldKey !== key && typeof licDevActivate === 'function' && await licActive()) {
     if (v.expired) { fErr('Срок этого пропуска истёк ' + fmtDate(v.until) + '. Действующий пропуск оставлен.'); return; }
     pre = await licDevActivate(key);
+    if ((localStorage.getItem(LIC_STORE_KEY) || '') !== oldKey) { LIC_CACHE = null; openLicenseSheet('replace', { text: 'Пока сервер отвечал, на этом устройстве введён другой пропуск — он оставлен. Нужен именно этот — вставьте его ещё раз.', bad: true }); return; }
     if (pre.state !== 'active') { fErr((pre.state === 'net' ? 'Сервер лицензий не ответил — новый пропуск пока не подключён. Подключите интернет и нажмите «Проверить и сохранить» ещё раз.' : 'Новый пропуск не принят: ' + licBlockText(pre.block || { status: 'device_limit', limit: pre.limit }) + '.') + ' Прежний пропуск действует, как и раньше.'); return; }
   }
   try {
@@ -21104,7 +21162,7 @@ async function licSave() {
   }
   LIC_CACHE = null;
   let dev = ''; if (m) {
-    dev = m.state === 'active' ? ' Устройство зарегистрировано: ' + m.devices.length + ' из ' + (m.limit || v.limit) + '.' : m.state === 'net' ? ' Сервер лицензий не ответил — лицензия заработает здесь, когда он подтвердит устройство: подключите интернет и нажмите «Устройства».' : ' ' + licBlockText(m.block || { status: 'device_limit', limit: m.limit }).replace(/^./, ch => ch.toUpperCase()) + '.'; }
+    dev = m.state === 'active' ? ' Устройство зарегистрировано: ' + m.devices.length + ' из ' + (m.limit || v.limit) + '.' : m.state === 'net' ? ' Сервер лицензий не ответил — лицензия заработает здесь, когда он подтвердит устройство: подключите интернет и нажмите «Устройства».' : ' ' + (m.block && m.block.status === 'expired' && typeof LIC_EXPIRED_HINT === 'string' ? LIC_EXPIRED_HINT : licBlockText(m.block || { status: 'device_limit', limit: m.limit })).replace(/^./, ch => ch.toUpperCase()) + '.'; }
   openLicenseSheet('replace', v.expired ? { text: 'Пропуск подлинный, но срок его истёк ' + fmtDate(v.until) + '. Он сохранён; для продления нужен новый.', bad: true } : { text: 'Пропуск сохранён: ' + (v.name || 'лицензия') + (v.until && v.until !== 'бессрочно' ? ', до ' + fmtDate(v.until) : ', бессрочно') + '.' + dev, bad: !!(typeof licBlocked === 'function' && licBlocked()) });
 }
 async function licRemove() { let rel = null; if (typeof licDevRelease === 'function') { try { rel = await licDevRelease(); } catch (e) { logErr('license:release', e); } } if (rel && rel.changed) { openLicenseSheet('replace', { text: 'Пока шёл запрос, введён другой пропуск — он оставлен.' }); return; } const free = !!(rel && !rel.net && (rel.ok || ['unknown_device', 'revoked', 'expired'].includes(rel.status))); localStorage.removeItem(LIC_STORE_KEY); if (typeof bumpSecrets === 'function') bumpSecrets(LIC_STORE_KEY); localStorage.removeItem(LIC_NAG_KEY); LIC_CACHE = null; openLicenseSheet('replace', { text: 'Пропуск удалён с этого устройства (в прежней программе он остаётся).' + (free ? ' Место для другого устройства свободно.' : ' Сервер лицензий не подтвердил: место этого устройства пока занято — освободите его на другом устройстве, «Лицензия» → «Устройства» → «Отвязать».'), bad: !free }); }
@@ -21182,6 +21240,8 @@ async function licSrvCall(action, key, extra) {
   } catch (e) { return { net: true, error: String((e && e.message) || e) }; } finally { if (t) clearTimeout(t); }
 }
 function licBlocked() { const b = lsJSON(LIC_BLOCK_KEY, null); return b && b.status && b.status !== 'expired' ? b : null; }
+function licSrvExpired() { const b = lsJSON(LIC_BLOCK_KEY, null); return !!(b && b.status === 'expired'); }
+const LIC_EXPIRED_HINT = 'сервер лицензий ответил, что срок пропуска истёк. Проверьте дату на устройстве; если она верная — продлите лицензию';
 function licBlockText(b) {
   return { revoked: 'пропуск отозван автором' + (b && b.reason ? ' (' + b.reason + ')' : ''), expired: 'срок пропуска истёк', unknown_device: 'это устройство отвязано от пропуска — вернуть: «Лицензия» → «Устройства» → «Зарегистрировать это устройство»',
     device_limit: 'пропуск уже действует на ' + ((b && b.limit) || 2) + ' устройствах — отвяжите одно в «Лицензия» → «Устройства»', bad_key: 'сервер не узнал пропуск' }[b && b.status] || 'сервер лицензий отклонил пропуск';
@@ -21230,7 +21290,7 @@ async function openLicDevicesSheet(sub) {
     : m.state === 'active' ? 'Это устройство зарегистрировано. Устройств: ' + m.devices.length + ' из ' + (m.limit || '—') + '.'
     : m.state === 'unknown' ? 'Это устройство не зарегистрировано. Устройств: ' + m.devices.length + ' из ' + (m.limit || '—') + '.'
     : m.state === 'limit' ? 'Мест для устройств нет: ' + m.devices.length + ' из ' + (m.limit || '—') + ' — отвяжите устройство, которым больше не пользуетесь.'
-    : licBlockText(m.block).replace(/^./, ch => ch.toUpperCase()) + '.';
+    : (m.block && m.block.status === 'expired' ? LIC_EXPIRED_HINT : licBlockText(m.block)).replace(/^./, ch => ch.toUpperCase()) + '.';
   openSheet('Устройства лицензии', `<div class="status-line ${m.state === 'active' ? 'good' : m.state === 'net' ? '' : 'bad'}" id="lic-dev-state" role="status"><span>${esc(head)}</span></div>
     <p class="small muted">Пропуск действует на ограниченном числе устройств. «Отвязать» освобождает место на сервере; данные на устройстве сохраняются. Отвязанное устройство перейдёт на работу без лицензии при ближайшей проверке и само место не займёт (если программа на нём старше сборки 442 — может занять один раз; тогда отвяжите ещё раз).</p>
     ${rows ? `<div class="list-rows" id="lic-dev-rows">${rows}</div>` : ''}
@@ -22020,6 +22080,7 @@ async function todayDone(key) {
   try {
     if (x.kind === 'task') {
       const t = await getOne('tasks', x.taskId); if (!t) { toast('Задача не найдена', true); return; }
+      if (t.done) { toast('Задача уже выполнена'); nav('today'); return; }
       t.done = true; t.doneAt = todayISO(); await put('tasks', t); toast('Задача выполнена'); if (typeof taskRepeatNext === 'function') await taskRepeatNext(t.id);
     } else if (x.kind === 'prep') {
       const h = await getOne('hearings', x.hearingId); if (!h) { toast('Заседание не найдено', true); return; }
@@ -24388,7 +24449,9 @@ function deadlinePickFilter() {
 async function tasksMarkDone(kind, ownerId, id) {
   if (kind === 'deadline') return dlMarkDone(ownerId, id, '', 'tasks');
   try {
-    { const t = await getOne('tasks', id); if (!t) { toast('Задача не найдена', true); return; } t.done = true; t.doneAt = todayISO(); await put('tasks', t); toast('Задача выполнена'); if (typeof taskRepeatNext === 'function') await taskRepeatNext(t.id); }
+    { const t = await getOne('tasks', id); if (!t) { toast('Задача не найдена', true); return; }
+      if (t.done) { toast('Задача уже выполнена'); nav('tasks'); return; }
+      t.done = true; t.doneAt = todayISO(); await put('tasks', t); toast('Задача выполнена'); if (typeof taskRepeatNext === 'function') await taskRepeatNext(t.id); }
   } catch (e) { logErr('tasks:done', e); toast('Не удалось сохранить отметку', true); return; }
   nav('tasks');
 }
@@ -25053,9 +25116,10 @@ function poaModel(list, f, today) {
   const rows = all.filter(flt).sort((a, b) => (poaUntil(a) || '9999').localeCompare(poaUntil(b) || '9999') || String(a.clientName || '').localeCompare(String(b.clientName || ''), 'ru'));
   return { counts, rows };
 }
+const poaSameCase = (p, q) => p.caseId && q.caseId ? p.caseId === q.caseId : (q.caseNum || '') === (p.caseNum || '');
 function poaNotNeeded(p, list, today) {
-  const c = p.caseNum && typeof CASES_BY_NUM === 'object' ? CASES_BY_NUM[p.caseNum] : null; if (c && (!p.caseId || p.caseId === c.id) && (c.archived || c.status === 'Завершено')) return true;
-  return (list || []).some(q => q && q !== p && poaValidOn(q, today) && poaClientIs(q, { clientId: p.clientId || '', name: p.clientName || '' }) && ((!q.caseId && !q.caseNum) || (q.caseNum || '') === (p.caseNum || '')));
+  const c = typeof caseOfRec === 'function' ? caseOfRec(p) : p.caseNum && typeof CASES_BY_NUM === 'object' ? CASES_BY_NUM[p.caseNum] : null; if (c && (!p.caseId || p.caseId === c.id) && (c.archived || c.status === 'Завершено')) return true;
+  return (list || []).some(q => q && q !== p && poaValidOn(q, today) && poaClientIs(q, { clientId: p.clientId || '', name: p.clientName || '' }) && ((!q.caseId && !q.caseNum) || poaSameCase(p, q)));
 }
 function poaTodayItems(list, today) {
   const out = [];
@@ -25135,11 +25199,13 @@ async function openPoaForm(id, preset) {
   { const g = {}; clients.forEach(x => { const k = x.name.toLowerCase().replace(/ё/g, 'е').trim(); (g[k] = g[k] || []).push(x); });
     comboDupsSet('po-client', Object.values(g).flat()); }
   const clId = v.clientId || preset.clientId || '', cl = clId ? POA_FORM.clients[clId] : null;
-  const c0 = v.caseId && cases.some(c => c.id === v.caseId) ? cases.find(c => c.id === v.caseId) : v.caseNum && cases.filter(c => c.number === v.caseNum).length > 1 ? null : v.caseNum ? cases.find(c => c.number === v.caseNum) : (preset.caseId ? cases.find(c => c.id === preset.caseId) : null);
+  const lost = v.caseId && !cases.some(c => c.id === v.caseId) ? { id: v.caseId, number: v.caseNum || '', client: '' } : null;
+  if (lost) { caseText[lost.id] = [lost.number, 'дело удалено'].filter(Boolean).join(' · '); POA_FORM.cases[caseText[lost.id]] = lost; }
+  const c0 = lost || (v.caseId && cases.some(c => c.id === v.caseId)) ? lost || cases.find(c => c.id === v.caseId) : v.caseNum && cases.filter(c => c.number === v.caseNum).length > 1 ? null : v.caseNum ? cases.find(c => c.number === v.caseNum) : (preset.caseId ? cases.find(c => c.id === preset.caseId) : null);
   const years = [1, 3, 5, 10].map(n => `<button type="button" class="chip" onclick="poaYears(${n})">${n} ${plural(n, 'год', 'года', 'лет')}</button>`).join('');
   openSheet(id ? 'Доверенность' : 'Новая доверенность', `<div class="form-grid">
     ${wide(fCombo('po-client', 'Доверитель *', cl ? cl.name : (v.clientName || ''), '', clients.map(x => x.name)))}
-    ${c0 && typeof caseClientChips === 'function' ? `<div style="grid-column:1/-1">${caseClientChips('po-client', c0)}</div>` : ''}
+    ${c0 && !lost && typeof caseClientChips === 'function' ? `<div style="grid-column:1/-1">${caseClientChips('po-client', c0)}</div>` : ''}
     ${fInput('po-issued', 'Дата совершения (выдачи)', v.issued || '', 'type="date"')}${fInput('po-until', 'Действует до', v.until || '', 'type="date"')}
     <div class="field wide"><span>Срок от даты совершения</span><div class="chips">${years}</div></div>
     <p class="small muted wide" style="margin:0">Оставьте «Действует до» пустым — по п. 1 ст. 186 ГК доверенность действует год со дня совершения. Без даты совершения доверенность ничтожна, даже если срок указан.</p>
@@ -26859,7 +26925,8 @@ const STATE_FEE = {
       { id:'alimony', t:'Взыскание алиментов', fl:150, ul:150, norm:'пп. 16 п. 1', note:'Если алименты взыскиваются и на детей, и на истца — размер удваивается (300 ₽)' },
       { id:'reasonable', t:'КАС: компенсация за нарушение права на судопроизводство или исполнение в разумный срок', fl:300, ul:6000, norm:'пп. 17 п. 1' },
       { id:'custody', t:'КАС: компенсация за условия содержания под стражей, в исправительном учреждении', fl:300, ul:300, norm:'пп. 18 п. 1' },
-      { id:'appeal', t:'Апелляционная или частная жалоба; кассационная жалоба на судебный приказ', fl:3000, ul:15000, norm:'пп. 19 п. 1' },
+      { id:'appeal', t:'Апелляционная или частная жалоба', fl:3000, ul:15000, norm:'пп. 19 п. 1' },
+      { id:'ordCass', t:'Кассационная жалоба на судебный приказ', fl:3000, ul:15000, norm:'пп. 19 п. 1' },
       { id:'cassation', t:'Кассационная жалоба', fl:5000, ul:20000, norm:'пп. 20 п. 1' },
       { id:'supreme', t:'Кассационная или надзорная жалоба в Верховный Суд РФ', fl:7000, ul:25000, norm:'пп. 21 п. 1' }
     ] },
@@ -26884,7 +26951,8 @@ const STATE_FEE = {
       { id:'review', t:'Пересмотр по новым или вновь открывшимся обстоятельствам', fl:30000, ul:30000, norm:'пп. 16 п. 1' },
       { id:'security', t:'Обеспечение иска, замена или отмена обеспечения', fl:30000, ul:30000, norm:'пп. 17 п. 1' },
       { id:'reasonable', t:'Компенсация за нарушение права на судопроизводство или исполнение в разумный срок', fl:300, ul:6000, norm:'пп. 18 п. 1' },
-      { id:'appeal', t:'Апелляционная жалоба; кассационная жалоба на судебный приказ', fl:10000, ul:30000, norm:'пп. 19 п. 1' },
+      { id:'appeal', t:'Апелляционная жалоба', fl:10000, ul:30000, norm:'пп. 19 п. 1' },
+      { id:'ordCass', t:'Кассационная жалоба на судебный приказ', fl:10000, ul:30000, norm:'пп. 19 п. 1' },
       { id:'cassation', t:'Кассационная жалоба', fl:20000, ul:50000, norm:'пп. 20 п. 1' },
       { id:'supreme', t:'Кассационная или надзорная жалоба в Верховный Суд РФ', fl:30000, ul:80000, norm:'пп. 21 п. 1' }
     ] }
@@ -26899,6 +26967,7 @@ function calcKeyRates() {
   const have = new Set(own.map(r => r.from)), seen = new Set(), seed = typeof KEY_RATES_SEED !== 'undefined' && Array.isArray(KEY_RATES_SEED) ? KEY_RATES_SEED : [], old = typeof KEY_RATES_OLD !== 'undefined' ? KEY_RATES_OLD : [];
   return own.concat(old.concat(seed, KEY_RATES_CBR).filter(([from]) => !have.has(from) && !seen.has(from) && (seen.add(from) || true)).map(([from, rate]) => ({ from, rate, cbr: true }))).sort((a, b) => a.from.localeCompare(b.from));
 }
+const keyRateMine = r => !!r && ![].concat(typeof KEY_RATES_OLD !== 'undefined' ? KEY_RATES_OLD : [], typeof KEY_RATES_SEED !== 'undefined' ? KEY_RATES_SEED : [], KEY_RATES_CBR).some(([from, rate]) => from === r.from && Number(rate) === Number(r.rate));
 const clcDaysInYear = y => (y % 4 === 0 && y % 100 !== 0) || y % 400 === 0 ? 366 : 365;
 const clcDays = (a, b) => Math.round((parseLocalDate(b) - parseLocalDate(a)) / 864e5) + 1;
 const clcRub = n => Math.round(Number((n * 100).toPrecision(13))) / 100;
@@ -26939,16 +27008,17 @@ function calcPenalty(sum, from, to, pctPerDay, cap) {
 function calcIndex(sum, fromMonth, toMonth, cpi) {
   cpi = cpi || (typeof CPI === 'object' && CPI ? CPI : {}); const rows = []; let k = 1;
   if (!(sum > 0) || !fromMonth || !toMonth || toMonth < fromMonth) return { rows, total: 0, result: sum || 0, missing: [] };
+  const inc = () => clcRub(sum * (k - 1)), full = () => Math.round((sum + inc()) * 100) / 100;
   const missing = [], d1 = fromMonth.length > 7 ? fromMonth : '', d2 = toMonth.length > 7 ? toMonth : ''; let [y, m] = fromMonth.split('-').map(Number);
   while (`${y}-${String(m).padStart(2, '0')}` <= toMonth.slice(0, 7)) {
     const key = `${y}-${String(m).padStart(2, '0')}`, v = cpi[key];
     if (v === undefined || v === null || v === '') missing.push(key); else {
       const dim = new Date(y, m, 0).getDate(), a = d1.slice(0, 7) === key ? Number(d1.slice(8)) : 1, b = d2.slice(0, 7) === key ? Number(d2.slice(8)) : dim, days = b - a + 1;
-      k *= 1 + (Number(v) / 100 - 1) * days / dim; rows.push({ month: key, cpi: Number(v), acc: clcRub(sum * k), ...(days < dim ? { days, dim } : {}) });
+      k *= 1 + (Number(v) / 100 - 1) * days / dim; rows.push({ month: key, cpi: Number(v), acc: full(), ...(days < dim ? { days, dim } : {}) });
     }
     m++; if (m > 12) { m = 1; y++; }
   }
-  return { rows, result: clcRub(sum * k), total: clcRub(sum * k - sum), missing };
+  return { rows, result: full(), total: inc(), missing };
 }
 function stateFeeScale(amount, court) {
   const cfg = STATE_FEE[court] || STATE_FEE.sou, a = Math.max(0, Number(amount) || 0);
@@ -27013,7 +27083,7 @@ SCREENS.calc = async function () {
   return pageHead('Калькуляторы', 'Расчёты работают без интернета', '')
     + `<section class="panel"><div class="list-rows">${(typeof practiceCalcItems === 'function' ? practiceCalcItems(CALC_ITEMS) : CALC_ITEMS).map(row).join('')}</div></section>`
     + `<div class="section-label">Справочники для расчётов</div><section class="panel"><div class="list-rows">`
-    + row(['openKeyRatesSheet()', 'settings', 'Ключевая ставка Банка России', last ? 'последняя: ' + String(last.rate).replace('.', ',') + ' % с ' + fmtDate(last.from) + ' · сверено по cbr.ru ' + fmtDate(KEY_RATES_CHECKED) : 'не заполнена'])
+    + row(['openKeyRatesSheet()', 'settings', 'Ключевая ставка Банка России', last ? 'последняя: ' + String(last.rate).replace('.', ',') + ' % с ' + fmtDate(last.from) + (keyRateMine(last) ? ' · внесена вами' : ' · сверено по cbr.ru ' + fmtDate(KEY_RATES_CHECKED)) : 'не заполнена'])
     + row(['openCpiSheet()', 'settings', 'Индекс потребительских цен', cpiN ? cpiN + ' ' + plural(cpiN, 'месяц', 'месяца', 'месяцев') : 'не заполнен — нужен для индексации'])
     + `</div></section><div class="section-label">На сайтах (откроются в браузере)</div><section class="panel"><div class="list-rows">`
     + row(["openCalcLinksSheet('consultant')", 'arrow-right', 'Калькуляторы КонсультантПлюс', 'Госпошлина, индексация, пени, налоги, трудовые'])
@@ -27104,6 +27174,7 @@ function runCalc395() {
   const warn = t => `<div class="info-box warning">${t}</div>`;
   out.innerHTML = `<div class="calc-table">${r.rows.map(x => `<div><span>${esc(fmtDate(x.from))} — ${esc(fmtDate(x.to))}</span><span>${esc(debt(x))}${x.ex ? x.days + ' дн. · мораторий' : `${x.days} дн. × ${x.rate === null ? 'нет ставки' : esc(pct(x)) + ' %'}`}</span><b>${esc(calcRubText(x.sum))} ₽</b></div>`).join('')}</div>
     <div class="info-box calc-result"><b class="calc-big" id="c395-total">${esc(calcRubText(r.total))} ₽</b><span class="small muted">проценты за ${r.days} дн.${pays.length ? ` · остаток долга на ${esc(fmtDate(to))} — <b id="c395-left">${esc(calcRubText(r.left))} ₽</b>` : ''}</span></div>
+    ${to > KEY_RATES_CHECKED ? `<p class="small muted" id="c395-checked">Программа сверила ставки с Банком России ${esc(fmtDate(KEY_RATES_CHECKED))}. Если позже ставка менялась — допишите её: «Калькуляторы» → «Ключевая ставка Банка России».</p>` : ''}
     ${r.noRate ? warn('Для части периода ставка не задана — дополните справочник ключевой ставки') : ''}${r.over > 0 ? warn('Оплат больше, чем долг, на ' + esc(calcRubText(r.over)) + ' ₽ — проверьте суммы') : ''}${later ? warn('Оплаты после даты «по» в расчёт не вошли') : ''}${late ? warn('Оплаты раньше даты «с» вычтены из долга с первого дня — проверьте, что сумма долга указана до них') : ''}
     ${!morOn && from <= C395_MOR.to && to >= C395_MOR.from ? warn('Период захватывает мораторий 2022 года: если обязательство возникло до 01.04.2022 (даже когда просрочка началась позже) и мораторий касается должника — отметьте «Не начислять за период моратория»') : ''}${morOn && from >= mf && from <= mt ? warn('Просрочка началась во время моратория: он освобождает только по требованиям, возникшим до него, — проверьте, когда возникло обязательство') : ''}
     <div class="form-actions"><button type="button" class="button" onclick="calcCopy(${esc(JSON.stringify(text))}, 'Расчёт скопирован')">${icon('files')}Скопировать расчёт</button>${typeof calcDocButtons === 'function' ? calcDocButtons('r395') : ''}</div>`;
@@ -28860,7 +28931,7 @@ function tplProfileLoad() {
   return o;
 }
 function tplProfileEff(p, lic, book, env) {
-  const o = Object.assign({}, p || {}), L = lic && (lic.ok || lic.expired) ? lic : null;
+  const byMail = !!lic && /^e:[0-9a-f]{16}$/.test(String(lic.reg || '')), o = Object.assign({}, p || {}), L = lic && !byMail && (lic.ok || lic.expired) ? lic : null;
   if (!o.name) o.name = String((L && L.name) || (book && book.opName) || (env && env.name) || '').trim().replace(/^адвокат\s+/i, '');
   if (!o.reg && L && L.reg) o.reg = String(L.reg);
   if (!o.addr) o.addr = String((book && book.opAddress) || (env && env.addr) || '').trim();
@@ -34314,7 +34385,7 @@ ${typeof helpFig === 'function' ? helpFig('navset') : ''}
 <p><b>«Назад» в листах.</b> Лист, открытый из другого листа (например, «Настройки» → «Свой сервер в Яндекс Облаке» или пункт карточки дела), открывается поверх него: слева от заголовка появляется стрелка «←». Стрелка, крестик «×», клавиша Esc и кнопка «Назад» телефона возвращают в прежний лист, а не на главный экран; последний лист они закрывают. Настройки и карточка дела при возврате показывают свежее состояние. Перейти в раздел сразу — кнопкой раздела внизу или в боковой панели.</p>
 <h3>Забыли PIN-код</h3>
 <p id="help-pin-tries">Число попыток ввести PIN-код ограничено: после нескольких неверных программа делает паузу. С версии 446 это действует и в листах «Защиты входа», а не только на экране входа.</p>
-<p>На экране входа — «Забыли PIN-код?». PIN-код хранится только защищённым хэшем, восстановить его нельзя. Если был включён обмен (свой сервер или файл в облаке) или есть резервная копия, данные не потеряны. На этом устройстве удалите данные программы: в браузере — данные сайта программы в настройках браузера; в приложении для Android — Настройки телефона → Приложения → «Санегор» (в версиях до 1.33 — «CRM Адвоката») → Хранилище → «Очистить данные»; в приложении для компьютера — закройте программу, нажмите Win+R, введите <span class="mono">%LOCALAPPDATA%\ru.crmadvokat.desktop</span> и удалите в открывшейся папке папку EBWebView: в ней вся база этого компьютера. Затем откройте программу, подключите обмен заново (нужен пароль шифрования) или загрузите копию и задайте новый PIN-код. Без обмена и без копии данные, которые были только на этом устройстве, не вернуть.</p>
+<p>На экране входа — «Забыли PIN-код?». PIN-код хранится только защищённым хэшем, восстановить его нельзя. Если был включён обмен (свой сервер или файл в облаке) или есть резервная копия, данные не потеряны. На этом устройстве удалите данные программы: в браузере — данные сайта программы в настройках браузера; в приложении для Android — Настройки телефона → Приложения → «Санегор» (в версиях до 1.33 — «CRM Адвоката») → Хранилище → «Очистить данные»; в приложении для компьютера — закройте программу, нажмите Win+R, введите <span class="mono">%LOCALAPPDATA%\ru.crmadvokat.desktop</span> и удалите в открывшейся папке папку EBWebView: в ней вся база этого компьютера. Затем откройте программу, подключите обмен заново (нужен пароль шифрования) или загрузите копию и задайте новый PIN-код. Без обмена и без копии данные, которые были только на этом устройстве, не вернуть. До удаления данных проверьте, что последние записи есть на другом устройстве: то, что не ушло обменом и не попало в копию, вернуть нельзя. Если такие записи на устройстве есть, программа скажет об этом там же (с версии 519).</p>
 <h3>Новый телефон или компьютер</h3>
 <p>На новом устройстве откройте программу, примите соглашение и вставьте пропуск (Настройки → «Лицензия»). Затем «Синхронизация» → тот же способ обмена, что на прежнем устройстве: «Подключить телефон или планшет» (QR-код с прежнего устройства), свой сервер (адрес и код сервера, пароль шифрования) или «Файл в облаке». Пароль шифрования лучше брать не короче 12 знаков — при более коротком программа предупредит под полем, но сохранить не помешает. Без обмена — на прежнем устройстве «Настройки → Копии базы → Сохранить копию», на новом — «Настройки → Копии базы → Загрузить из файла» → «Проверить файл»: переносятся дела, доверители, деньги и общие настройки (прайс, чек-листы); тема и размер текста — настройки самого устройства. PIN-код задаётся на каждом устройстве свой. Прежнее устройство, которое потеряно, — «Пометить утерянным» (раздел «Синхронизация и свой сервер» → «Утерянное устройство»).</p>
 <p id="help-keysync"><b>Ключи сервисов на новом устройстве.</b> Подключите устройство к своему серверу по QR-коду или откройте «Файл в облаке» — ключи DaData и Checko, пропуск и подключение сбора из судов придут сами вместе с базой. Через «Файл в облаке» придёт и подключение к личному серверу: адрес, код и пароль шифрования. Ключи Почты и Telegram лежат на сервере, вводить их снова не нужно. Обмен после подключения включается сам. Вручную — PIN-код, а при подключении по QR-коду ещё пароль шифрования. На каждом устройстве своими остаются тема, размер текста, уведомления и календарь телефона. Пропуск действует лишь на оплаченном числе устройств: каждое новое подтверждает сервер лицензий, а лишнее работает без лицензии, пока вы не отвяжете другое («Лицензия» → «Устройства»). Удалённый ключ удаляется только на этом устройстве.</p>
@@ -34668,7 +34739,7 @@ ${typeof helpFig === 'function' ? helpFig('docdiff') : ''}
 <li>В программе: Настройки → «Реквизиты по ИНН и адреса» → вставьте ключ → «Сохранить».</li>
 <li>Проверка: откройте форму дела → «Все поля» → введите ИНН противной стороны → «По ИНН» — подставятся наименование и адрес. В форме доверителя — то же.</li></ol>
 <p>Сервису передаётся только то, что вы ищете (ИНН или начало адреса), и только когда вы нажимаете «По ИНН», «Заполнить по ИНН» или вводите адрес, — а после чтения сайта суда, только если вы сами включили «Дополнять участников из ЕГРЮЛ после чтения сайта суда». Если подсказок нет: проверьте, что ключ скопирован целиком, без пробелов, и что на <a class="ext-link" href="https://dadata.ru/" target="_blank" rel="noopener noreferrer">dadata.ru</a> не исчерпан дневной лимит.</p>
-<p>«Доверенности» — реестр с контролем срока. Срок не указан — доверенность действует год со дня совершения; без даты совершения она ничтожна (п. 1 ст. 186 ГК РФ). За 30 дней до окончания доверенность появляется на «Сегодня».</p>
+<p>«Доверенности» — реестр с контролем срока. Срок не указан — доверенность действует год со дня совершения; без даты совершения она ничтожна (п. 1 ст. 186 ГК РФ). За 30 дней до окончания доверенность появляется на «Сегодня». Доверенность отозвана с будущей даты — до неё она действует, и напоминания приходят по последнему дню перед отзывом (с версии 517). Дело удалено — в форме доверенности у него пометка «дело удалено»: выберите другое дело или очистите поле.</p>
 <p>Доверенность на дату заседания: если по делу в реестре есть доверенности (по этому делу или общие доверенности доверителя), а на дату назначенного заседания в ближайшие 90 дней ни одна не действует — на «Сегодня» строка «Доверенность не действует на дату заседания» с кнопкой «Новая доверенность», а в форме заседания — предупреждение. Если доверенностей в реестре нет вовсе, программа молчит (например, участие по ордеру). С включёнными напоминаниями в Telegram приходит сообщение о доверенности за 30 и 7 дней до окончания и в последний день — по умолчанию без имени доверителя: «Доверенность по делу …».</p>
 <p>«Вставить реквизиты из текста» — в форме доверителя и в блоке противной стороны формы дела: вставьте карточку организации из письма или договора и нажмите «Разобрать». Программа найдёт ИНН, КПП, ОГРН, адрес с индексом, телефон, почту, банк, БИК и счета и сверит контрольные цифры ИНН, ОГРН и счетов (по БИК); номер, у которого цифра не сходится, не подставляется. Реквизиты могут идти и одной строкой через запятую: наименование и адрес программа отделит от номеров; адрес без слова «адрес» узнаётся по индексу или по «г. …, ул. …, д. …». Разбор идёт на устройстве, текст никуда не отправляется. У доверителя банковские реквизиты, КПП и ОГРН записываются строкой в «Примечание» — своих полей для них нет. «Проверить по ИНН в ЕГРЮЛ» — запрос в DaData по нажатию.</p>
 <p>«Обращения» — заявки до заключения соглашения: срок ответа на претензию, статус, «Создать дело» — дело и доверитель заполняются из обращения. Если запись прервалась на середине, нажмите «Создать дело» ещё раз: откроется уже созданное дело, второго не появится. Не перешли на дело письма — в карточке обращения появится «Перенести письма на дело». Если в реестре есть доверитель с таким же именем, но другим телефоном или почтой, программа спросит, он ли это.</p>
@@ -34677,7 +34748,7 @@ ${typeof helpFig === 'function' ? helpFig('docdiff') : ''}
 <ol><li>Настройки → «Онлайн-запись на консультацию» → «Включить онлайн-запись»; укажите дни и часы приёма, перерыв, длительность, адрес и телефон, которые увидит доверитель.</li>
 <li>«Сохранить и опубликовать» — на сервер уходят только свободные окна и подписи страницы, без имён и дел. Ниже появится ссылка для доверителей — «Скопировать» и разместите её на сайте или в подписи.</li>
 <li>Проверка: откройте ссылку в браузере — должны быть видны дни и время. Заседания (с дорогой до суда и обратно) и встречи сами занимают время; окна обновляются после правок.</li></ol>
-<p>Заявки программа забирает раз в 15 минут, пока открыта (или кнопкой «Проверить заявки»): заявка становится обращением и встречей, на «Сегодня» — блок «Записи на приём» с кнопками «Подтвердить» (можно написать заметку: что взять с собой) и «Отклонить». Доверитель видит ответ на странице записи по коду заявки. Если выключить онлайн-запись, программа снимет окна со страницы: новые заявки сервер не примет, на странице — «Сейчас запись через эту страницу не ведётся» и ваш телефон. После смены личного сервера страницы записи и «Задать вопрос» публикуются на новом сервере сами. Пока работают обе программы, заявку может забрать любая из них; если её успели забрать обе, на «Сегодня» она всё равно одна, а ответ меняет обе встречи. С версии 515: перенесли такую встречу на другое время — доверитель увидит новое время по коду заявки, а прежнее освободится (нужен сервер 216, он обновляется сам). Сообщение он не получает — о переносе лучше предупредить его. На заявку уже ответили на другом устройстве — программа скажет об этом и второй ответ не отправит.</p>
+<p>Заявки программа забирает раз в 15 минут, пока открыта (или кнопкой «Проверить заявки»): заявка становится обращением и встречей, на «Сегодня» — блок «Записи на приём» с кнопками «Подтвердить» (можно написать заметку: что взять с собой) и «Отклонить». Доверитель видит ответ на странице записи по коду заявки. Если выключить онлайн-запись, программа снимет окна со страницы: новые заявки сервер не примет, на странице — «Сейчас запись через эту страницу не ведётся» и ваш телефон. После смены личного сервера страницы записи и «Задать вопрос» публикуются на новом сервере сами. Пока работают обе программы, заявку может забрать любая из них; если её успели забрать обе, на «Сегодня» она всё равно одна, а ответ меняет обе встречи. С версии 515: перенесли такую встречу на другое время — доверитель увидит новое время по коду заявки, а прежнее освободится (нужен сервер 216, он обновляется сам). Сообщение он не получает — о переносе лучше предупредить его. На заявку уже ответили на другом устройстве — программа скажет об этом и второй ответ не отправит. С версии 520: если прежнее обращение этого человека закончено («Отказ» или «Взято в работу»), новая заявка станет новым обращением с пометкой «Уже обращался». Встреча, которая идёт через полночь, занимает и окна следующего дня.</p>
 <h3>Вопросы с сайта</h3>
 <p>Страница «Задать вопрос» на вашем личном сервере: доверитель пишет имя, телефон или Telegram, как с ним связаться, и вопрос, а также отмечает согласие на обработку персональных данных (отдельный текст). Нужен личный сервер версии 190 или новее.</p>
 <p><b>Вопросы по категории спора</b> (личный сервер 200 и новее). В листе «Вопросы с сайта» отметьте категории: ОСАГО и ДТП, защита прав потребителей, залив квартиры и ЖКХ, долги и займы, наследство, земля. На странице доверитель выбирает «О чём вопрос» — появляются вопросы этой категории (дата ДТП, страховщик, сумма выплаты…) и подсказка, какие документы подготовить. Ответы приходят в обращение: категория — в начале темы, ответы — под текстом вопроса. Категория «другое» — прежняя анкета без дополнительных вопросов.</p>
@@ -34722,7 +34793,7 @@ ${typeof helpFig === 'function' ? helpFig('invoice') : ''}
 <p id="help-payqr-send"><b>Отправить QR доверителю</b> (с версии 448). В листе «QR для оплаты» → «Отправить доверителю»: 1) «Отправить картинку» (на компьютере — «Сохранить картинку») — QR-код и реквизиты одной картинкой; 2) текст с реквизитами и тем, как оплатить, — WhatsApp, Telegram, MAX, SMS, «Письмо» или «Скопировать текст». Доверитель платит со своего телефона, где бы он ни был: сохраняет картинку и в приложении банка в «Оплата по QR» загружает её из галереи. Программа сама ничего не отправляет: отправляете вы. «Отметить: отправил» — запись в ленте дела. С версии 514: сменили в счёте плательщика или дело — назначение платежа, которое вы вписали сами, составляется заново; проверьте его перед отправкой.</p>
 ${typeof helpFig === 'function' ? helpFig('payqr') : ''}
 <p id="help-pay-agr"><b>Несколько доверителей в деле</b> (с версии 440). В счёте и в назначении платежа стоит соглашение того доверителя, которому выставлен счёт. Если номера его соглашения в деле нет, соглашение не указывается: впишите номер в карточке дела у этого доверителя. Счёт без плательщика по такому делу не попадает в долг ни одному из доверителей: в карточке доверителя программа скажет, сколько таких счетов, — откройте счёт и укажите плательщика. В соглашение и акт идут счета того доверителя, с которым составляется документ. У счёта, перешедшего из присоединённого дела, остаётся прежний номер соглашения.</p>
-<p><b>QR для оплаты госпошлины.</b> «Калькуляторы» → «Госпошлина в суд» → «QR для оплаты»: код для приложения банка доверителя с реквизитами получателя госпошлины (Казначейство России (ФНС России), единый казначейский счёт), КБК по виду суда (общей юрисдикции и мировые — 18210803010011050110, арбитражные — 18210801000011050110, Верховный Суд РФ — 18210803020011050110) и ОКТМО суда. С версии 467 для апелляционной и кассационной жалобы берётся суд, который её рассматривает; другой суд выбирается в поле «Суд» этого листа. Суда в деле нет — программа так и пишет и чужой ОКТМО не подставляет. По чьему ОКТМО платить за жалобу, которая подаётся через суд первой инстанции, уточните в канцелярии. ОКТМО берётся из карточки суда (поле «ОКТМО (для госпошлины)», его пишут на сайте суда в «Реквизитах для уплаты госпошлины»); если дело выбрано, а ОКТМО в карточке нет, — впишите его в листе и нажмите «ОКТМО — в карточку суда». «Печать» — лист с реквизитами и кодом, «Картинка для отправки» — файл PNG, «Скопировать реквизиты» — текстом. То же без расчёта — строкой «Реквизиты госпошлины» в карточке дела. Реквизиты получателя — по сведениям на 08.07.2026; перед выдачей доверителю сверьте с сайтом суда.</p>
+<p><b>QR для оплаты госпошлины.</b> «Калькуляторы» → «Госпошлина в суд» → «QR для оплаты»: код для приложения банка доверителя с реквизитами получателя госпошлины (Казначейство России (ФНС России), единый казначейский счёт), КБК по виду суда (общей юрисдикции и мировые — 18210803010011050110, арбитражные — 18210801000011050110, Верховный Суд РФ — 18210803020011050110) и ОКТМО суда. С версии 467 для апелляционной и кассационной жалобы берётся суд, который её рассматривает; другой суд выбирается в поле «Суд» этого листа. Суда в деле нет — программа так и пишет и чужой ОКТМО не подставляет. По чьему ОКТМО платить за жалобу, которая подаётся через суд первой инстанции, уточните в канцелярии. ОКТМО берётся из карточки суда (поле «ОКТМО (для госпошлины)», его пишут на сайте суда в «Реквизитах для уплаты госпошлины»); если дело выбрано, а ОКТМО в карточке нет, — впишите его в листе и нажмите «ОКТМО — в карточку суда». «Печать» — лист с реквизитами и кодом, «Картинка для отправки» — файл PNG, «Скопировать реквизиты» — текстом. То же без расчёта — строкой «Реквизиты госпошлины» в карточке дела. Реквизиты получателя — по сведениям на 08.07.2026; перед выдачей доверителю сверьте с сайтом суда. Кассационная жалоба на судебный приказ — отдельная строка списка «Обращение» (с версии 517): размер как у апелляционной, а реквизиты — кассационного суда.</p>
 <h3 id="help-money-rep">Отчёты</h3>
 <p id="help-rep-sum">«Отчёты» открываются сводкой (с версии 501): сколько получено, оплаты по месяцам, сколько дел в производстве и сколько завершено. Нажмите на цифру или столбец — откроется список дел или платежей, из которых она сложилась. Период выбирается сверху.</p>
 ${typeof helpFig === 'function' ? helpFig('repsum') : ''}
@@ -34733,7 +34804,7 @@ ${typeof helpFig === 'function' ? helpFig('repsum') : ''}
 <li><b>Подробно.</b> Прежние отчёты — «Дела», «Финансы», «Нагрузка», «Обращения», а также «Печать и выгрузка». Назад — «Сводка». В подробных отчётах печать, «По назначению» и «Настроить вид» — под кнопкой «Ещё».</li></ul>
 <p>Подробные отчёты: дела, деньги, нагрузка и обращения за месяц, квартал, год или свой период. У каждого блока указано, за какой он срок. Два дела с одинаковым номером считаются отдельно. Если записи не прочитались, вместо цифр будет сказано, какие, и появится кнопка «Повторить».</p>
 <h3 id="help-money-calc">Калькуляторы</h3>
-<p>«Калькуляторы»: госпошлина (с записью в дело), проценты по ст. 395 ГК РФ по ключевой ставке, неустойка и пеня по закону о защите прав потребителей, индексация по ст. 208 ГПК РФ, расчёт срока (в том числе в рабочих днях: «Единица» → «Рабочих дней») с переносом с нерабочего дня, дни в периоде. Ставки и индексы — в справочниках на том же экране; результат — подсказка, перед подачей сверяйте с первоисточником.</p>
+<p>«Калькуляторы»: госпошлина (с записью в дело), проценты по ст. 395 ГК РФ по ключевой ставке, неустойка и пеня по закону о защите прав потребителей, индексация по ст. 208 ГПК РФ, расчёт срока (в том числе в рабочих днях: «Единица» → «Рабочих дней») с переносом с нерабочего дня, дни в периоде. Ставки и индексы — в справочниках на том же экране; результат — подсказка, перед подачей сверяйте с первоисточником. Ключевые ставки в программе сверены с сайтом Банка России на дату, указанную в справочнике; период позже неё — программа напомнит проверить, не менялась ли ставка. Ставка, которую вписали вы, подписана «внесена вами».</p>
 <p><b>Предел неустойки потребителю</b> (с версии 419). Неустойка за товар не может быть больше суммы, уплаченной по договору (абз. 2 п. 1 ст. 23 Закона о защите прав потребителей, действует с 01.02.2026), за услугу — больше её цены (п. 5 ст. 28). Поле «Не более» пустое — программа ограничит расчёт ценой; уплачено другое — впишите уплаченное. Применять ли предел к просрочке до 01.02.2026, решаете вы: закон прямо об этом не говорит.</p>
 <p><b>Калькуляторы: даты и пустые поля.</b> Если дата «по» раньше даты «с» , любой калькулятор пишет «поменяйте даты местами» и не считает. В «Расчёте срока» срок — целое число: «1,5» месяца не округляется, а программа просит перевести дробный срок в дни по норме, которая его устанавливает. В «Госпошлине» без цены иска суммы нет — «Укажите цену иска». «Расчёт срока» → «Записать в дело» (выберите дело) открывает форму нового срока этого дела с рассчитанной датой, датой отсчёта и порядком исчисления; название впишите сами, «Дату проверил(а) и подтверждаю» — после сверки.</p>
 <p id="help-index-days"><b>Индексация за неполный месяц</b> (с версии 445). «С даты» и «По дату» указываются с днём: за неполный месяц индексация считается пропорционально дням неисполнения (Обзор Верховного Суда РФ от 18.12.2024), в расчёте видно, сколько дней взято. Справочник ключевой ставки программа сама дополняет решениями Банка России, которых в нём нет; ваши записи не меняются.</p>
@@ -34850,7 +34921,7 @@ ${typeof helpFig === 'function' ? helpFig('syncone') : ''}
 <p><b>Запасной сервер</b> (необязательно) — второй личный сервер с той же зашифрованной базой и тем же паролем шифрования: если один сервер недоступен, правки уходят на другой, и другие устройства получают их оттуда. «Синхронизация» → «Запасной сервер» → адрес и секретный код → «Сохранить и проверить связь» → «Обменяться с запасным сервером»; автообмен обменивается с обоими. Серверы между собой не обмениваются — их выравнивают ваши устройства, поэтому запасной сервер подключается на каждом устройстве. Строка под шапкой: «2 из 2» — оба сервера получили все правки, «1 из 2» — один (какой и почему — в подсказке и в листе «Синхронизация»), «Ошибка серверов» — правки пока только на устройстве. На запасной сервер уходит только база: события судов, напоминания в Telegram, онлайн-запись и отслеживание писем идут через основной, файлы документов лежат на основном, а те, что на него ещё не загружены, едут внутри этой же зашифрованной базы. Прежняя программа запасного сервера не знает.</p>
 <h3>Без своего сервера: файл в облаке</h3>
 <p id="help-file-pass">Пароль нового файла — не короче 12 знаков (с версии 446): файл лежит в облаке, и короткий пароль можно подобрать. Прежние файлы открываются своим паролем.</p>
-<p>База лежит одним зашифрованным файлом в папке вашего облака — Google Диска, Яндекс Диска, Dropbox, OneDrive или другого, а между устройствами его переносит приложение облака. «Синхронизация» → «Файл в облаке». На компьютере (Chrome или Edge) — «Выбрать папку облака», дальше программа обменивается с файлом сама; «Обменяться сейчас» — по кнопке; после перезапуска браузер может попросить «Разрешить доступ к папке». На телефоне с Android (Chrome или приложение CRM 1.23 и новее) — «Привязать файл облака»: выберите crm-advocate-sync.crm в разделе облака, дальше программа обменивается с файлом сама; если облако не даёт записывать файл — вручную. На iPhone — вручную: «Взять из облака» перед работой и «Положить в облако» после. Подробно по каждому облаку — кнопка «Инструкция по облакам» и ниже.</p>
+<p>База лежит одним зашифрованным файлом в папке вашего облака — Google Диска, Яндекс Диска, Dropbox, OneDrive или другого, а между устройствами его переносит приложение облака. «Синхронизация» → «Файл в облаке». На компьютере (Chrome или Edge) — «Выбрать папку облака», дальше программа обменивается с файлом сама; «Обменяться сейчас» — по кнопке; после перезапуска браузер может попросить «Разрешить доступ к папке». На телефоне с Android (Chrome или приложение CRM 1.23 и новее) — «Привязать файл облака»: выберите crm-advocate-sync.crm в разделе облака, дальше программа обменивается с файлом сама; если облако не даёт записывать файл — вручную. На iPhone — вручную: «Взять из облака» перед работой и «Положить в облако» после. Подробно по каждому облаку — кнопка «Инструкция по облакам» и ниже. Файл больше 400 МБ не откроет ни одно устройство, поэтому такой записывается без файлов документов — об этом сказано в строке «Файлы документов» (с версии 518). Сохранённый пароль к выбранному файлу не подошёл — программа покажет поле для другого.</p>
 ${typeof fsyncGuideHtml === 'function' ? fsyncGuideHtml('') : ''}
 <p><b>Второе устройство вручную (без QR-кода):</b> откройте программу, «Синхронизация» → те же адрес, код и пароль → «Сохранить и проверить связь» → «Загрузить базу с сервера». Секретный код — кнопка «Скопировать секретный код» в итоге мастера сразу после развёртывания или переменная SECRET функции crm-bridge в консоли Облака («Cloud Functions» → crm-bridge → «Редактор» → «Переменные окружения»). Смена секретного кода — отдельная инструкция у автора: код меняется на сервере, на всех устройствах и в коллекторе одновременно.</p>
 <h3 id="help-lost">Утерянное устройство</h3>
@@ -34870,7 +34941,7 @@ ${typeof fsyncGuideHtml === 'function' ? fsyncGuideHtml('') : ''}
 <ul><li>События приходят сами: при открытии программы, при возвращении в неё и раз в 30 минут (на «Сегодня» — когда проверено и когда следующая проверка). Коллектор обходит сайты по расписанию (утром и днём); «Обновить с сайтов судов» в «Судах и мониторинге» или «Обновить» на «Сегодня» — обойти прямо сейчас, это несколько минут; «Получить события» (под «Подробнее» на экране «Суды и мониторинг») — только забрать то, что коллектор уже собрал. Состояние на экране — одной фразой: «Последнее обновление по кнопке — 21.11 в 13:26; новых событий нет» (сбор по расписанию коллектор ведёт сам, его время — строкой ниже) или «Сайт суда не ответил при проверке … — получены события, сохранённые на сервере; коллектор повторит обход по своему расписанию». Под «Подробнее» — итог по шагам (отправка списка дел → сбор сайтов → получение событий → применение): если сбор сайтов не удался, а сервер отдал сохранённые события, программа говорит «Свежий сбор не выполнен; сохранённые события с сервера получены», а не «Обновлено»; предупреждение остаётся на экране «Суды и мониторинг» до следующего удачного обновления. Пока личный сервер не подключён, главная кнопка экрана — «Подключить сервер» (откроется «Синхронизация»); «Обновить с сайтов судов» и «Получить события» без сервера не показываются, «Карточки всех дел» и «Поиск по сайтам судов» работают и без него. «Скопировать диагностику» (под «Подробнее») собирает номер сборки, время, итог каждого шага, код ответа и длительность — без адресов, кодов и названий дел — для сообщения о сбое. Прошедшее заседание, по которому на сайте нет результата, программа отмечает «Дата прошла», а не «Проведено» — оно остаётся в «После заседания», пока вы не укажете итог; «Проведено» ставится, когда результат есть на сайте или вписан вами. Перечень дел со ссылками уходит коллектору сам после сохранения дела и при открытии программы. Если отправка не удалась, на экране «Суды и мониторинг» — предупреждение «Список дел коллектору не отправлен» с причиной и кнопкой «Отправить список дел»; кроме того, отправка повторится сама при следующем открытии программы.</li>
 <li>Заседание по своему делу программа вносит сама (с отметкой источника); дату решения и мотивированного акта (с версии 512 — и мотивированного определения апелляции и кассации, когда в деле есть дата самого определения) записывает в дело и пересчитывает сроки — каждый срок подтверждаете вы. Заседание, которое вы удалили, снова не появится, если суд лишь уточнил зал; назначил другое время — появится новое. Пустые реквизиты дела (суд, судья, участники) заполняются из карточки дела на сайте. Если в «Судах и мониторинге» снята отметка «Применять данные суда автоматически», в дело ничего не пишется — ни заседания, ни реквизиты; карточку дела можно прочитать кнопкой «Данные с сайта суда» в деле. «Отменить применение» в листе события удаляет только заседание, созданное по данным суда; ваше заседание, которое программа лишь дополнила (зал, судья), остаётся — снимается связь с событием.</li>
 <li id="help-col-state"><b>Какие дела не подтягиваются.</b> Программа сама раз в три часа спрашивает у коллектора, когда он работал и всё ли обошёл. Последний сбор был давно (больше 14 часов) или список не пройден — программа, пока открыта, запускает сбор сама; длинный список обходится частями, каждая часть сразу сохраняется. Если сбора нет больше суток или сайт суда не отдаёт дело дольше суток, об этом скажут «Сегодня» и «Суды и мониторинг»: там «Какие дела не читаются» с причиной и «Без ссылки на сайт суда» — дела, которые коллектору нечем открыть. Список «дольше суток» и сбор частями — с коллектора 3.43. У сервера, созданного раньше, расписание обновит повторный запуск мастера «Свой сервер в Яндекс Облаке».</li>
-<li id="help-hear-move"><b>Перенос или второе заседание?</b> Вы внесли заседание вручную, а на сайте суда стоит другая дата — программа запишет заседание с сайта и спросит на «Сегодня»: «Перенесено на …» (останется одно, ваши заметки сохранятся) или «Это два заседания». Пока ответа нет, в календаре обе даты. Заседание, которое раньше уже было на сайте суда, переносится само. Другой час того же дня программа поправит сразу и покажет в «Судах».</li>
+<li id="help-hear-move"><b>Перенос или второе заседание?</b> Вы внесли заседание вручную, а на сайте суда стоит другая дата — программа запишет заседание с сайта и спросит на «Сегодня»: «Перенесено на …» (останется одно, ваши заметки сохранятся) или «Это два заседания». Пока ответа нет, в календаре обе даты. Заседание, которое раньше уже было на сайте суда, переносится само. Другой час того же дня программа поправит сразу и покажет в «Судах». С версии 520: если суд перенёс заседание на другой день, а часа или зала на сайте нет, прежние час и зал не остаются — впишите их, когда узнаете.</li>
 <li>Суд перенёс или отменил заседание: у будущего заседания на сайте стоит «Отложено», «Отменено» или «Снято с рассмотрения», либо (с коллектора 3.37) прежняя дата пропала с сайта — запись в календаре не остаётся рядом с новой датой. Есть новая дата — заседание переносится на неё; новой даты нет — статус «Отменено», в «Результате» — причина («дата снята с сайта суда» или слова суда), в журнале дела — запись. Дата вернулась на сайт — отмена снимается сама; «Отменить применение» в листе события возвращает прежний статус. Сегодняшнее заседание с итогом «Отложено» — не отмена: оно уже прошло. Два дела с одинаковым номером в разных судах (коллектор 3.37) больше не смешиваются.</li>
 <li>«Заседание с сайта суда не внесено в список» в карточке дела (блок «Данные суда») появляется, когда суд сообщил о заседании, которого в списке нет. Заседание того же дня, у которого время отличается не больше чем на 3 часа (или время не указано), считается тем же — предупреждения нет. «Внести» добавляет заседание; «Не вносить» убирает предупреждение насовсем — событие остаётся в «Судах и мониторинге» с отметкой «Не применены», и внести его можно оттуда.</li>
 <li>Если сбор «частично»: программа называет причину по каждой ссылке — сайт не ответил (повторится сам), страница не распознана (проверьте ссылку), на странице другое дело (ссылка ведёт не туда — исправьте в деле). С коллектора 3.20 дело на странице узнаётся не только по номеру своей инстанции, но и по УИД и по номерам других инстанций: если в поле «№ в суде» по ошибке стоит номер апелляции, страница первой инстанции всё равно читается, а «Данные с сайта суда» исправляют номер (номер первой инстанции, совпадающий с номером апелляции или кассации, заменяется номером со страницы сам; иное расхождение — кнопкой «Заменить на данные сайта»).</li>
@@ -34944,7 +35015,7 @@ ${typeof helpFig === 'function' ? helpFig('tgbot') : ''}
 <p id="help-calweek"><b>Неделя по часам</b> (с версии 413). На компьютере и планшете — семь колонок и часы слева, обычно с 9 до 18; если запись раньше или позже, часы добавляются сами. Заседание занимает час или длительность, указанную в его форме, встреча — свою длительность. Вверху строка «весь день»: сроки, задачи и записи, у которых время не указано. Красная черта — сколько сейчас времени, красный «!» — накладка. Нажмите на пустой час — откроется «Создать» с этой датой и часом; нажатие на число дня — новая запись без часа. Если в одно время больше трёх записей, остальные открывает кнопка «ещё …». На телефоне под числом дня стоит, сколько в этот день заседаний, остальные записи — точками (с версии 442).</p>
 <p>На телефоне — полоса из семи дней: точки показывают, что в этот день есть. Нажмите день — ниже его записи по порядку, а между ними строки «Свободно до …»: нажатие на такую строку создаёт запись на это время. Свободное время считается с 9 до 18 по заседаниям, встречам и событиям других календарей; дорогу до суда программа здесь не учитывает.</p>
 ${typeof helpFig === 'function' ? helpFig('calweek') : ''}
-<p id="help-calext"><b>Другие календари</b> (с версии 411). Личный, семейный или рабочий календарь можно видеть рядом с делами — в «Месяце», «Неделе» и «Списке» (в «Списке» — на месяц вперёд). Кнопка «Другие календари» под сеткой «Месяца» или «Настройки» → «Другие календари» → «С этого телефона» (приложение для Android: разрешите доступ и выберите календарь) или «По ссылке Google или iCloud» (закрытая ссылка, нужен личный сервер). Можно добавить до восьми календарей; у каждого своя галочка и цвет, в строке дня — полоса из двух линий. Повторяющиеся события показываются; длинное событие — во все свои дни, до 800 дней (с версии 475).</p>
+<p id="help-calext"><b>Другие календари</b> (с версии 411). Личный, семейный или рабочий календарь можно видеть рядом с делами — в «Месяце», «Неделе» и «Списке» (в «Списке» — на месяц вперёд). Кнопка «Другие календари» под сеткой «Месяца» или «Настройки» → «Другие календари» → «С этого телефона» (приложение для Android: разрешите доступ и выберите календарь) или «По ссылке Google или iCloud» (закрытая ссылка, нужен личный сервер). Можно добавить до восьми календарей; у каждого своя галочка и цвет, в строке дня — полоса из двух линий. Повторяющиеся события показываются; длинное событие — во все свои дни, до 800 дней (с версии 475). Если календарь по ссылке ответил пустым из-за сбоя, прежние события остаются на экране (с версии 520).</p>
 <p>Это только просмотр: нажатие открывает время, место и название календаря, изменить событие можно там, где оно создано. В дела, в ленту, в «Google Календарь», на сервер и на другие ваши устройства чужие события не записываются — календари добавляются на каждом устройстве отдельно. События, которые создала сама программа, второй раз не появляются. Календарь телефона перечитывается раз в час, ссылка — раз в шесть часов, когда вы открываете «Календарь»; сразу — «Обновить сейчас». Видны события от полутора месяцев назад до десяти месяцев вперёд. «События из календаря» — другое: они переносят заседания и встречи в «Быстрые записи».</p>
 <p id="help-calclash"><b>Накладка по времени</b> (с версии 411). Если события одного дня пересекаются, у числа в «Месяце» стоит красный «!», а у самих записей — метка «Накладка: …» с тем, что мешает. Для заседаний и встреч действуют те же правила, что в форме: в одном суде — 30 минут между заседаниями, в разных — время на дорогу; пара, отмеченная на «Сегодня» «Не ошибка», не отмечается. С чужим событием сравнивается само время (заседание считается за час). Это пометка, сохранять запись она не мешает; задачи и события на весь день в расчёт не берутся.</p>
 <h3>Где настройки календаря и что выбрать</h3>
@@ -34985,7 +35056,7 @@ ${typeof helpFig === 'function' ? helpFig('calweek') : ''}
 <p>Если разобранное событие в календаре перенесли, отменили, удалили или изменили его название или место, на «Сегодня» появится строка «В календаре перенесено …» («изменено …») с тем, что было и что стало, — программа сама заседание не меняет: проверьте и нажмите «Разобрано». У неразобранной записи новые дата, время, название и место подставляются сами. Сменили ссылку на календарь — программа не сочтёт события прежнего календаря удалёнными. Если событие читается из двух календарей (ссылка на компьютере и календарь телефона), календарь, который ещё показывает прежние время, название или место после того, как другой сообщил новые, считается «ещё не обновившимся» — строки не чередуются; событие, которого нет в одном календаре, но есть в другом, отмечается строкой «Нет в одном из календарей» (не «удалено») — проверьте, где верно; «Удалено из календаря» — когда его не показывает ни один из них. Если один из календарей заменили или отключили, итог пересчитывается при ближайшем чтении оставшегося: не показывает и он — «удалено»; показывает — строка о расхождении снимается. Календарь, который ещё показывает событие отменённым (или не отменённым) после того, как другой сообщил обратное, тоже считается «ещё не обновившимся», но его новые название и место при этом замечаются.</p>` },
 
   { id: 'files', title: 'Копии, печать, выгрузка', html: `
-<p>Настройки → «Копии базы»: копия в файл (зашифрована паролем не короче 12 знаков — удобно взять три-четыре слова подряд; прежние копии открываются своим паролем), загрузка из файла с предпросмотром, копии на сервере. Делайте копию перед крупными изменениями. Копия с 16.10.2026 несёт контрольные суммы — число записей по разделам и содержимое каждого файла документа; «Проверить файл» пересчитывает их и предупреждает, если файл повреждён или неполон. Там же — проверка структуры копии (в памяти, база устройства не меняется): сколько записей восстановится, нет ли записей, привязанных к делу, которого в копии нет, и у скольких версий документов файл есть в самой копии. Копию с несошедшимися суммами программа не объединяет и не даёт вернуть к ней базу; если повреждены только файлы документов — можно «Объединить без повреждённых файлов», файлы на устройстве останутся прежними. Объединение добавляет и обновляет записи: более новые записи из копии заменяют здешние. Если в копии есть то, что программа не примет целиком (файл документа больше 50 МБ, текст длиннее 2 млн знаков, список длиннее 10 000 элементов), «Проверить файл» перечисляет это до записи: «Объединить с базой» запишет остальное без них, а чтобы отказаться — закройте лист, ничего не нажимая. Обмен с сервером, папкой или другим устройством такой пакет не принимает и называет причину — данные на устройстве не меняются. Отметки времени «из будущего» в копии (с устройства, у которого спешили часы) исправляются до записи, программа говорит, сколько их было. В списке разделов копии — ещё «Быстрые записи» и «Отметки удаления» (сколько записей в копии помечено удалёнными).</p>
+<p>Настройки → «Копии базы»: копия в файл (зашифрована паролем не короче 12 знаков — удобно взять три-четыре слова подряд; прежние копии открываются своим паролем), загрузка из файла с предпросмотром, копии на сервере. Делайте копию перед крупными изменениями. Копия с 16.10.2026 несёт контрольные суммы — число записей по разделам и содержимое каждого файла документа; «Проверить файл» пересчитывает их и предупреждает, если файл повреждён или неполон. Там же — проверка структуры копии (в памяти, база устройства не меняется): сколько записей восстановится, нет ли записей, привязанных к делу, которого в копии нет, и у скольких версий документов файл есть в самой копии. Копию с несошедшимися суммами программа не объединяет и не даёт вернуть к ней базу; если повреждены только файлы документов — можно «Объединить без повреждённых файлов», файлы на устройстве останутся прежними. Объединение добавляет и обновляет записи: более новые записи из копии заменяют здешние. Если в копии есть то, что программа не примет целиком (файл документа больше 50 МБ, текст длиннее 2 млн знаков, список длиннее 10 000 элементов), «Проверить файл» перечисляет это до записи: «Объединить с базой» запишет остальное без них, а чтобы отказаться — закройте лист, ничего не нажимая. Обмен с сервером, папкой или другим устройством такой пакет не принимает и называет причину — данные на устройстве не меняются. Отметки времени «из будущего» в копии (с устройства, у которого спешили часы) исправляются до записи, программа говорит, сколько их было. В списке разделов копии — ещё «Быстрые записи» и «Отметки удаления» (сколько записей в копии помечено удалёнными). В копии был адрес вашего сервера — после «Объединить с базой» программа подключит его и сама включит обмен (с версии 518). Не включила — в сообщении сказано почему: «Синхронизация» → «Включить обмен».</p>
 <h3>Проверка копии и возврат базы</h3>
 <p><b>Учебное восстановление.</b> Настройки → «Копии базы» → «Открыть учебную базу»: откроется отдельная пустая учебная база (в браузере — в новой вкладке) с полосой «Учебная база» вверху. Нажмите «Восстановить из файла», выберите файл копии, введите пароль копии, «Проверить файл» → «Объединить с базой» — и посмотрите дела, заседания, сроки так, как они восстановились. Рабочая база в учебной не открыта и не меняется; личный сервер, коллектор, Telegram, DaData, Checko, ИИ, уведомления и календарь устройства в учебной отключены — восстановленная копия никуда не уходит. Закончив, нажмите «Выйти и удалить учебную базу»: учебная база удаляется, программа возвращается к вашей. Закрыли вкладку без кнопки — учебная база удалится сама при следующем входе в неё или через 15 минут, когда откроете программу.</p>
 <p><b>Вернуть базу к снимку.</b> «Синхронизация» → «Снимки на сервере» (откроется лист «Снимки базы на сервере») → «Вернуть…» у нужного снимка (или «Копии базы» → проверить файл → «Вернуть базу к копии…»). Программа сравнит снимок с базой на устройстве и покажет три группы: удалённое после снимка — вернётся; изменённое после снимка — вернётся к значениям снимка; созданное после снимка — по желанию уйдёт в корзину (по умолчанию не отмечено). Снимите отметки с того, что возвращать не нужно, и нажмите «Вернуть выбранное». Возврат записывается как новые правки и при обмене уходит на остальные устройства; перед возвратом получите изменения с сервера, чтобы учесть правки других устройств. Не меняются настройки, файлы документов, события судов и история изменений дел. Возврат можно отменить: «Отменить возврат…» в тех же листах — записи получат версии, которые были до возврата. Отменить можно только последний возврат и только если прежние версии поместились в память устройства — программа скажет об этом сразу после возврата; иначе вернуть прежнее можно из копии базы. В режиме «Юрфирма» (с версии 486) в списке только записи, которые есть на этом устройстве и которые вы вправе менять: чужие и переданные дела из копии не возвращаются, их число названо вверху листа.</p>
@@ -35006,7 +35077,7 @@ ${typeof helpFig === 'function' ? helpFig('datastate') : ''}
 <p id="help-sync-ver"><b>«Данные записаны более новой версией программы».</b> На другом устройстве программа новее. Здесь ничего не изменено: закройте программу, откройте снова, чтобы она обновилась, и повторите обмен.</p>` },
   { id: 'licence', title: 'Лицензия и соглашение', html: `
 <p>Программа предоставляется по лицензионному соглашению (публичная оферта); соглашение принимается при первом запуске и при новой редакции (последняя — от 23.12.2026): лист показывает главное, «Полный текст соглашения» открывает его на сайте программы; в демонстрации тот же лист — «Лицензия» → «лицензионному соглашению». Пропуск проверяется на устройстве; на «Сегодня» — напоминание о продлении за 30, 7 и 1 день.</p>
-<p>Устройства пропуска: при вводе пропуска программа регистрирует это устройство на сервере лицензий автора (уходят только пропуск, отпечаток, название устройства и версия программы) и раз в сутки проверяет, действует ли пропуск. «Лицензия» → «Устройства» — список устройств с датами и «Отвязать»: место освобождается для нового устройства, а отвязанное с версии 442 само его больше не занимает. Прежняя программа на этом же устройстве считается тем же устройством. Для первого ввода пропуска на устройстве нужен интернет: пока сервер не подтвердил устройство, действуют ограничения «без лицензии». Дальше программа работает и без связи; ограничения включаются, когда закончился срок пропуска, пропуск отозван или устройство отвязано. Продлеваете — вводите новый пропуск заранее: прежний действует, пока сервер не примет новый.</p>
+<p>Устройства пропуска: при вводе пропуска программа регистрирует это устройство на сервере лицензий автора (уходят только пропуск, отпечаток, название устройства и версия программы) и раз в сутки проверяет, действует ли пропуск. «Лицензия» → «Устройства» — список устройств с датами и «Отвязать»: место освобождается для нового устройства, а отвязанное с версии 442 само его больше не занимает. Прежняя программа на этом же устройстве считается тем же устройством. Для первого ввода пропуска на устройстве нужен интернет: пока сервер не подтвердил устройство, действуют ограничения «без лицензии». Дальше программа работает и без связи; ограничения включаются, когда закончился срок пропуска, пропуск отозван или устройство отвязано. Продлеваете — вводите новый пропуск заранее: прежний действует, пока сервер не примет новый. Сервер лицензий ответил, что срок истёк, а по вашим часам он ещё идёт, — проверьте дату на устройстве (с версии 519).</p>
 <p>Без действующего пропуска — ограничение: до 5 новых записей в месяц в каждом разделе (дела, доверители, заседания, задачи, счета, обращения, письма); новый доверитель, добавленный в карточке дела, тоже считается. Данные сохраняются полностью. Тарифы и как получить пропуск — Настройки → «Лицензия» → «Как получить ключ».</p>
 <p>Ключ привязан к адресу вашей электронной почты: ФИО и номер в реестре не нужны. В «Лицензии» — строка «Почта» с адресом частично (например, i•••@mail.ru); выданные раньше ключи с ФИО действуют и показываются как прежде. Тарифы — как на странице покупки: месяц, год и «Организация» (5 ключей).</p>
 <p>Подписка продаётся на месяц или на год. Бессрочная лицензия больше не продаётся; уже выданные бессрочные пропуска действуют как прежде — в «Лицензии» у них написано «Бессрочная лицензия».</p>` },
@@ -35393,9 +35464,10 @@ const DRILL_OFF = ['crm_srv_url', 'crm_srv_secret', 'crm_sync_pass', 'crm_srvdb_
   'crm_dadata_token', 'crm_checko_key', 'crm_ya_token', 'crm_tg_token', 'crm_tg_chat', 'crm_ai_key', 'crm_ai_endpoint', 'crm_calimp_url', 'crm_calext_urls', 'crm_notif', 'crm_devcal_on', 'crm_fsync_pass', 'crm_srv_url_s2', 'crm_srv_secret_s2', 'crm_ics_feed', 'crm_docs_link', 'crm_docs_pass'];
 const DRILL_BEAT = 'crm_drill_beat', DRILL_STALE = 15 * 60000;
 const drillOn = () => !!(typeof NEXT_NS === 'object' && NEXT_NS && NEXT_NS.drill);
+const dbAside = () => drillOn() || !!(typeof NEXT_NS === 'object' && NEXT_NS && NEXT_NS.demo);
 function drillUrl(now) { return location.origin + location.pathname + '?drill=1&fresh=' + (now || Date.now()); }
 (function drillGuard() {
-  if (!drillOn() || typeof Storage === 'undefined' || typeof window !== 'object') return;
+  if (!dbAside() || typeof Storage === 'undefined' || typeof window !== 'object') return;
   const SP = Storage.prototype, real = window.localStorage, g = SP.getItem, s = SP.setItem;
   SP.getItem = function (k) { return this === real && DRILL_OFF.includes(k) ? null : g.call(this, k); };
   SP.setItem = function (k, v) { if (this === real && DRILL_OFF.includes(k)) return undefined; return s.call(this, k, v); };
@@ -35770,7 +35842,8 @@ function lockEl() {
   d.innerHTML = '<div class="lock-box"><div class="lock-title">Санегор</div><div class="lock-sub" id="lockSub"></div><div class="lock-dots" id="lockDots"></div><div class="lock-pad" id="lockPad"></div><div class="lock-err" id="lockErr" role="alert"></div>'
     + '<button type="button" class="text-button" id="lock-forgot" aria-expanded="false" onclick="lockForgotToggle()">Забыли PIN-код?</button><div class="lock-forgot-text" id="lockForgotText" hidden>'
     + '<p>PIN-код хранится только защищённым хэшем — восстановить или подсказать его программа не может.</p>'
-    + '<p>Если был включён обмен (свой сервер или файл в облаке) или есть резервная копия, данные не потеряны: на другом устройстве программа открывается своим PIN-кодом. '
+    + '<p>Если был включён обмен (свой сервер или файл в облаке) или есть резервная копия, вернётся то, что успело туда попасть. На другом устройстве программа открывается своим PIN-кодом.</p>'
+    + '<p id="lock-forgot-warn"><b>Сначала проверьте.</b> Записи, внесённые после последнего обмена или копии, есть только на этом устройстве — после удаления данных их не вернуть. Откройте программу на другом устройстве и посмотрите, есть ли там последние записи. Нет — подключите интернет и оставьте этот экран открытым на несколько минут: обмен, если он включён, идёт и при закрытом входе.</p><p id="lock-forgot-state" hidden></p><p>'
     + 'Чтобы снова работать на этом устройстве, удалите данные программы на нём: в браузере — данные сайта программы в настройках браузера; в приложении для Android — Настройки телефона → Приложения → «Санегор» (в версиях до 1.33 — «CRM Адвоката») → Хранилище → «Очистить данные»; в приложении для компьютера — закройте программу, нажмите Win+R, введите %LOCALAPPDATA%\\ru.crmadvokat.desktop и удалите в открывшейся папке папку EBWebView. '
     + 'Затем откройте программу, подключите обмен заново (нужен пароль шифрования) или загрузите копию и задайте новый PIN-код.</p>'
     + '<p>Без обмена и без копии данные, которые были только на этом устройстве, после удаления не вернуть.</p></div></div>';
@@ -35787,7 +35860,18 @@ function lockKeyGuard(e) {
 }
 if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') { window.addEventListener('keydown', lockKeyGuard, true); window.addEventListener('keyup', lockKeyGuard, true); }
 function lockDots() { const el = document.getElementById('lockDots'); if (el) el.innerHTML = Array.from({ length: LOCK.length }, (_, i) => `<span class="lock-dot${i < LOCK_UI.buf.length ? ' on' : ''}"></span>`).join(''); }
-function lockForgotToggle() { const t = document.getElementById('lockForgotText'), b = document.getElementById('lock-forgot'); if (!t) return; t.hidden = !t.hidden; if (b) b.setAttribute('aria-expanded', String(!t.hidden)); if (!t.hidden) { try { t.scrollIntoView({ block: 'end', behavior: 'smooth' }); } catch (e) { logErr('lock:forgot', e); } } }
+function lockForgotState() {
+  const el = document.getElementById('lock-forgot-state'); if (!el) return; let t = '';
+  try {
+    const srv = typeof nextAutoOn === 'function' && (nextAutoOn() || localStorage.getItem('crm_srvdb_on') === '1' || !!localStorage.getItem('crm_srv_url')), fs = typeof fsyncBound === 'function' && fsyncBound();
+    const first = srv && !(SRVDB.lastPull || localStorage.getItem('crm_next_push_at')) && !!localStorage.getItem('crm_last_write_stamp');
+    if (srv && (first || nextAnyLocalChanges())) t = 'Сейчас на этом устройстве есть записи, которые ещё не ушли на сервер' + (secPinOn() ? '. Код сервера закрыт PIN-кодом, поэтому без него они не уйдут.' : '.');
+    else if (!srv && fs && fsyncNeedsWrite()) t = 'Сейчас на этом устройстве есть записи, которых ещё нет в файле облака.';
+    else if (!srv && !fs) t = 'Обмен на этом устройстве не включён: вернуть можно только то, что есть в сохранённой копии.';
+  } catch (e) { logErr('lock:forgot-state', e); }
+  el.textContent = t; el.hidden = !t;
+}
+function lockForgotToggle() { const t = document.getElementById('lockForgotText'), b = document.getElementById('lock-forgot'); if (!t) return; t.hidden = !t.hidden; if (b) b.setAttribute('aria-expanded', String(!t.hidden)); if (!t.hidden) lockForgotState(); if (!t.hidden) { try { t.scrollIntoView({ block: 'end', behavior: 'smooth' }); } catch (e) { logErr('lock:forgot', e); } } }
 function lockErrShow(msg) { const el = document.getElementById('lockErr'); if (el) el.textContent = msg || ''; }
 function lockShow() {
   if (!LOCK.enabled) return false;
@@ -35796,11 +35880,51 @@ function lockShow() {
   document.getElementById('lockPad').innerHTML = keys.map(k => k === '' ? '<span></span>' : k === 'bio' ? `<button type="button" class="lock-key fn" id="lock-bio" aria-label="Вход по отпечатку" onclick="lockPress('bio')">${icon('shield-check')}</button>` : k === 'del' ? `<button type="button" class="lock-key fn" id="lock-del" aria-label="Стереть" onclick="lockPress('del')">${icon('arrow-left')}</button>` : `<button type="button" class="lock-key" id="lock-k${k}" onclick="lockPress('${k}')">${k}</button>`).join('');
   document.getElementById('lockSub').textContent = `Введите PIN-код (${LOCK.length} цифр)`; lockErrShow('');
   if (d.open) d.close(); d.showModal(); lockDots();
+  if (localStorage.getItem(LOCK_NEXT) && !LOCK_UI.wait) {
+    LOCK_UI.wait = true; document.getElementById('lockSub').textContent = 'Подождите, открываю сохранённые ключи…';
+    lockNextSettle().catch(e => logErr('lock:next', e)).then(() => { LOCK_UI.wait = false; if (LOCK_UI.locked) { document.getElementById('lockSub').textContent = `Введите PIN-код (${LOCK.length} цифр)`; lockDots(); } });
+  }
   if (LOCK.bio) setTimeout(() => { lockTryBio().catch(e => logErr('lock:bio', e)); }, 300);
   return true;
 }
 function lockOpenNow() { LOCK_UI.locked = false; LOCK_UI.buf = ''; const d = document.getElementById('lockScreen'); if (d && d.open) d.close(); lockArm(); }
+async function lockSecretsOpen(pin) {
+  try { if (typeof secretsUnlockPin === 'function' && await secretsUnlockPin(pin) && typeof syncStatusRender === 'function') syncStatusRender(); } catch (e) { logErr('lock:secrets', e); }
+  try { if (typeof srvMergeResume === 'function') srvMergeResume(); } catch (e) { logErr('merge:resume', e); }
+  try { if (typeof nextAutoOn === 'function' && UI.ready && nextAutoOn() && !NEXT_AUTO.loop) nextAutoStart(); } catch (e) { logErr('lock:auto', e); }
+  try { if (typeof calFeedTouch === 'function' && UI.ready) calFeedTouch(); } catch (e) { logErr('lock:cal', e); }
+}
+async function lockSecretsLater(pin) {
+  while (!_sec.ready) await new Promise(r => setTimeout(r, 200));
+  await lockSecretsOpen(pin);
+}
+const LOCK_NEXT = 'crm_lock_next';
+async function lockSecSalt() {
+  if (!_sec.ok) return null;
+  const disk = await kvGet('secrets'), inner = await secDiskInner(disk);
+  return inner ? inner.salt || '' : !disk || disk.pin === 0 ? 'none' : null;
+}
+const lockPinTurn = f => (typeof navigator === 'object' && navigator && navigator.locks ? navigator.locks.request('crm-pin', f) : f());
+function lockNextApply(n) {
+  localStorage.setItem('crm_lock_salt', n.salt); localStorage.setItem('crm_lock_hash', n.hash); localStorage.setItem('crm_lock_len', String(n.len)); localStorage.setItem('crm_lock_iter', String(n.iter)); localStorage.setItem('crm_lock_on', '1');
+  localStorage.removeItem(LOCK_NEXT);
+  if (typeof bumpSecrets === 'function') bumpSecrets(['crm_lock_on', 'crm_lock_hash', 'crm_lock_salt', 'crm_lock_len', 'crm_lock_iter']);
+}
+function lockNextSettle() { return lockPinTurn(lockNextRun); }
+async function lockNextRun() {
+  const n = lsJSON(LOCK_NEXT, null); if (!n || !n.salt || !n.hash) { localStorage.removeItem(LOCK_NEXT); return true; }
+  if (n.plain || LOCK.hash === n.hash) { lockNextApply(n); return true; }
+  if (LOCK.hash !== n.was) { localStorage.removeItem(LOCK_NEXT); return true; }
+  while (!_sec.ready) await new Promise(r => setTimeout(r, 200));
+  if (localStorage.getItem(LOCK_NEXT) === null) return true;
+  const box = await lockSecSalt();
+  if (box === null) return false;
+  if (box === n.box || box === 'none') localStorage.removeItem(LOCK_NEXT); else lockNextApply(n);
+  return true;
+}
+async function lockPinOk(pin) { if (localStorage.getItem(LOCK_NEXT)) { try { await lockNextSettle(); } catch (e) { logErr('lock:next', e); } } return lockVerify(pin); }
 async function lockPress(key) {
+  if (LOCK_UI.wait) return;
   lockErrShow('');
   if (key === 'del') { LOCK_UI.buf = LOCK_UI.buf.slice(0, -1); lockDots(); return; }
   if (key === 'bio') { await lockTryBio(); return; }
@@ -35810,11 +35934,11 @@ async function lockPress(key) {
   LOCK_UI.buf += key; lockDots();
   if (LOCK_UI.buf.length < LOCK.length) return;
   const pin = LOCK_UI.buf; LOCK_UI.buf = '';
-  if (await lockVerify(pin)) {
+  if (await lockPinOk(pin)) {
     localStorage.removeItem('crm_lock_fails'); localStorage.removeItem('crm_lock_blocked');
     if (typeof lockLogAdd === 'function') lockLogAdd(true, 'pin');
-    try { if (typeof secretsUnlockPin === 'function' && await secretsUnlockPin(pin) && typeof syncStatusRender === 'function') syncStatusRender(); } catch (e) { logErr('lock:secrets', e); }
-    try { if (typeof srvMergeResume === 'function') srvMergeResume(); } catch (e) { logErr('merge:resume', e); }
+    if (secPinOn() && !_sec.ready) { lockOpenNow(); lockSecretsLater(pin).catch(e => logErr('lock:secrets', e)); return; }
+    await lockSecretsOpen(pin);
     lockOpenNow(); return;
   }
   if (typeof lockLogAdd === 'function') lockLogAdd(false, 'pin');
@@ -35863,15 +35987,18 @@ if (typeof openSheet === 'function') {
   const lockOpenSheetBase = openSheet;
   openSheet = function () { const r = lockOpenSheetBase.apply(this, arguments); if (LOCK_UI.locked) { const d = document.getElementById('lockScreen'); if (d && d.open) { d.close(); d.showModal(); } } return r; };
 }
-async function lockSetPin(pin) {
+function lockSetPin(pin) { return lockPinTurn(() => lockSetPinRun(pin)); }
+async function lockSetPinRun(pin) {
   const salt = bufToB64(crypto.getRandomValues(new Uint8Array(16))), iterations = 310000, hash = await lockHashPin(pin, salt, iterations);
-  if (secPinOn() && !(await secretsPinToggle(true, pin))) throw new Error('секреты не перезаписаны под новым PIN-кодом — PIN не изменён, действует прежний');
-  localStorage.setItem('crm_lock_salt', salt); localStorage.setItem('crm_lock_hash', hash); localStorage.setItem('crm_lock_len', String(pin.length)); localStorage.setItem('crm_lock_iter', String(iterations)); localStorage.setItem('crm_lock_on', '1');
-  if (typeof bumpSecrets === 'function') bumpSecrets(['crm_lock_on', 'crm_lock_hash', 'crm_lock_salt', 'crm_lock_len', 'crm_lock_iter']);
+  const next = { salt, hash, len: pin.length, iter: iterations, was: LOCK.hash };
+  if (secPinOn()) { await _sec.chain; next.box = await lockSecSalt(); if (next.box === null) throw new Error('сохранённые ключи сейчас не читаются — PIN не изменён, действует прежний'); } else next.plain = 1;
+  localStorage.setItem(LOCK_NEXT, JSON.stringify(next));
+  if (secPinOn() && !(await secretsPinToggle(true, pin))) { localStorage.removeItem(LOCK_NEXT); throw new Error('секреты не перезаписаны под новым PIN-кодом — PIN не изменён, действует прежний'); }
+  lockNextApply(next);
 }
 async function lockDisable() {
   if (secPinOn() && !(await secretsPinToggle(false))) throw new Error('секреты не перезаписаны без PIN-кода — защита входа не отключена');
-  ['crm_lock_on', 'crm_lock_salt', 'crm_lock_hash', 'crm_lock_len', 'crm_lock_iter', 'crm_lock_bio', 'crm_lock_bio_id', 'crm_lock_fails', 'crm_lock_blocked'].forEach(k => localStorage.removeItem(k));
+  ['crm_lock_on', 'crm_lock_salt', 'crm_lock_hash', 'crm_lock_len', 'crm_lock_iter', 'crm_lock_bio', 'crm_lock_bio_id', 'crm_lock_fails', 'crm_lock_blocked', LOCK_NEXT].forEach(k => localStorage.removeItem(k));
   if (typeof bumpSecrets === 'function') bumpSecrets(['crm_lock_on', 'crm_lock_hash', 'crm_lock_salt', 'crm_lock_len', 'crm_lock_iter']);
   clearTimeout(LOCK_UI.autoT);
 }
@@ -35954,7 +36081,7 @@ function lockConfirmAsk(act) {
 async function lockPinTry(pin) {
   const blocked = lockBlockedUntil();
   if (blocked > Date.now()) return `Слишком много попыток. Повторите через ${Math.ceil((blocked - Date.now()) / 1000)} с`;
-  if (!(await lockVerify(pin))) { if (typeof lockLogAdd === 'function') lockLogAdd(false, 'pin'); return lockFailAdd(); }
+  if (!(await lockPinOk(pin))) { if (typeof lockLogAdd === 'function') lockLogAdd(false, 'pin'); return lockFailAdd(); }
   localStorage.removeItem('crm_lock_fails'); localStorage.removeItem('crm_lock_blocked'); return '';
 }
 async function lockConfirmGo(act) {
@@ -35962,7 +36089,7 @@ async function lockConfirmGo(act) {
   if (blocked > Date.now()) { fErr(`Слишком много попыток. Повторите через ${Math.ceil((blocked - Date.now()) / 1000)} с`); return; }
   const pin = fv('lockcur-input').trim();
   if (!pin) { fErr('Введите текущий PIN-код'); return; }
-  if (!(await lockVerify(pin))) { if (typeof lockLogAdd === 'function') lockLogAdd(false, 'pin'); fErr(lockFailAdd()); return; }
+  if (!(await lockPinOk(pin))) { if (typeof lockLogAdd === 'function') lockLogAdd(false, 'pin'); fErr(lockFailAdd()); return; }
   localStorage.removeItem('crm_lock_fails'); localStorage.removeItem('crm_lock_blocked');
   if (act === 'change') { openPinSetup(); return; }
   if (act === 'off') { await lockOffGo(); return; }
@@ -38746,7 +38873,7 @@ function feeqrPurpose(r, court, payer) {
   const tail = payer ? '. Плательщик: ' + payqrClean(payer) : '', head = payqrClean('Государственная пошлина' + (r && r.title ? ' — ' + String(r.title).toLowerCase() : '') + (court ? ', ' + court : ''));
   return payqrClean((head.length + tail.length > 210 ? head.slice(0, Math.max(24, 209 - tail.length)).trim() + '…' : head) + tail).slice(0, 210);
 }
-const FEE_ITEM_INST = { appeal: 'linkApp', cassation: 'linkCass', supreme: 'vs' };
+const FEE_ITEM_INST = { appeal: 'linkApp', ordCass: 'linkCass', cassation: 'linkCass', supreme: 'vs' };
 let FEEQR_SEQ = 0;
 async function openFeeQrSheet(lf, was) {
   const r = was ? was.r : typeof sfCurrent === 'function' ? sfCurrent() : null; if (!r || !(r.fee > 0)) { toast('Сначала рассчитайте госпошлину', true); return null; }
@@ -41278,7 +41405,7 @@ function orgConflictOk(ring, me, c, where) { return !!c && typeof c.set === 'str
 const ORG_LS_KEEP = new Set(['crm_ya_token', 'crm_ya_client', 'crm_srv_url', 'crm_srv_secret', 'crm_srv_url_s2', 'crm_srv_secret_s2', 'crm_srvdb_on', 'crm_srv_ver', 'crm_srv_remind', 'crm_srv_remind_full', 'crm_srv_remind_stamp', 'crm_dadata_token', 'crm_checko_key', 'crm_tg_token', 'crm_tg_chat', 'crm_tg_digest',
   'crm_sync_pass', 'crm_fsync_pass', 'crm_monitor_url', 'crm_monitor_token', 'crm_collector_url', 'crm_collector_secret', 'crm_mon_auto', 'crm_mon_watch', 'crm_ai_key', 'crm_ai_endpoint', 'crm_ai_model', 'crm_ai_zdr', 'crm_enc_v3',
   'crm_license', 'crm_lic_server', 'crm_lic_block', 'crm_lic_checked_at', 'crm_lic_ok', 'crm_lic_limit', 'crm_lic_detached', 'crm_eula', 'crm_clock_max', 'crm_scan_app',
-  'crm_lock_on', 'crm_lock_hash', 'crm_lock_salt', 'crm_lock_len', 'crm_lock_iter', 'crm_lock_bio', 'crm_lock_bio_id', 'crm_lock_fails', 'crm_lock_blocked', 'crm_lock_log', 'crm_sec_pin', 'crm_sec_pin_salt', 'crm_sec_pin_stale', 'crm_autolock_min', 'crm_secrets_upd', 'crm_secret_stamps',
+  'crm_lock_on', 'crm_lock_hash', 'crm_lock_salt', 'crm_lock_len', 'crm_lock_iter', 'crm_lock_bio', 'crm_lock_bio_id', 'crm_lock_fails', 'crm_lock_blocked', 'crm_lock_log', 'crm_lock_next', 'crm_sec_pin', 'crm_sec_pin_salt', 'crm_sec_pin_stale', 'crm_autolock_min', 'crm_secrets_upd', 'crm_secret_stamps',
   'crm_device_id', 'crm_device_name', 'crm_devreg', 'crm_lost_devices', 'crm_next_staff_me', 'crm_storage_persisted',
   'crm_theme', 'crm_theme_day', 'crm_theme_night', 'crm_theme_accent', 'crm_theme_boot', 'crm_court', 'crm_fontfam', 'crm_fontsize', 'crm_icons', 'crm_tz', 'crm_nav_dev', 'crm_next_nav', 'crm_next_navlook', 'crm_next_card_layout', 'crm_next_card_layout_own', 'crm_next_cal_list', 'crm_next_blocks', 'crm_next_cal_hide', 'crm_next_calext', 'crm_next_nav_w', 'crm_next_side_w', 'crm_next_side_full', 'crm_next_today_layout', 'crm_calview',
   'crm_settings_upd', 'crm_settings_stamps', 'crm_settings_seen', 'crm_last_write_stamp', 'crm_purged', 'crm_purged_late', 'crm_next_migrated', 'crm_mig_roles', 'crm_mig_kinds', 'crm_proc_mig_at', 'crm_refs_blank', 'crm_seen_ver', 'crm_first_done', 'crm_first_steps_hidden', 'crm_next_old_off',
@@ -43476,7 +43603,7 @@ const NEXT_BOOT = {
     window.NEXT_READY = await this.report();
     try { if (typeof widgetStart === 'function') widgetStart(); } catch (e) { logErr('widget:start', e); }
     try { if (typeof dayWatchStart === 'function') dayWatchStart(); } catch (e) { logErr('day:start', e); }
-    try { if (typeof devrStart === 'function' && !(typeof drillOn === 'function' && drillOn())) devrStart(); } catch (e) { logErr('devremind:start', e); }
+    try { if (typeof devrStart === 'function' && !(typeof dbAside === 'function' && dbAside())) devrStart(); } catch (e) { logErr('devremind:start', e); }
     try { if (typeof drillLeftoverClean === 'function') setTimeout(() => { drillLeftoverClean().catch(e => logErr('drill:leftover', e)); }, 6000); } catch (e) { logErr('drill:leftover', e); }
     try { if (typeof eulaGate === 'function') eulaGate(); } catch (e) { logErr('eula:gate', e); }
     try { if (typeof pairStart === 'function') pairStart(); } catch (e) { logErr('pair:start', e); }
@@ -43486,7 +43613,7 @@ const NEXT_BOOT = {
 };
 document.addEventListener('DOMContentLoaded', () => { NEXT_BOOT.start().then(() => { if (NEXT_BOOT.stopped) return; if (typeof drillOn === 'function' && drillOn()) return;
   try { if (typeof srvMergeResume === 'function') srvMergeResume(); } catch (e) { logErr('merge:resume', e); }
-  if (typeof orgBoot === 'function') orgBoot().catch(e => logErr('org:boot', e)); if (typeof nextAutoStart === 'function') setTimeout(() => { try { nextAutoStart(); } catch (e) { logErr('auto:start', e); } }, 2500);
+  if (typeof orgBoot === 'function') orgBoot().catch(e => logErr('org:boot', e)); if (typeof nextAutoStart === 'function') setTimeout(() => { try { if (typeof NEXT_AUTO !== 'object' || !NEXT_AUTO.loop) nextAutoStart(); } catch (e) { logErr('auto:start', e); } }, 2500);
   if (typeof monAutoStart === 'function') setTimeout(() => { try { monAutoStart(); } catch (e) { logErr('monitor:start', e); } }, 4000);
   if (typeof uidAutoStart === 'function') { try { uidAutoStart(); } catch (e) { logErr('uid:start', e); } }
   if (typeof docfStart === 'function') { try { docfStart(); } catch (e) { logErr('docf:start', e); } }
