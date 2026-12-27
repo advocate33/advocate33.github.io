@@ -10,6 +10,7 @@
 //  v173: события хранят crmNumber — точная привязка к делу CRM (коллектор v3.6)
 //  v179: запись базы быстрее — независимые операции с хранилищем идут одновременно (при небольшом таймауте функции 178
 //  не успевал: «сервер не ответил»); порядок, от которого зависит сохранность, прежний.
+//  v216: онлайн-запись — заявка не пропускается, перенос приёма, устаревший ответ; Почта — чужая история не приписывается
 //  v215: напоминания — повтор при сбое Telegram; список со старой базы не заменяет более новый
 //  v214: действие usage — сколько занято в хранилище (файлы документов, база и её копии, остальное), только суммы (O-452).
 //  v213: код сервера в адресе запроса (?secret=…) не принимается — только в заголовке или в теле (аудит 5, С1).
@@ -376,7 +377,7 @@ module.exports.handler = async function (event, context) {
     // v198: «готовность» учитывает файл настроек
     await cfgLoad();
     return reply({
-      ok: true, service: 'CRM Адвоката — личный сервер', module: 'lichny-server', ver: 215,
+      ok: true, service: 'CRM Адвоката — личный сервер', module: 'lichny-server', ver: 216,
       ready: readiness()
     });
   }
@@ -409,7 +410,7 @@ module.exports.handler = async function (event, context) {
     if (body.action === 'cfgput') return reply(await cfgPut(body));
     if (body.action === 'tgfind') return reply(await tgFind());
     if (body.action === 'tgtest') return reply(await tgTest());
-    if (body.action === 'ping')  return reply({ ok: true, ready: readiness(), ver: 215, org: true, aiNoLog: true, pochtaToken: true, cal: true, ask: true, askCats: true, casePage: true, casePageReg: true, casePageGen: true, casePageGuard: true, ical: true, cfg: true, cfgReset: true });
+    if (body.action === 'ping')  return reply({ ok: true, ready: readiness(), ver: 216, org: true, aiNoLog: true, pochtaToken: true, cal: true, ask: true, askCats: true, casePage: true, casePageReg: true, casePageGen: true, casePageGuard: true, ical: true, cfg: true, cfgReset: true });
     if (body.action === 'track') return reply(await trackBarcodes(body.barcodes || []));
     if (body.action === 'ics')   return reply(await publishIcs(body.ics));
     if (body.action === 'calcheck') return reply(await calCheck());
@@ -437,6 +438,7 @@ module.exports.handler = async function (event, context) {
     if (body.action === 'bookpub')  return reply(await bookPublish(body));   // v174
     if (body.action === 'bookget')  return reply(await bookGet(body));
     if (body.action === 'bookset')  return reply(await bookSet(body));
+    if (body.action === 'bookmove') return reply(await bookMove(body)); // v216
     if (body.action === 'askpub')   return reply(await askPublish(body));   // v190
     if (body.action === 'askget')   return reply(await askGet());
     if (body.action === 'askack')   return reply(await askAck(body));
@@ -542,6 +544,8 @@ async function trackOne(barcode) {
   const records = xml.split(/<\w*:?historyRecord>/).slice(1);
   const out = [];
   for (const r of records) {
+    // v216: в записи указан номер другого отправления — чужая история
+    const own = pick(r, 'Barcode').trim(); if (own && own.toUpperCase() !== barcode.toUpperCase()) continue;
     const date  = pick(r, 'OperDate');
     const oper  = pickAfter(r, 'OperType', 'Name') || pick(r, 'Name');
     const attr  = pickAfter(r, 'OperAttr', 'Name');
@@ -583,7 +587,8 @@ function restOper(h) {
 }
 function restItems(j, barcode) {
   const arr = Array.isArray(j) ? j : Array.isArray(j && j.items) ? j.items : Array.isArray(j && j.trackedItems) ? j.trackedItems : j ? [j] : [];
-  const it = arr.find(x => x && String(x.barcode || '').toUpperCase() === barcode.toUpperCase()) || arr[0] || {};
+  // v216: номер в ответе указан, но другой — это чужое отправление; без номера — единственное в ответе
+  const it = arr.find(x => x && String(x.barcode || '').toUpperCase() === barcode.toUpperCase()) || (arr.length === 1 && arr[0] && !arr[0].barcode ? arr[0] : null) || {};
   const out = [], seen = new Set();
   const add = h => {
     if (!h || typeof h !== 'object' || !h.date || !(h.humanStatus || h.humanOperationStatus || h.operationType != null)) return;
@@ -1725,6 +1730,25 @@ async function bookingsTx(fn) {
   }
   return { ok: false, error: 'busy', note: 'заявки на сервере сейчас меняются — повторите через несколько секунд' };
 }
+// v216: метка изменения — позже всех записанных: программа спрашивает «новее последней полученной», а заявка, записанная со второй попытки,
+// несла время первой и могла оказаться старше уже полученной
+const bookStamp = items => items.reduce((a, b) => Math.max(a, (Number(b && (b.updatedAt || b.createdAt)) || 0) + 1), Date.now());
+const BOOK_ANSWERED = 'на эту заявку уже ответили на другом устройстве', BOOK_BUSY = 'это время уже занято другой заявкой';
+// v216: перенос приёма (bookmove {id, expect, from, date, time}): доверитель видит новое время по коду заявки, прежнее освобождается. expect и from —
+// состояние и время, которые знает программа: перенос с другого устройства молча не затирается; повтор того же переноса — не ошибка
+async function bookMove(body) {
+  needStorage();
+  const day = String(body.date || ''), time = String(body.time || ''), to = day + ' ' + time;
+  if (!(/^\d{4}-\d{2}-\d{2}$/.test(day) && Number.isFinite(Date.parse(day + 'T00:00:00Z')) && /^([01]\d|2[0-3]):[0-5]\d$/.test(time))) return { ok: false, error: 'bad_time', note: 'непонятные дата или время приёма' };
+  return bookingsTx(st => {
+    const b = st.items.find(x => x.id === body.id); if (!b) return { ok: false, error: 'not_found' };
+    if (!['new', 'confirmed'].includes(b.status) || (body.expect !== undefined && b.status !== body.expect)) return { ok: false, error: 'changed', note: BOOK_ANSWERED, item: b };
+    const cur = b.date + ' ' + b.time; if (cur === to) return { ok: true, item: b };
+    if (body.from !== undefined && cur !== String(body.from)) return { ok: false, error: 'moved', note: 'на другом устройстве приём уже перенесён на ' + ruDate(b.date) + ' ' + b.time, item: b };
+    if (bookTaken(st.items.filter(x => x !== b), day, time)) return { ok: false, error: 'slot_taken', note: BOOK_BUSY, item: b };
+    b.date = day; b.time = time; b.updatedAt = bookStamp(st.items); return { save: true, reply: { ok: true, item: b } };
+  });
+}
 const bookTaken = (items, date, time) => items.some(b => b.date === date && b.time === time && b.status !== 'declined' && b.status !== 'cancelled');
 // CRM публикует окна: { publicId, settings:{title, address, phone, durationMin, note, topics:[]}, days:[{date, slots:[…]}] }
 async function bookPublish(body) {
@@ -1758,9 +1782,17 @@ async function bookGet(body) {
 async function bookSet(body) {
   needStorage();
   if (!['new', 'confirmed', 'declined', 'cancelled', 'done'].includes(body.status)) return { ok: false, error: 'bad_status' };
+  // v216: expect — состояние заявки, которое видел адвокат; прежняя программа его не присылает, но отказ и ей не вернуть подтверждением
   return bookingsTx(st => {
     const b = st.items.find(x => x.id === body.id); if (!b) return { ok: false, error: 'not_found' };
-    b.status = body.status; if (body.note !== undefined) b.lawyerNote = String(body.note).slice(0, 300); b.updatedAt = Date.now();
+    const live = x => x !== 'declined' && x !== 'cancelled';
+    if (b.status !== body.status && (body.expect !== undefined ? b.status !== body.expect : !live(b.status) && live(body.status))) return { ok: false, error: 'changed', note: BOOK_ANSWERED, item: b };
+    // повтор своего ответа — без записи; другой ответ с тем же решением чужую заметку не затирает
+    if (body.expect !== undefined && b.status === body.status && b.status !== body.expect) return !body.note || String(body.note).slice(0, 300) === (b.lawyerNote || '') ? { ok: true, item: b } : { ok: false, error: 'changed', note: BOOK_ANSWERED, item: b };
+    // at — время приёма, которое подтверждает адвокат
+    if (body.at !== undefined && body.status === 'confirmed' && b.date + ' ' + b.time !== String(body.at)) return { ok: false, error: 'moved', note: 'на другом устройстве приём уже перенесён на ' + ruDate(b.date) + ' ' + b.time, item: b };
+    if (live(body.status) && !live(b.status) && bookTaken(st.items.filter(x => x !== b), b.date, b.time)) return { ok: false, error: 'slot_taken', note: BOOK_BUSY, item: b };
+    b.status = body.status; if (body.note !== undefined) b.lawyerNote = String(body.note).slice(0, 300); b.updatedAt = bookStamp(st.items);
     return { save: true, reply: { ok: true, item: b } };
   });
 }
@@ -1803,7 +1835,7 @@ async function bookRequest(body, event) {
     const old = new Date(Date.now() + 3 * 3600e3 - 400 * 864e5).toISOString().slice(0, 10); st.items = st.items.filter(b => !(b && b.date && b.date < old));
     // v192: код заявки — 6 цифр и не повторяется на странице (по 4-значному коду можно было перебрать заявки, и коды совпадали)
     const used = new Set(st.items.filter(b => b && b.publicId === pid).map(b => String(b.code))); do { item.code = String(100000 + crypto.randomInt(900000)); } while (used.has(item.code));
-    st.items.push(item); return { save: true, reply: { ok: true, id, code: item.code, date, time, status: 'new' } };
+    item.updatedAt = bookStamp(st.items); st.items.push(item); return { save: true, reply: { ok: true, id, code: item.code, date, time, status: 'new' } };
   });
   if (res && res.ok) await bookNotify(pub, item).catch(e => console.log('book notify: ' + scrub(e && e.message || e)));
   return res;
