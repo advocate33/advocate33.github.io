@@ -24,6 +24,8 @@
 //
 //  Требуется Node.js 18+ (https://nodejs.org, версия LTS). Зависимостей нет.
 //
+//  v3.55: лицо в судебном материале («Лицо, в отношении которого поступил материал»), по итогам замера всех судов (O-487);
+//         реквизиты госпошлины — арбитражные суды, суды Москвы, мировые судьи Петербурга и Псковской области (O-498).
 //  v3.54: поиск по УИД, номеру и фамилии на сайтах нового образца; весь архив суда вместо ответа — не находка (O-487).
 //  v3.53: сайты судов нового образца — судья-докладчик, итог, осуждённый; «Информация скрыта» — не имя стороны (O-487).
 //  v3.52: «История состояний» портала судов Москвы снова читается; номер и дата жалобы в Мосгорсуде (O-487).
@@ -124,7 +126,7 @@ import dns from 'node:dns';
 import tls from 'node:tls';
 import crypto from 'node:crypto';
 
-const COLLECTOR_VER = '3.54';
+const COLLECTOR_VER = '3.55';
 // v3.27 (аудит сборки 188, R6): сетевые послабления (самоподписанные и просроченные сертификаты, устаревший TLS у многих *.sudrf.ru) —
 // ТОЛЬКО у запросов к сайтам судов ГАС «Правосудие» и только через отдельный транспорт (courtDispatcher). Процесс целиком их больше не
 // получает: личный сервер (с кодом), хранилище (с IAM-токеном), Telegram, API Assist, СУДиДЕЛО и загрузка обновлений проверяют сертификаты.
@@ -149,6 +151,15 @@ function courtDispatcher() {
     COURT_DISPATCHER = new Agent({ connect: { rejectUnauthorized: false, minVersion: 'TLSv1', ciphers: tls.DEFAULT_CIPHERS + ':@SECLEVEL=0' } });
   } catch (e) { COURT_DISPATCHER_ERR = (e && e.message) || String(e); console.log('транспорт для сайтов судов не создан: ' + COURT_DISPATCHER_ERR + ' — сертификаты судов проверяются строго'); }
   return COURT_DISPATCHER;
+}
+// v3.55: у участков *.msudrf.ru стоит сертификат, выданный на sudrf.ru. Решение пользователя 28.12.2026: принимать его только у этих сайтов и только
+// настоящий — цепочка доверия и срок проверяются, имя — sudrf.ru или сам участок. Читается одна страница «Госпошлина»; по http участок не читается
+const MS_FEE = '/modules.php?name=govduty', msHost = h => /^([a-z0-9-]+\.)+msudrf\.ru$/.test(h) && h !== 'www.msudrf.ru';
+function msCertOk(host, cert) { return tls.checkServerIdentity(host, cert) && tls.checkServerIdentity('sudrf.ru', cert) ? new Error('сертификат сайта участка выдан не для sudrf.ru') : undefined; }
+let MS_DISPATCHER = null;
+function msDispatcher() {
+  if (MS_DISPATCHER) return MS_DISPATCHER; const d = courtDispatcher(), Agent = d && d.constructor;
+  return typeof Agent === 'function' ? (MS_DISPATCHER = new Agent({ connect: { rejectUnauthorized: true, checkServerIdentity: msCertOk } })) : null;
 }
 try { dns.setDefaultResultOrder('ipv4first'); } catch (e) {} // Windows/IPv6 нередко ломает доступ к судам
 
@@ -258,6 +269,8 @@ const CARD_LABELS = {
   judge: /^(судья|председательствующий судья|судья, рассматривающий дело|судья-докладчик|судья докладчик|докладчик)\s*:?$/i, registered: /^(дата поступления|дата регистрации|дата поступления в суд|дата поступления дела в (?:апелляционную|кассационную) инстанцию)\s*:?$/i,
   category: /^(категория дела|категория)\s*:?$/i, subject: /^(предмет представления, ходатайства, жалобы|предмет ходатайства|предмет)\s*:?$/i, matKind: /^вид материала\s*:?$/i, result: /^(результат рассмотрения|результат)\s*:?$/i, decided: /^(дата рассмотрения|дело рассмотрено \(выдан приказ\)|дата решения)\s*:?$/i
 };
+// v3.55: роли судебного материала — только в таблице сторон с заголовком «Вид лица, участвующего в деле»
+const MAT_ROLE_RE = /^(лицо, в отношении которого|ф\.\s*и\.\s*о\.? лица$)/i;
 const ROLE_RE = /^(привлекаемое лицо|истец|ответчик|третье лицо|заявитель|заинтересованное лицо|должник|взыскатель|административный истец|административный ответчик|представитель|прокурор|потерпевший|подсудимый|обвиняемый)/i;
 // v3.20: ячейка рядом с ролью, которая именем быть не может — подписи соседних таблиц и заголовки
 const PARTY_NOT_NAME = /^(?:ст\.?|статья|ч\.)\s*\d|^(вышестоящий|нижестоящий)\s+суд|^судебн\S*\s+акт|^(суд|дата|номер|результат|инстанция|категория|статья|перечень)(?![а-яёa-z])|^№|#\d|^вид лица|^лицо$|^фамилия|^наименование/i;
@@ -312,26 +325,28 @@ function parseCaseCard(html) {
   rows.forEach((rc, ri) => {
     if (cmpRows.has(ri)) return;
     const hi = re => rc.findIndex(x => re.test(x));
-    if (hi(/^ИНН$/i) >= 0 || hi(/^ОГРН$/i) >= 0) { hdr = { len: rc.length, name: hi(/^(фамилия|наименование|лицо$)/i), inn: hi(/^ИНН$/i), kpp: hi(/^КПП$/i), ogrn: hi(/^ОГРН$/i), ogrnip: hi(/^ОГРНИП$/i) }; return; }
+    if (hi(/^ИНН$/i) >= 0 || hi(/^ОГРН$/i) >= 0) { hdr = { len: rc.length, vid: hi(/^вид лица, участв/i), name: hi(/^(фамилия|наименование|лицо$)/i), inn: hi(/^ИНН$/i), kpp: hi(/^КПП$/i), ogrn: hi(/^ОГРН$/i), ogrnip: hi(/^ОГРНИП$/i) }; return; }
     if (rc.length === 1) hdr = null;
     const h = hdr && rc.length === hdr.len ? hdr : null, at = j => (h && j >= 0 ? rc[j] : '');
     for (let i = 0; i < rc.length - 1; i++) {
-      const c = rc[i]; if (!ROLE_RE.test(c) || c.length >= 40) continue;
+      const c = rc[i], mat = !!h && h.vid === i && MAT_ROLE_RE.test(c); if (!mat && (!ROLE_RE.test(c) || c.length >= 40)) continue;
       const nm = decodeEntities((h && h.name > i ? rc[h.name] : '') || rc.slice(i + 1).find(x => x) || '');
-      if (nm && !ROLE_RE.test(nm) && nm.length < 120 && /[А-Яа-яA-Za-z]{2,}/.test(nm) && !PARTY_NOT_NAME.test(nm)) add(cap(c.replace(/\s*:$/, '')), nm, h ? partyReqOf(at(h.inn), at(h.kpp), at(h.ogrn), at(h.ogrnip)) : null);
+      if (nm && !ROLE_RE.test(nm) && nm.length < 120 && /[А-Яа-яA-Za-z]{2,}/.test(nm) && !PARTY_NOT_NAME.test(nm)) add(mat && /^ф/i.test(c) ? 'Лицо, в отношении которого поступил материал' : cap(c.replace(/\s*:$/, '')), nm, h ? partyReqOf(at(h.inn), at(h.kpp), at(h.ogrn), at(h.ogrnip)) : null);
       break;
     }
   });
   // v3.52: таблица «ЛИЦА» уголовного дела — столбца с ролью в ней нет. Подсудимый — только в первой инстанции (номер «1-…»), дальше роль
   // по странице не видна. На сайте нового образца роль стоит в столбце «Процессуальный статус лица, участвующего в деле»
+  // v3.55: на сайте нового образца привлекаемый по делу об АП записан общими словами — узнаётся по своей статье КоАП
+  const AP_LICO = /^(?:(?:иное )?физическое лицо|юридическое лицо|должностное лицо|индивидуальный предприниматель)$/i;
   let lic = null;
   rows.forEach((rc, ri) => {
     if (cmpRows.has(ri)) return;
     if (rc.length < 2) { lic = null; return; }
     const at = re => rc.findIndex(x => re.test(x)), nm = at(/^(фамилия \/ наименование|сторона по делу(?: ?\(.*\))?|фио)$/i), st = at(/^процессуальный статус лица/i), ar = at(/^(перечень (?:всех )?статей|список статей)/i);
-    if (nm >= 0 && (st >= 0 || (nm === 0 && ar >= 0))) { lic = { len: rc.length, nm, st }; return; }
+    if (nm >= 0 && (st >= 0 || (nm === 0 && ar >= 0))) { lic = { len: rc.length, nm, st, ar }; return; }
     if (!lic || rc.length !== lic.len) return;
-    const name = norm(decodeEntities(rc[lic.nm] || '')), role = lic.st >= 0 ? norm(rc[lic.st] || '') : /^0?1-/.test(card.number || '') ? 'Подсудимый' : 'Лицо, в отношении которого ведётся производство';
+    const stat = lic.st >= 0 ? norm(rc[lic.st] || '') : '', name = norm(decodeEntities(rc[lic.nm] || '')), role = lic.st >= 0 ? (AP_LICO.test(stat) && lic.ar >= 0 && norm(rc[lic.ar] || '') ? 'Привлекаемое лицо' : stat) : /^0?1-/.test(card.number || '') ? 'Подсудимый' : 'Лицо, в отношении которого ведётся производство';
     if (!name || name.length >= 160 || !/[А-Яа-яA-Za-z]{2,}/.test(name) || /скрыт|изъят/i.test(name) || PARTY_NOT_NAME.test(name) || (lic.st >= 0 && !ROLE_RE.test(role)) || card.parties.some(p => p.name === name)) return;
     add(cap(role), name);
   });
@@ -876,7 +891,12 @@ async function fetchPageSmart(url, timeoutMs, logf) {
   }
 }
 // v3.39: сервер суда перегружен: код 502–504 или страница с таким текстом и кодом 200 (короткая: в карточке дела этих слов не ищем)
-const courtBusy = p => { if (!p) return false; if ([502, 503, 504].includes(p.status)) return true; if (p.status >= 400 || String(p.text || '').length > 20000) return false;
+// v3.55: раздел дел отключён, а страница сайта целая: слова сайта есть, ни таблиц, ни ссылок на дела нет
+const DOWN_RE = /Информация\s+временно\s+недоступна/i;
+const DOWN_HEAD = /СУДЕБНОЕ\s+ДЕЛОПРОИЗВОДСТВО\s*Информация\s+временно\s+недоступна/i;
+const courtDown = p => !!p && p.status < 400 && DOWN_RE.test(String(p.text || '')) && (h => (x => DOWN_HEAD.test(x) || (DOWN_RE.test(x) && !/<table\b|name_op=case\b/i.test(h)))(stripTags(h).replace(/&nbsp;/g, ' ')))(visibleHtml(p.text));
+const DOWN_TXT = 'сайт суда временно не отдаёт сведения о делах — повторите позже';
+const courtBusy = p => { if (!p) return false; if ([502, 503, 504].includes(p.status) || courtDown(p)) return true; if (p.status >= 400 || String(p.text || '').length > 20000) return false;
   return /(?:ошибка|error|http)\s*:?\s*50[234](?!\d)|50[234]\s+(?:service|bad gateway|gateway)|временно (?:недоступ|не доступ)/i.test(stripTags(visibleHtml(p.text)).slice(0, 2000)); };
 // v3.4: один повтор после паузы при сетевом сбое (таймаут, обрыв) — сайты судов часто отвечают со второго раза; v3.39: и при 503
 async function fetchPageRetry(url, timeoutMs, logf, pauseMs) {
@@ -1001,7 +1021,9 @@ async function fetchPage(url, timeoutMs, bin) {
       let pu = null; try { pu = new URL(cur); } catch (e) { throw finalErr('некорректный адрес страницы'); }
       if (!/^https?:$/.test(pu.protocol) || netHostBad(pu.hostname)) throw finalErr('адрес не похож на сайт суда (' + pu.protocol + '//' + pu.hostname + ') — коллектор туда не обращается');
       // v3.27: послабления TLS — только у сайта суда *.sudrf.ru (проверяется адрес КАЖДОГО перехода; секретов в этих запросах нет)
-      const relaxed = tlsRelaxedFor(pu.hostname) ? courtDispatcher() : null;
+      // v3.55: участок msudrf.ru — только https и только страница «Госпошлина»
+      const ms = hostIn(pu.hostname, 'msudrf.ru'); if (ms && !(pu.protocol === 'https:' && msHost(pu.hostname) && pu.pathname + pu.search === MS_FEE)) throw finalErr('сайт участка: коллектор читает только страницу «Госпошлина»');
+      const relaxed = ms ? msDispatcher() : tlsRelaxedFor(pu.hostname) ? courtDispatcher() : null;
       const r = await fetch(cur, Object.assign({
         signal: ctrl.signal, redirect: 'manual',
         headers: {
@@ -1173,7 +1195,7 @@ async function collectRun(pack, cfg, logf, deadlineMs) {
       if (AA.mode === 'primary' && await tryAA('')) return;
       // v3.43: сайт уже не ответил в этом запуске — без повтора: одна мёртвая ссылка с повторами занимает больше полутора минут
       const r = quick ? await fetchPageSmart(l.url, cfg.timeoutMs, logf) : await fetchPageRetry(l.url, cfg.timeoutMs, logf, Math.max(2000, delay));
-      got = true; stats.pages++; let pm = null;
+      got = true; if (courtDown(r)) throw new Error(DOWN_TXT); stats.pages++; let pm = null;
       if (r.status >= 400 || pageBlocked(r.text)) {
         if (AA.mode !== 'primary' && await tryAA(`сайт суда не отдал страницу (HTTP ${r.status})`)) return;
         stats.blocked++; stats.why.set(seenKey(c, l), 'сайт суда не отдал страницу (HTTP ' + r.status + (pageBlocked(r.text) ? ', похоже на проверку браузера' : '') + ')'); logf(`⚠ ${c.number} (${l.stage}): сайт суда не отдал страницу (HTTP ${r.status}${pageBlocked(r.text) ? ', похоже на капчу/блокировку' : ''}) — проверьте вручную`);
@@ -2449,7 +2471,8 @@ async function collectOne(body) {
   if (kind === 'sudrf' && aaEnabled() && AA.mode === 'primary') { try { await viaAA(); } catch (e) { /* ниже — сайт суда */ } }
   if (!page) {
     let r = null; try { r = await fetchPageRetry(url, timeoutMs, () => {}, 3000); } catch (e) { if (!(kind === 'sudrf' && aaEnabled())) throw e; }
-    const bad = !r || r.status >= 400 || pageBlocked(r.text);
+    const down = courtDown(r); if (down && !(kind === 'sudrf' && aaEnabled())) return { ok: false, error: DOWN_TXT };
+    const bad = !r || down || r.status >= 400 || pageBlocked(r.text);
     // v3.17: при расхождении назван номер со страницы; страница без номера дела — «не распознана»
     // v3.20: дело узнаётся по номеру своей инстанции, по УИД и по любому номеру дела из программы
     const pm = bad ? null : pageMatchesCase(r.text, { courtNo }, { uid: uidIn, numbers });
@@ -2547,21 +2570,50 @@ async function courtInfo(body, context) {
   if (iam) { try { await s3put(key, JSON.stringify(res), iam); } catch (e) { /* кэш не записан — ответ всё равно отдаётся */ } }
   return Object.assign({}, res, { cached: false, ver: COLLECTOR_VER });
 }
-// v3.34 (O-276): реквизиты госпошлины со страницы «Государственная пошлина» суда общей юрисдикции. Суды Москвы, арбитражные и мировые судьи
-// такой страницы не имеют — причина в ответе, страница не запрашивается.
+// v3.34 (O-276): реквизиты госпошлины со страницы «Государственная пошлина» суда общей юрисдикции.
+// v3.55 (O-498): арбитражные суды — страница «Образец заполнения квитанции» (у пяти судов реквизиты лежат в другом месте, сверено 28.12.2026),
+// суды Москвы — «Реквизиты для оплаты государственной пошлины», мировые судьи — порталы Санкт-Петербурга и Псковской области. Прочее — причина в ответе.
+const CF_ARB = { spb: '/node/13333', irkutsk: '/gosposhlina/rekvizity', perm: '/materials/377540', tver: '/requisites_duty', fasszo: '/rekvizity' };
 const CF_KEY = h => 'collector/courtfee/' + crypto.createHash('sha256').update(h, 'utf8').digest('hex').slice(0, 32) + '.json';
 function courtFeePage(url) {
   let u = null; try { u = new URL(String(url || '').trim()); } catch (e) { return { err: 'некорректная ссылка' }; }
   if (!/^https?:$/.test(u.protocol) || netHostBad(u.hostname)) return { err: 'адрес не похож на сайт суда' };
   const h = u.hostname.toLowerCase().replace(/\.$/, ''), k = hostKind(u.href);
-  if (hostIn(h, 'msudrf.ru') || hostIn(h, 'mos-sud.ru')) return { err: 'реквизиты мирового судьи коллектор не читает — возьмите ОКТМО на сайте участка' };
+  if (hostIn(h, 'msudrf.ru')) return msHost(h) ? { page: 'https://' + h + MS_FEE } : { err: 'это общий сайт мировых судей, а не сайт участка' };
+  if (hostIn(h, 'mos-sud.ru')) return { err: 'портал мировых судей Москвы реквизиты коллектору не отдаёт — возьмите ОКТМО на сайте участка' };
   if (k === 'sudrf' && /^([a-z0-9-]+\.)+sudrf\.ru$/.test(h) && h !== 'www.sudrf.ru') return { page: 'https://' + h + '/modules.php?name=govduty' };
-  if (k === 'mos') return { err: 'реквизиты судов Москвы коллектор не читает — возьмите ОКТМО на сайте суда' };
-  if (k === 'kad') return { err: 'реквизиты арбитражных судов коллектор не читает — возьмите ОКТМО на сайте суда' };
-  return { err: 'сайт не распознан как сайт суда общей юрисдикции (sudrf.ru)' };
+  if (k === 'mos') {
+    const p = u.pathname.toLowerCase().split('/').filter(Boolean), own = p[0] === 'mgs' ? 'mgs' : p[0] === 'rs' && Object.prototype.hasOwnProperty.call(MOS_COURTS, p[1]) ? 'rs/' + p[1] : '';
+    return own ? { page: 'https://mos-gorsud.ru/' + own + '/services/gosudarstvennaya-poshlina' } : { err: 'по ссылке не видно, какой это суд Москвы' };
+  }
+  if (k === 'kad') {
+    const m = /^([a-z0-9-]+)\.arbitr\.ru$/.exec(h);
+    if (!m || /^(www|kad|my|ras|rad|recess|guard|m|api)$/.test(m[1])) return { err: 'это общий сайт арбитражных судов, а не сайт суда' };
+    return { page: 'https://' + h + (Object.prototype.hasOwnProperty.call(CF_ARB, m[1]) ? CF_ARB[m[1]] : '/process/duty/invoice') };
+  }
+  const no = h === 'mirsud.spb.ru' ? /^\/court-sites\/(\d{1,3})\/?$/.exec(u.pathname) : h === 'mirsud.pskov.ru' && /^\/courtsst\/?$/.test(u.pathname) ? /^(\d{1,3})$/.exec(u.searchParams.get('id') || '') : null;
+  if (no) return { page: h === 'mirsud.spb.ru' ? 'https://mirsud.spb.ru/court-sites/' + no[1] : 'http://mirsud.pskov.ru/courtsst/?id=' + no[1] };
+  return { err: 'сайт не распознан как сайт суда' };
+}
+// v3.55: КБК пошлины из строки, где их несколько и цифры разделены пробелами; первым — платёж при обращении в суд (…1050110)
+function cfKbk(t) { const l = (String(t || '').match(/1\s*8\s*2\s*1\s*0\s*8\s*0\s*[13](?:\s*\d){12}(?!\d)/g) || []).map(x => x.replace(/\s/g, '')); return l.find(x => /1050110$/.test(x)) || l[0] || ''; }
+// v3.55: на сайтах судов казначейский и единый счета бывают переставлены местами — различаются по началу номера
+const cfAcc = f => (/^40102/.test(f.acc) && /^03/.test(f.corr) ? Object.assign(f, { acc: f.corr, corr: f.acc }) : f);
+// v3.55: квитанция арбитражного суда: реквизиты — свойства тега <invoice>, код в okato — это ОКТМО
+function parseInvoiceFee(html) {
+  const tag = (/<invoice\s([^>]*)>/i.exec(String(html || '')) || [])[1]; if (!tag) return null;
+  const at = k => decodeEntities((new RegExp('(?:^|\\s)' + k + '\\s*=\\s*"([^"]*)"', 'i').exec(tag) || [])[1] || '').trim(), num = (k, n) => { const d = at(k).replace(/\s/g, ''); return new RegExp('^\\d{' + n + '}$').test(d) ? d : ''; };
+  return cfAcc({ payee: at('recipient').slice(0, 200), inn: num('inn', 10), kpp: num('kpp', 9), oktmo: ((/^(\d\d\s?\d{3}\s?\d{3}(?:\s?\d{3})?)(?!\d)/.exec(at('okato')) || [])[1] || '').replace(/\s/g, ''), kbk: cfKbk(at('kbk')), corr: num('treasury', 20), acc: num('account', 20), bank: at('bank').slice(0, 200), bik: num('bik', 9) });
+}
+// v3.55: реквизиты обычным текстом (Москва, порталы мировых судей, пять арбитражных судов). Разные ОКТМО на странице — не гадать, поле пустое
+function parseTextFee(html) {
+  const t = ciLines(html).join(' '), one = (re) => { const l = [...new Set([...t.matchAll(re)].map(m => m[1]))]; return l.length === 1 ? l[0] : ''; };
+  return { payee: '', bank: '', oktmo: one(/ОКТМО[^0-9]{0,60}?(\d{8}(?:\d{3})?)(?!\d)/gi), inn: one(/ИНН[^0-9]{0,30}?(\d{10})(?!\d)/gi), kpp: one(/КПП[^0-9]{0,30}?(\d{9})(?!\d)/gi), bik: one(/БИК[^0-9]{0,30}?(\d{9})(?!\d)/gi), kbk: cfKbk(t), acc: one(/(?<!\d)(03\d{18})(?!\d)/g), corr: one(/(?<!\d)(40102\d{15})(?!\d)/g) };
 }
 // подпись и значение стоят в соседних ячейках; значение проверяется по числу цифр — иначе поле пустое
-function parseCourtFee(html) {
+function parseCourtFee(html, page) {
+  // v3.55: вид страницы — по её адресу; суд sudrf.ru читается прежним разбором
+  if (page && !hostIn(hostOf(page), 'sudrf.ru') && !hostIn(hostOf(page), 'msudrf.ru')) return parseInvoiceFee(html) || parseTextFee(html);
   const lines = ciLines(html), at = lines.findIndex(x => /^реквизиты для уплаты госпошлины/i.test(x)), L = at < 0 ? [] : lines.slice(at + 1, at + 40);
   const val = re => { const i = L.findIndex(x => re.test(x)); if (i < 0) return ''; const same = L[i].replace(/^[^:]*:\s*/, '').trim(); return (same && L[i].includes(':') ? same : (L[i + 1] && !/:\s*$/.test(L[i + 1]) ? L[i + 1] : '')).trim().slice(0, 200); };
   const num = (re, lens) => { const d = val(re).replace(/\D/g, ''); return lens.includes(d.length) ? d : ''; };
@@ -2579,7 +2631,7 @@ async function courtFeeRead(page, iam, prev) {
   const bad = error => Object.assign({ ok: false, error, page, ver: COLLECTOR_VER }, prev ? { last: prev } : {});
   let r; try { r = await fetchPageRetry(page, Number(ENV.TIMEOUT_MS) || 25000, () => {}, 3000); } catch (e) { return bad('сайт суда не ответил: ' + errText(e)); }
   if (!r || r.status >= 400 || pageBlocked(r.text)) return bad(r && pageBlocked(r.text) ? 'сайт суда не пустил (похоже на капчу или блокировку)' : 'сайт суда не отдал страницу (HTTP ' + (r ? r.status : '—') + ')');
-  const p = parseCourtFee(r.text);
+  const p = parseCourtFee(r.text, page);
   if (!p.oktmo) return bad('на странице суда нет реквизитов госпошлины — получено ' + pageBrief(r));
   const at = new Date().toISOString(), changed = courtFeeDiff(prev, p), fee = Object.assign(p, { page, at });
   if (changed.length) fee.changed = { at, list: changed }; else if (prev && prev.changed) fee.changed = prev.changed;
