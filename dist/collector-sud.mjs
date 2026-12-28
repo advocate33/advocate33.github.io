@@ -24,6 +24,7 @@
 //
 //  Требуется Node.js 18+ (https://nodejs.org, версия LTS). Зависимостей нет.
 //
+//  v3.52: «История состояний» портала судов Москвы снова читается; номер и дата жалобы в Мосгорсуде (O-487).
 //  v3.51: дело первой инстанции по номеру — для дел, где УИД не записан (O-487).
 //  v3.50: апелляция по УИД на портале судов Москвы — Мосгорсуд и районные суды по жалобам на мировых судей (O-487).
 //  v3.49: код с картинки: действие captcha отдаёт картинку суда, поиск повторяется с кодом, который ввёл человек (O-486).
@@ -121,7 +122,7 @@ import dns from 'node:dns';
 import tls from 'node:tls';
 import crypto from 'node:crypto';
 
-const COLLECTOR_VER = '3.51';
+const COLLECTOR_VER = '3.52';
 // v3.27 (аудит сборки 188, R6): сетевые послабления (самоподписанные и просроченные сертификаты, устаревший TLS у многих *.sudrf.ru) —
 // ТОЛЬКО у запросов к сайтам судов ГАС «Правосудие» и только через отдельный транспорт (courtDispatcher). Процесс целиком их больше не
 // получает: личный сервер (с кодом), хранилище (с IAM-токеном), Telegram, API Assist, СУДиДЕЛО и загрузка обновлений проверяют сертификаты.
@@ -250,13 +251,13 @@ function cellsOf(html) {
 const ENT = { nbsp: ' ', quot: '"', amp: '&', lt: '<', gt: '>', laquo: '«', raquo: '»', rarr: '→', larr: '←', ndash: '–', mdash: '—', hellip: '…', apos: "'" };
 function decodeEntities(t) { return String(t || '').replace(/&(#x?[0-9a-f]+|[a-z]+);/gi, (m, e) => { if (e[0] === '#') { const code = e[1].toLowerCase() === 'x' ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10); return isFinite(code) && code >= 0 && code <= 0x10FFFF ? String.fromCodePoint(code) : m; } return ENT[e.toLowerCase()] !== undefined ? ENT[e.toLowerCase()] : m; }); }
 const CARD_LABELS = {
-  number: /^(номер дела( ?[~(\/].{0,20})?|№ дела|дело №|номер дела в суде|номер материала|номер заявления)\s*:?$/i, uid: /^(уникальный идентификатор дела|уид)\s*:?$/i, // v3.12: «Номер дела ~ материала» (ГАС «Правосудие»)
-  judge: /^(судья|председательствующий судья|судья, рассматривающий дело|судья-докладчик|судья докладчик)\s*:?$/i, registered: /^(дата поступления|дата регистрации|дата поступления в суд)\s*:?$/i,
+  number: /^(номер дела( ?[~(\/].{0,20})?|№ дела|дело №|номер дела в суде|номер материала|номер заявления|номер жалобы ?[~\/] ?дела)\s*:?$/i, uid: /^(уникальный идентификатор дела|уид)\s*:?$/i, // v3.12: «Номер дела ~ материала» (ГАС «Правосудие»)
+  judge: /^(судья|председательствующий судья|судья, рассматривающий дело|судья-докладчик|судья докладчик)\s*:?$/i, registered: /^(дата поступления|дата регистрации|дата поступления в суд|дата поступления дела в (?:апелляционную|кассационную) инстанцию)\s*:?$/i,
   category: /^(категория дела|категория)\s*:?$/i, subject: /^(предмет представления, ходатайства, жалобы|предмет ходатайства|предмет)\s*:?$/i, matKind: /^вид материала\s*:?$/i, result: /^(результат рассмотрения|результат)\s*:?$/i, decided: /^(дата рассмотрения|дата решения)\s*:?$/i
 };
 const ROLE_RE = /^(привлекаемое лицо|истец|ответчик|третье лицо|заявитель|заинтересованное лицо|должник|взыскатель|административный истец|административный ответчик|представитель|прокурор|потерпевший|подсудимый|обвиняемый)/i;
 // v3.20: ячейка рядом с ролью, которая именем быть не может — подписи соседних таблиц и заголовки
-const PARTY_NOT_NAME = /^(вышестоящий|нижестоящий)\s+суд|^судебн\S*\s+акт|^(суд|дата|номер|результат|инстанция|категория|статья|перечень)(?![а-яёa-z])|^№|#\d|^вид лица|^лицо$|^фамилия|^наименование/i;
+const PARTY_NOT_NAME = /^(?:ст\.?|статья|ч\.)\s*\d|^(вышестоящий|нижестоящий)\s+суд|^судебн\S*\s+акт|^(суд|дата|номер|результат|инстанция|категория|статья|перечень)(?![а-яёa-z])|^№|#\d|^вид лица|^лицо$|^фамилия|^наименование/i;
 function parseCaseCard(html) {
   const cells = cellsOf(html), card = { parties: [] };
   // v3.20: у дат — только ячейка с датой (заголовок таблицы жалоб «Дата поступления» стоит перед «Процессуальный статус заявителя»)
@@ -266,6 +267,7 @@ function parseCaseCard(html) {
   const COL_HEAD = /^(основание назначения|тип судебного|дата и время|документ-основание|вид документа|текст документа)/i;
   const pick = (re, needDate) => { for (let i = 0; i < cells.length - 1; i++) if (re.test(lab(cells[i]))) { if (COL_HEAD.test(cells[i + 1] || '')) continue; const v = cells[i + 1]; if (needDate && !RE_DATE.test(v)) continue; if (v && v.length < 300 && !Object.values(CARD_LABELS).some(r => r.test(v))) return v; } return ''; };
   for (const [k, re] of Object.entries(CARD_LABELS)) { const v = pick(re, k === 'registered' || k === 'decided'); if (v) card[k] = v; }
+  if (!card.judge) { const j = pick(/^передано в производство судье\s*:?$/i); if (j && !RE_DATE.test(j)) card.judge = j; }
   if (!card.uid) card.uid = parseUid(html);
   // v3.12: номер в любом виде — 2-1500/2026, 33а-123/2026, 8Г-12345/2026, 88-1/2026, А11-1234/2026, 02-2485/2026
   // v3.31: и «Ма-2187/2026», «М-6773/2026» (заявление, материал на портале Москвы)
@@ -313,6 +315,19 @@ function parseCaseCard(html) {
       break;
     }
   });
+  // v3.52: таблица «ЛИЦА» уголовного дела — столбца с ролью в ней нет. Подсудимый — только в первой инстанции (номер «1-…»), дальше роль
+  // по странице не видна. На сайте нового образца роль стоит в столбце «Процессуальный статус лица, участвующего в деле»
+  let lic = null;
+  rows.forEach((rc, ri) => {
+    if (cmpRows.has(ri)) return;
+    if (rc.length < 2) { lic = null; return; }
+    const at = re => rc.findIndex(x => re.test(x)), nm = at(/^(фамилия \/ наименование|сторона по делу(?: ?\(.*\))?)$/i), st = at(/^процессуальный статус лица/i), ar = at(/^(перечень статей|список статей)/i);
+    if (nm >= 0 && (st >= 0 || (nm === 0 && ar >= 0))) { lic = { len: rc.length, nm, st }; return; }
+    if (!lic || rc.length !== lic.len) return;
+    const name = norm(decodeEntities(rc[lic.nm] || '')), role = lic.st >= 0 ? norm(rc[lic.st] || '') : /^0?1-/.test(card.number || '') ? 'Подсудимый' : 'Лицо, в отношении которого ведётся производство';
+    if (!name || name.length >= 160 || !/[А-Яа-яA-Za-z]{2,}/.test(name) || /скрыт|изъят/i.test(name) || PARTY_NOT_NAME.test(name) || (lic.st >= 0 && !ROLE_RE.test(role)) || card.parties.some(p => p.name === name)) return;
+    add(cap(role), name);
+  });
   card.parties = card.parties.slice(0, 20);
   return card;
 }
@@ -353,6 +368,14 @@ function flowTableRows(html) {
     if (Math.max(low.lastIndexOf('<li', i), low.lastIndexOf('<a ', i)) > Math.max(low.lastIndexOf('</li', i), low.lastIndexOf('</a', i))) continue;
     const mTab = src.slice(i).match(/<table[\s\S]*?<\/table>/i); if (!mTab) continue;
     const rows = rowsOf(mTab[0]); if (rows.length) return isName(rows[0]) ? rows.slice(1) : rows;
+  }
+  // v3.52: портал судов Москвы — «Движение дела» только на вкладке меню, у таблицы свой заголовок; соседняя «История местонахождения» — не движение
+  for (const m of src.matchAll(/<h\d\b[^>]*>\s*История состояний\s*<\/h\d>\s*(<table\b[\s\S]*?<\/table>)/gi)) {
+    const rows = rowsOf(m[1]); if (rows.length && rows[0].some(x => /^дата/i.test(x)) && rows[0].some(x => /^состояние/i.test(x))) return rows;
+  }
+  // v3.52: сайт суда нового образца («Движение дела» — тоже только вкладка): таблица узнаётся по своим столбцам
+  for (const m of src.matchAll(/<table\b(?:(?!<table\b)[\s\S])*?<\/table>/gi)) {
+    const rows = rowsOf(m[0]); if (rows.length && rows[0].length > 2 && rows[0].some(x => /^наименование события$/i.test(x)) && rows[0].some(x => /^дата(?: события)?$/i.test(x))) return rows;
   }
   return [];
 }
@@ -1486,7 +1509,7 @@ const aktExt = b => { const h = b.subarray(0, 5).toString('latin1'); return b.le
 // какой акт просит программа: дата, вид и номер из его externalId, без отметок рассмотрения
 const aktWant = id => (String(id || '').replace(/\|[cnp]:[^|]*/g, '').match(/([^|]*\|-\|akt:.*)$/) || [])[1] || '';
 // карточка на сайте суда — в ключе события: у двух судов совпадают и номер дела, и дата, и вид акта
-const aktCard = url => { try { const u = new URL(url); return h8(u.hostname + '/' + (u.searchParams.get('case_id') || u.searchParams.get('case_uid') || u.pathname)).slice(0, 8); } catch (e) { return ''; } };
+const aktCard = url => { try { const u = new URL(url); return h8(u.hostname + '/' + (u.searchParams.get('case_id') || u.searchParams.get('case_uid') || u.searchParams.get('_uid') || u.searchParams.get('_id') || u.pathname)).slice(0, 8); } catch (e) { return ''; } };
 // события acttext. o.known — что уже было на этой ссылке ({ ключ: { h, f, b } }); нет — первое чтение. o.hand — чтение по кнопке: все акты;
 // o.want — акт, у которого нужен текст, o.wantH — его отпечаток. Прежний акт узнаётся по содержанию, а не по месту на странице: суд добавил акт того же
 // дня или в карточке появилась дата — ключ прежнего не меняется. Акт, пропавший со страницы, из памяти не уходит. Ответ: { events, known, errors }
