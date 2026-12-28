@@ -24,6 +24,7 @@
 //
 //  Требуется Node.js 18+ (https://nodejs.org, версия LTS). Зависимостей нет.
 //
+//  v3.53: сайты судов нового образца — судья-докладчик, итог, осуждённый; «Информация скрыта» — не имя стороны (O-487).
 //  v3.52: «История состояний» портала судов Москвы снова читается; номер и дата жалобы в Мосгорсуде (O-487).
 //  v3.51: дело первой инстанции по номеру — для дел, где УИД не записан (O-487).
 //  v3.50: апелляция по УИД на портале судов Москвы — Мосгорсуд и районные суды по жалобам на мировых судей (O-487).
@@ -122,7 +123,7 @@ import dns from 'node:dns';
 import tls from 'node:tls';
 import crypto from 'node:crypto';
 
-const COLLECTOR_VER = '3.52';
+const COLLECTOR_VER = '3.53';
 // v3.27 (аудит сборки 188, R6): сетевые послабления (самоподписанные и просроченные сертификаты, устаревший TLS у многих *.sudrf.ru) —
 // ТОЛЬКО у запросов к сайтам судов ГАС «Правосудие» и только через отдельный транспорт (courtDispatcher). Процесс целиком их больше не
 // получает: личный сервер (с кодом), хранилище (с IAM-токеном), Telegram, API Assist, СУДиДЕЛО и загрузка обновлений проверяют сертификаты.
@@ -214,7 +215,8 @@ function rowsOf(html) { // все <tr> страницы → массив мас�
     const cells = [];
     const tdRe = /<t[dh][^>]*>([\s\S]*?)<\/t[dh]>/gi;
     let c;
-    while ((c = tdRe.exec(m[1]))) cells.push(stripTags(c[1]));
+    // v3.53: приставка вида производства на сайте нового образца — «[Гр.] Судебное заседание», «[Гр.] Отложено»
+    while ((c = tdRe.exec(m[1]))) cells.push(stripTags(c[1]).replace(/^\s*\[[А-ЯЁ][а-яё]{1,5}\.\]\s*/, ''));
     if (cells.some(x => x)) rows.push(cells);
   }
   return rows;
@@ -252,8 +254,8 @@ const ENT = { nbsp: ' ', quot: '"', amp: '&', lt: '<', gt: '>', laquo: '«', raq
 function decodeEntities(t) { return String(t || '').replace(/&(#x?[0-9a-f]+|[a-z]+);/gi, (m, e) => { if (e[0] === '#') { const code = e[1].toLowerCase() === 'x' ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10); return isFinite(code) && code >= 0 && code <= 0x10FFFF ? String.fromCodePoint(code) : m; } return ENT[e.toLowerCase()] !== undefined ? ENT[e.toLowerCase()] : m; }); }
 const CARD_LABELS = {
   number: /^(номер дела( ?[~(\/].{0,20})?|№ дела|дело №|номер дела в суде|номер материала|номер заявления|номер жалобы ?[~\/] ?дела)\s*:?$/i, uid: /^(уникальный идентификатор дела|уид)\s*:?$/i, // v3.12: «Номер дела ~ материала» (ГАС «Правосудие»)
-  judge: /^(судья|председательствующий судья|судья, рассматривающий дело|судья-докладчик|судья докладчик)\s*:?$/i, registered: /^(дата поступления|дата регистрации|дата поступления в суд|дата поступления дела в (?:апелляционную|кассационную) инстанцию)\s*:?$/i,
-  category: /^(категория дела|категория)\s*:?$/i, subject: /^(предмет представления, ходатайства, жалобы|предмет ходатайства|предмет)\s*:?$/i, matKind: /^вид материала\s*:?$/i, result: /^(результат рассмотрения|результат)\s*:?$/i, decided: /^(дата рассмотрения|дата решения)\s*:?$/i
+  judge: /^(судья|председательствующий судья|судья, рассматривающий дело|судья-докладчик|судья докладчик|докладчик)\s*:?$/i, registered: /^(дата поступления|дата регистрации|дата поступления в суд|дата поступления дела в (?:апелляционную|кассационную) инстанцию)\s*:?$/i,
+  category: /^(категория дела|категория)\s*:?$/i, subject: /^(предмет представления, ходатайства, жалобы|предмет ходатайства|предмет)\s*:?$/i, matKind: /^вид материала\s*:?$/i, result: /^(результат рассмотрения|результат)\s*:?$/i, decided: /^(дата рассмотрения|дело рассмотрено \(выдан приказ\)|дата решения)\s*:?$/i
 };
 const ROLE_RE = /^(привлекаемое лицо|истец|ответчик|третье лицо|заявитель|заинтересованное лицо|должник|взыскатель|административный истец|административный ответчик|представитель|прокурор|потерпевший|подсудимый|обвиняемый)/i;
 // v3.20: ячейка рядом с ролью, которая именем быть не может — подписи соседних таблиц и заголовки
@@ -264,10 +266,12 @@ function parseCaseCard(html) {
   // v3.31: подпись с латинскими буквами вместо русских («Cудья» на портале Москвы); подпись столбца — не значение
   const LAT = { A: 'А', a: 'а', B: 'В', C: 'С', c: 'с', E: 'Е', e: 'е', H: 'Н', K: 'К', k: 'к', M: 'М', O: 'О', o: 'о', P: 'Р', p: 'р', T: 'Т', X: 'Х', x: 'х', y: 'у' };
   const lab = t => /[а-яё]/i.test(t) ? t.replace(/[AaBCcEeHKkMOoPpTXxy]/g, ch => LAT[ch]) : t;
-  const COL_HEAD = /^(основание назначения|тип судебного|дата и время|документ-основание|вид документа|текст документа)/i;
+  const COL_HEAD = /^(дата события|время события|дата размещения|уточнение формулировки|основание назначения|тип судебного|дата и время|документ-основание|вид документа|текст документа)/i;
   const pick = (re, needDate) => { for (let i = 0; i < cells.length - 1; i++) if (re.test(lab(cells[i]))) { if (COL_HEAD.test(cells[i + 1] || '')) continue; const v = cells[i + 1]; if (needDate && !RE_DATE.test(v)) continue; if (v && v.length < 300 && !Object.values(CARD_LABELS).some(r => r.test(v))) return v; } return ''; };
   for (const [k, re] of Object.entries(CARD_LABELS)) { const v = pick(re, k === 'registered' || k === 'decided'); if (v) card[k] = v; }
   if (!card.judge) { const j = pick(/^передано в производство судье\s*:?$/i); if (j && !RE_DATE.test(j)) card.judge = j; }
+  // v3.53: итог дела на сайте нового образца; рядом с ним там всегда подпись «Докладчик» или «Районный суд»
+  if (!card.result && cells.some(x => /^(докладчик|районный суд)$/i.test(x))) { const r = pick(/^(результат рассмотрения дела|решение)\s*:?$/i); if (r && !RE_DATE.test(r) && !/^уточнение формулировки/i.test(r)) card.result = r; }
   if (!card.uid) card.uid = parseUid(html);
   // v3.12: номер в любом виде — 2-1500/2026, 33а-123/2026, 8Г-12345/2026, 88-1/2026, А11-1234/2026, 02-2485/2026
   // v3.31: и «Ма-2187/2026», «М-6773/2026» (заявление, материал на портале Москвы)
@@ -288,6 +292,8 @@ function parseCaseCard(html) {
   // v3.38: с реквизитами; запись того же имени без ИНН дополняется, одноимённое лицо с другим ИНН — отдельной записью
   const add = (role, name, req) => {
     name = norm(name); if (!name) return; req = req || {};
+    // v3.53: суд скрыл сведения — имени на странице нет
+    if (/^(?:информация|данные|сведения|персональные данные)\s+(?:скрыт|изъят)/i.test(name)) return;
     // v3.50: слова программы для дел КоАП
     if (/^привлекаемое лицо/i.test(role)) role = 'Лицо, в отношении которого ведётся производство';
     const same = card.parties.filter(p => p.name === name);
@@ -321,7 +327,7 @@ function parseCaseCard(html) {
   rows.forEach((rc, ri) => {
     if (cmpRows.has(ri)) return;
     if (rc.length < 2) { lic = null; return; }
-    const at = re => rc.findIndex(x => re.test(x)), nm = at(/^(фамилия \/ наименование|сторона по делу(?: ?\(.*\))?)$/i), st = at(/^процессуальный статус лица/i), ar = at(/^(перечень статей|список статей)/i);
+    const at = re => rc.findIndex(x => re.test(x)), nm = at(/^(фамилия \/ наименование|сторона по делу(?: ?\(.*\))?|фио)$/i), st = at(/^процессуальный статус лица/i), ar = at(/^(перечень (?:всех )?статей|список статей)/i);
     if (nm >= 0 && (st >= 0 || (nm === 0 && ar >= 0))) { lic = { len: rc.length, nm, st }; return; }
     if (!lic || rc.length !== lic.len) return;
     const name = norm(decodeEntities(rc[lic.nm] || '')), role = lic.st >= 0 ? norm(rc[lic.st] || '') : /^0?1-/.test(card.number || '') ? 'Подсудимый' : 'Лицо, в отношении которого ведётся производство';
@@ -600,9 +606,15 @@ function mosHearingCols(cells) {
   const col = { date: f(/^дата и время/), room: f(/^зал/), stage: f(/^стадия/), result: f(/^результат/), kind: f(/^тип судебного/) };
   return col.date >= 0 && col.room >= 0 && (col.stage >= 0 || col.result >= 0) ? col : null;
 }
+// v3.53: столбцы таблицы движения ГАС «Правосудие» по строке заголовков — на обоих видах сайта
+function gasFlowCols(cells) {
+  const f = re => cells.findIndex(x => re.test(String(x || '').trim()));
+  const col = { len: cells.length, name: f(/^наименование события$/i), date: f(/^дата(?: события)?$/i), time: f(/^время/i), room: f(/^(место проведения|зал)/i), result: f(/^результат/i) };
+  return cells.length > 2 && col.name >= 0 && col.date >= 0 ? col : null;
+}
 function parseCasePage(html) {
   const out = { hearings: [], acts: [], judge: '' };
-  let mos = null;
+  let mos = null, gas = null;
   const rows = rowsOf(html), cards = complaintRows(rows).cards;
   for (const [ri, cells] of rows.entries()) {
     // v3.39: строки карточки жалобы — не заседания и не акты этого суда
@@ -621,16 +633,20 @@ function parseCasePage(html) {
       }
       mos = null;
     }
-    if (!out.judge && /^судья/i.test(cells[0] || '') && cells[1]) out.judge = cells[1];
-    const dm = joined.match(RE_DATE);
+    if (!out.judge && /^судья/i.test(cells[0] || '') && !/первой инстанции|нижестоящ/i.test(cells[0]) && cells[1]) out.judge = cells[1];
+    // v3.53: столбцы таблицы движения — до первой строки другой ширины или без даты в своём столбце
+    const gh = gasFlowCols(cells); if (gh) { gas = gh; continue; }
+    if (gas && (cells.length !== gas.len || !RE_DATE.test(cells[gas.date] || ''))) gas = null;
+    const dm = gas ? cells[gas.date].match(RE_DATE) : joined.match(RE_DATE);
     if (!dm) continue;
     const date = dm[1];
-    const label = (cells[0] || '').slice(0, 120);
-    const tm = joined.match(RE_TIME);
+    const label = (gas ? norm(cells[gas.name] || '') : cells[0] || '').slice(0, 120);
+    const tm = gas ? (cells[gas.time] || '').match(RE_TIME) : joined.match(RE_TIME);
+    if (/^(дата рассмотрения|начало течения|срок рассмотрения)/i.test(label)) continue;
     if (isHearingLabel(label)) { // v3.8: «Решение вопроса о принятии иска…» и подобное — не заседание
       const iDate = cells.findIndex(x => RE_DATE.test(x));
       let room = '', result = '';
-      for (const cell of cells.slice(iDate + 1)) {
+      for (const cell of gas ? [cells[gas.room] || ''] : cells.slice(iDate + 1)) {
         const t = cell.trim();
         if (!t) continue;
         if (!room && /^\d{1,4}$/.test(t)) { room = t; continue; }
@@ -639,7 +655,9 @@ function parseCasePage(html) {
         if (RE_TIME.test(t) && t.length <= 6) continue;       // отдельная ячейка времени
         if (!result && /[А-Яа-яA-Za-z]{3}/.test(t)) { result = t.slice(0, 160); }
       }
-      out.hearings.push({ date, time: tm ? tm[0] : '', room, label, result });
+      if (gas) { if (!room) room = norm(cells[gas.room] || '').slice(0, 60); result = norm(cells[gas.result] || '').slice(0, 160); }
+      const time = tm ? tm[0] : '';
+      if (!gas || !out.hearings.some(h => h.date === date && h.time === time && h.label === label && h.room === room && h.result === result)) out.hearings.push({ date, time, room, label, result });
     } else if (RE_ACT_KIND.test(joined) && RE_ACT_PUB.test(joined)) {
       out.acts.push({ date, label: label || 'Судебный акт' });
     }
@@ -1453,11 +1471,11 @@ function aktText(html) {
 }
 // блоки вкладки «Судебные акты»: [{ label, html }]; конец блока — конец вложенного документа (если он в блоке начат: </body> самой страницы — не он), иначе — парный </div>
 function aktBlocks(html) {
-  const h = String(html || ''), at = [...h.matchAll(/<div\b[^>]*\bid\s*=\s*["']?cont_doc(\d+)["']?[^>]*>/gi)], out = [];
+  const h = String(html || ''), at = [...h.matchAll(/<div\b[^>]*\bid\s*=\s*["']?(?:cont_doc|tab_content_Document)(\d+)["']?[^>]*>/gi)], out = [];
   at.forEach((m, i) => {
     const from = m.index + m[0].length, seg = h.slice(from, i + 1 < at.length ? at[i + 1].index : h.length), b = /<body\b/i.test(seg.slice(0, Math.max(0, seg.search(/<\/body\s*>/i)))) ? seg.search(/<\/body\s*>/i) : -1; let end = b;
     if (b < 0) { let dep = 1, x; const re = /<(\/?)div\b[^>]*>/gi; while (dep && (x = re.exec(seg))) { dep += x[1] ? -1 : 1; if (!dep) end = x.index; } }
-    const li = h.match(new RegExp('<li\\b[^>]*\\bid\\s*=\\s*["\']?tab_doc' + m[1] + '["\']?[^>]*>([\\s\\S]*?)</li>', 'i')), lab = li ? (stripTags(li[1]).match(/\(([^)]{3,60})\)/) || [])[1] || '' : '';
+    const li = h.match(new RegExp('<li\\b[^>]*\\bid\\s*=\\s*["\']?(?:tab_doc|tab_id_Document)' + m[1] + '["\']?[^>]*>([\\s\\S]*?)</li>', 'i')), lab = li ? (stripTags(li[1]).match(/\(([^)]{3,60})\)/) || [])[1] || '' : '';
     out.push({ label: lab, html: end < 0 ? '' : seg.slice(0, end) });
   });
   return out;
