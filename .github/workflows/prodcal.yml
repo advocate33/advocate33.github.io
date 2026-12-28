@@ -1,0 +1,69 @@
+# Производственный календарь программы: dist/calendar.json обновляется сам (разрешение пользователя 28.12.2026, O-496).
+# Каждый понедельник в 05:17 по Москве и по кнопке (Actions → prodcal → Run workflow): прошлый, текущий и следующий год из двух источников;
+# год публикуется, только если источники совпали и сходится ст. 112 ТК РФ. Меняется один файл — dist/calendar.json. Ключей и секретов нет.
+# Источник сборщика — закрытый репозиторий исходников, папка prodcal; здесь копия (.github/prodcal), на адреса программы она не попадает.
+name: prodcal
+on:
+  schedule:
+    - cron: '17 2 * * 1'
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: prodcal
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      changed: ${{ steps.build.outputs.changed }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Проверки сборщика
+        run: node .github/prodcal/test_prodcal.mjs
+      - name: Сборка и сверка
+        id: build
+        run: node .github/prodcal/build_prodcal.mjs "$RUNNER_TEMP/prodcal"
+      - name: Файл и отчёт
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: prodcal
+          path: ${{ runner.temp }}/prodcal
+          if-no-files-found: ignore
+      - name: Итог сверки
+        if: steps.build.outputs.mismatch == 'true' || steps.build.outputs.unavailable == 'true'
+        run: echo "::warning::Не все годы сверены — см. отчёт в Artifacts; задачу заводит сверка в репозитории исходников"
+  publish:
+    needs: build
+    if: needs.build.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/download-artifact@v4
+        with:
+          name: prodcal
+          path: ${{ runner.temp }}/prodcal
+      - name: Публикация
+        id: publish
+        run: bash .github/prodcal/publish.sh "$RUNNER_TEMP/prodcal/calendar.json" "$GITHUB_WORKSPACE"
+      - name: Зеркало my.sanegor.ru
+        # отправка из задания другие задания не запускает — зеркало включается отдельно
+        if: steps.publish.outputs.published == 'yes'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run yandex-mirror.yml --repo "$GITHUB_REPOSITORY" --ref main
