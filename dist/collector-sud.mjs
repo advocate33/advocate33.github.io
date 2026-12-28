@@ -24,6 +24,8 @@
 //
 //  Требуется Node.js 18+ (https://nodejs.org, версия LTS). Зависимостей нет.
 //
+//  v3.56: участник, чьё имя начинается словом роли («Прокурор … района»), имя до 400 знаков,
+//         длинная подпись роли, лицо в материале на портале судов Москвы — по замеру всех судов страны (O-487).
 //  v3.55: лицо в судебном материале («Лицо, в отношении которого поступил материал»), по итогам замера всех судов (O-487);
 //         реквизиты госпошлины — арбитражные суды, суды Москвы, мировые судьи Петербурга и Псковской области (O-498).
 //  v3.54: поиск по УИД, номеру и фамилии на сайтах нового образца; весь архив суда вместо ответа — не находка (O-487).
@@ -126,7 +128,7 @@ import dns from 'node:dns';
 import tls from 'node:tls';
 import crypto from 'node:crypto';
 
-const COLLECTOR_VER = '3.55';
+const COLLECTOR_VER = '3.56';
 // v3.27 (аудит сборки 188, R6): сетевые послабления (самоподписанные и просроченные сертификаты, устаревший TLS у многих *.sudrf.ru) —
 // ТОЛЬКО у запросов к сайтам судов ГАС «Правосудие» и только через отдельный транспорт (courtDispatcher). Процесс целиком их больше не
 // получает: личный сервер (с кодом), хранилище (с IAM-токеном), Telegram, API Assist, СУДиДЕЛО и загрузка обновлений проверяют сертификаты.
@@ -274,6 +276,9 @@ const MAT_ROLE_RE = /^(лицо, в отношении которого|ф\.\s*�
 const ROLE_RE = /^(привлекаемое лицо|истец|ответчик|третье лицо|заявитель|заинтересованное лицо|должник|взыскатель|административный истец|административный ответчик|представитель|прокурор|потерпевший|подсудимый|обвиняемый)/i;
 // v3.20: ячейка рядом с ролью, которая именем быть не может — подписи соседних таблиц и заголовки
 const PARTY_NOT_NAME = /^(?:ст\.?|статья|ч\.)\s*\d|^(вышестоящий|нижестоящий)\s+суд|^судебн\S*\s+акт|^(суд|дата|номер|результат|инстанция|категория|статья|перечень)(?![а-яёa-z])|^№|#\d|^вид лица|^лицо$|^фамилия|^наименование/i;
+// v3.56: «Прокурор Примерного района», «Представительство…» — имя участника; одно слово роли именем не бывает
+const MOS_MAT_RE = /^(?:лицо|осужд[её]нный \(оправданный, обвиняемый\))$/i;
+const roleOnly = t => ROLE_RE.test(t) && !/^(?:прокурор\S*|представительств\S*)\s+\S/i.test(t);
 function parseCaseCard(html) {
   const cells = cellsOf(html), card = { parties: [] };
   // v3.20: у дат — только ячейка с датой (заголовок таблицы жалоб «Дата поступления» стоит перед «Процессуальный статус заявителя»)
@@ -316,9 +321,9 @@ function parseCaseCard(html) {
   };
   for (const c of cells) { const m = c.match(/^(истец|ответчик|третье лицо|заявитель|заинтересованное лицо|должник|взыскатель|административн\S+ истец|административн\S+ ответчик|потерпевший|подсудимый|обвиняемый)\s*:\s*(.{3,120})$/i); if (m) add(cap(m[1]), m[2]); }
   // v3.31: Москва — строка карточки «<div class="left">Подсудимый</div><div class="right">Фамилия И.О.<br>(Ст. …)</div>»
-  for (const m of String(html || '').matchAll(/<div class="left">\s*([^<]{3,40}?)\s*<\/div>\s*<div class="right">([\s\S]{0,400}?)<\/div>/gi)) { const role = norm(decodeEntities(m[1])); if (!ROLE_RE.test(role) || role.length >= 40) continue; const nm = norm(decodeEntities(String(m[2]).split(/<br\s*\/?>|<p\b/i)[0].replace(/<[^>]+>/g, ' '))); if (nm && !ROLE_RE.test(nm) && /[А-Яа-яA-Za-z]{2,}/.test(nm) && nm.length < 160 && !PARTY_NOT_NAME.test(nm)) add(cap(role), nm); }
+  for (const m of String(html || '').matchAll(/<div class="left">\s*([^<]{3,40}?)\s*<\/div>\s*<div class="right">([\s\S]{0,1500}?)<\/div>/gi)) { const role = norm(decodeEntities(m[1])); const mat = MOS_MAT_RE.test(role); if (!mat && (!ROLE_RE.test(role) || role.length >= 40)) continue; const nm = norm(decodeEntities(String(m[2]).split(/<br\s*\/?>|<p\b/i)[0].replace(/<[^>]+>/g, ' '))); if (nm && !roleOnly(nm) && /[А-Яа-яA-Za-z]{2,}/.test(nm) && nm.length < 400 && !PARTY_NOT_NAME.test(nm)) add(mat ? 'Лицо, в отношении которого поступил материал' : cap(role), nm); }
   // v3.31: Москва — «Стороны»: роль жирным абзацем, имя следом до <br>
-  for (const m of String(html || '').matchAll(/<p[^>]*>\s*([^<]{3,40}?)\s*<\/p>\s*([^<]{2,160})/gi)) { const role = norm(decodeEntities(m[1])), nm = norm(decodeEntities(m[2])); if (ROLE_RE.test(role) && !ROLE_RE.test(nm) && /[А-Яа-яA-Za-z]{2,}/.test(nm) && !PARTY_NOT_NAME.test(nm)) add(cap(role), nm); }
+  for (const m of String(html || '').matchAll(/<p[^>]*>\s*([^<]{3,40}?)\s*<\/p>\s*([^<]{2,400})/gi)) { const role = norm(decodeEntities(m[1])), nm = norm(decodeEntities(m[2])); if (ROLE_RE.test(role) && !roleOnly(nm) && /[А-Яа-яA-Za-z]{2,}/.test(nm) && !PARTY_NOT_NAME.test(nm)) add(cap(role), nm); }
   const rows = rowsOf(html), cmpRows = complaintRows(rows).idx;
   // v3.38: строка-заголовок с «ИНН» или «ОГРН» задаёт столбцы реквизитов для строк той же ширины до строки-раздела (одна ячейка)
   let hdr = null;
@@ -329,9 +334,9 @@ function parseCaseCard(html) {
     if (rc.length === 1) hdr = null;
     const h = hdr && rc.length === hdr.len ? hdr : null, at = j => (h && j >= 0 ? rc[j] : '');
     for (let i = 0; i < rc.length - 1; i++) {
-      const c = rc[i], mat = !!h && h.vid === i && MAT_ROLE_RE.test(c); if (!mat && (!ROLE_RE.test(c) || c.length >= 40)) continue;
+      const c = rc[i], mat = !!h && h.vid === i && MAT_ROLE_RE.test(c); const vid = !!h && h.vid === i; if (!mat && (!ROLE_RE.test(c) || c.length >= (vid ? 160 : 40))) continue;
       const nm = decodeEntities((h && h.name > i ? rc[h.name] : '') || rc.slice(i + 1).find(x => x) || '');
-      if (nm && !ROLE_RE.test(nm) && nm.length < 120 && /[А-Яа-яA-Za-z]{2,}/.test(nm) && !PARTY_NOT_NAME.test(nm)) add(mat && /^ф/i.test(c) ? 'Лицо, в отношении которого поступил материал' : cap(c.replace(/\s*:$/, '')), nm, h ? partyReqOf(at(h.inn), at(h.kpp), at(h.ogrn), at(h.ogrnip)) : null);
+      const own = !!h && h.name > i && !!rc[h.name]; if (nm && (!roleOnly(nm) || (own && /^представител[ья]\s+\S+\s+\S/i.test(nm))) && nm.length < (own ? 400 : 120) && /[А-Яа-яA-Za-z]{2,}/.test(nm) && !PARTY_NOT_NAME.test(nm)) add(mat && /^ф/i.test(c) ? 'Лицо, в отношении которого поступил материал' : cap((vid && !mat && c.length >= 40 ? c.split(',')[0] : c).replace(/\s*:$/, '')), nm, h ? partyReqOf(at(h.inn), at(h.kpp), at(h.ogrn), at(h.ogrnip)) : null);
       break;
     }
   });
@@ -347,7 +352,7 @@ function parseCaseCard(html) {
     if (nm >= 0 && (st >= 0 || (nm === 0 && ar >= 0))) { lic = { len: rc.length, nm, st, ar }; return; }
     if (!lic || rc.length !== lic.len) return;
     const stat = lic.st >= 0 ? norm(rc[lic.st] || '') : '', name = norm(decodeEntities(rc[lic.nm] || '')), role = lic.st >= 0 ? (AP_LICO.test(stat) && lic.ar >= 0 && norm(rc[lic.ar] || '') ? 'Привлекаемое лицо' : stat) : /^0?1-/.test(card.number || '') ? 'Подсудимый' : 'Лицо, в отношении которого ведётся производство';
-    if (!name || name.length >= 160 || !/[А-Яа-яA-Za-z]{2,}/.test(name) || /скрыт|изъят/i.test(name) || PARTY_NOT_NAME.test(name) || (lic.st >= 0 && !ROLE_RE.test(role)) || card.parties.some(p => p.name === name)) return;
+    if (!name || name.length >= 400 || !/[А-Яа-яA-Za-z]{2,}/.test(name) || /скрыт|изъят/i.test(name) || PARTY_NOT_NAME.test(name) || (lic.st >= 0 && !ROLE_RE.test(role)) || card.parties.some(p => p.name === name)) return;
     add(cap(role), name);
   });
   card.parties = card.parties.slice(0, 20);
