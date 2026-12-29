@@ -10,8 +10,8 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Санегор">
 <link rel="manifest" id="manifest-placeholder">
-<meta name="build" content="28.12.2026 23:36 · c1ac1a32">
-<meta name="build-no" content="542">
+<meta name="build" content="29.12.2026 10:23 · e46249ed">
+<meta name="build-no" content="543">
 <meta name="theme-color" content="#172c48">
 <title>Санегор</title>
 <style>
@@ -12981,7 +12981,8 @@ function kadBridge() {
   if (typeof AndroidApp !== 'undefined' && AndroidApp && typeof AndroidApp.kadRead === 'function')
     return { kind: 'android', read: (u, n, r) => AndroidApp.kadRead(u, n, r), quiet: typeof AndroidApp.kadReadQuiet === 'function' ? (u, n, r) => AndroidApp.kadReadQuiet(u, n, r) : null };
   const D = typeof window === 'object' && window ? window.CRMDesktop : null;
-  if (D && typeof D.kadRead === 'function') return { kind: 'desktop', read: (u, n, r) => D.kadRead(u, n, r), quiet: typeof D.kadReadQuiet === 'function' ? (u, n, r) => D.kadReadQuiet(u, n, r) : null, cancel: typeof D.kadCancel === 'function' ? r => D.kadCancel(r) : null };
+  if (D && typeof D.kadRead === 'function') return { kind: 'desktop', read: (u, n, r) => D.kadRead(u, n, r), quiet: typeof D.kadReadQuiet === 'function' ? (u, n, r) => D.kadReadQuiet(u, n, r) : null, cancel: typeof D.kadCancel === 'function' ? r => D.kadCancel(r) : null,
+    acts: typeof D.kadReadActs === 'function' ? (u, n, r, q, o) => D.kadReadActs(u, n, r, !!q, JSON.stringify(o)) : null };
   return null;
 }
 function kadGiveUp(req, quiet, minutes) {
@@ -13023,6 +13024,7 @@ function kadProtoSummary(res) {
     wasmLog: strList(res.wasmLog, 200, 300),
     cardFound: !!res.cardFound, captchaFilled: !!res.captchaFilled, card: cardOf(res.card),
     extra: extraOf(res.extra) };
+  const got = kadActsOf(res); if (got.length) s.acts = got.map(a => ({ size: a.size || 0, big: !!a.big, error: a.error || '' }));
   if (!s.cardFound && s.struct.some(x => KAD_CARD_KEY_RE.test(x.k))) s.cardFound = true;
   if (!s.captcha && !s.cardFound && s.struct.some(x => /captcha/i.test(x.k) && !/^(script|template|style|noscript)\b/.test(x.k))) { s.captcha = true; s.captchaEmpty = s.struct.filter(x => /captcha/i.test(x.k) && !/^(script|template|style|noscript)\b/.test(x.k)).every(x => !x.len && !x.kids); }
   if (res.ok === false) { s.error = String(res.error || 'error'); if (res.message) s.message = String(res.message).slice(0, 300); }
@@ -13108,7 +13110,77 @@ async function kadHearGone(caseId, parsed, rows, ics, link) {
   }
   return n;
 }
-async function kadCardApply(caseId, summary, link) {
+const KAD_ACTS_KEY = 'crm_next_kad_acts', KAD_ACTS_MAX = 2, KAD_ACTS_DAYS = 30, KAD_ACTS_TRY = 3, KAD_ACT_B64 = 11200000;
+const kadActsOn = () => { const b = kadBridge(); return !!(b && b.acts); };
+function kadDocId(u) { const m = /\/(?:Kad\/PdfDocument|Document\/Pdf)\/([0-9a-f-]{36})\/([0-9a-f-]{36})\//i.exec(String(u || '')); return m ? m[2].toLowerCase() : ''; }
+function kadActsMem() { const s = lsJSON(KAD_ACTS_KEY, null) || {}, o = v => (v && typeof v === 'object' ? v : {}); return { from: o(s.from), bad: o(s.bad) }; }
+function kadActsMemSave(m) { try { localStorage.setItem(KAD_ACTS_KEY, JSON.stringify(m)); } catch (e) { logErr('kad:acts:mem', e); } }
+async function kadActsAsk(c) {
+  if (!kadActsOn() || !c || typeof aktAutoCase !== 'function' || !aktAutoCase(c) || !crmMonAutoOn() || docfOff()) return null;
+  const m = kadActsMem(); if (!m.from[c.id]) { const d = new Date(todayISO() + 'T12:00:00Z'); d.setUTCDate(d.getUTCDate() - KAD_ACTS_DAYS); m.from[c.id] = d.toISOString().slice(0, 10); kadActsMemSave(m); }
+  const skip = new Set(Object.keys(m.bad).filter(k => m.bad[k] >= KAD_ACTS_TRY));
+  for (const e of await getAllRaw('monitorEvents')) { if (!e || e.eventType !== 'acttext' || !/^kad\|/.test(String(e.externalId || ''))) continue; const r = crmMonRawObj(e); if (r.h && (e._deleted || e.actSaved || e.actGone || e.status === 'ignored' || r.big)) skip.add(r.h); }
+  return { since: m.from[c.id], max: KAD_ACTS_MAX, skip: [...skip].slice(-400) };
+}
+function kadActsOf(res) {
+  return (res && Array.isArray(res.acts) ? res.acts : []).slice(0, 4).map(a => {
+    const href = String(a && a.href || '').slice(0, 300), id = kadDocId(href), b64 = a && typeof a.b64 === 'string' ? a.b64 : ''; if (!id) return null;
+    if (a.big || b64.length > KAD_ACT_B64) return { href, id, big: true };
+    if (!b64) return { href, id, error: String(a.error || 'файл не пришёл').slice(0, 200) };
+    if (!/^JVBERi0/.test(b64) || b64.length % 4 || /[^A-Za-z0-9+/=]/.test(b64)) return { href, id, error: 'это не PDF' };
+    let end = ''; try { end = atob(b64.slice(-1400)); } catch (e) { return { href, id, error: 'файл повреждён' }; }
+    return /%%EOF/.test(end) ? { href, id, b64, size: Math.floor(b64.replace(/=+$/, '').length * 3 / 4) } : { href, id, error: 'файл пришёл не целиком' };
+  }).filter(Boolean);
+}
+function kadActKind(e) {
+  const t = String(e.type || '').trim(), low = t.toLowerCase(), gr = Number(e.gr) || 0, res = String(e.result || '').trim();
+  const kind = /приказ/.test(low) ? 'Судебный приказ' : /определени/.test(low) ? 'Определение' : /решени|постановлени/.test(low) ? (gr > 1 ? 'Постановление' : 'Решение') : t || 'Судебный акт';
+  return { kind, what: kind === 'Определение' && res && !/^определени[ея]\.?$/i.test(res) ? (res.charAt(0).toLowerCase() + res.slice(1)).slice(0, 70).trim() : '', part: /резолютивн/i.test(t + ' ' + res) };
+}
+function kadActRow(e, a, no, court, c, link, base) {
+  const date = e.iso || kadDateIso(e.date) || kadDayIso(e.day), id = kadDocId(e.href); if (!date || !id) return null; const k = kadActKind(e);
+  return { externalId: `kad|${no || c.number || ''}|${date}|-|akt:${id}`, title: `Опубликован судебный акт: ${k.kind}${k.part ? ' (резолютивная часть)' : ''} от ${fmtDate(date)}${k.what ? ', ' + k.what : ''}`, date, eventType: 'acttext', courtNo: no || '', caseUid: '', judge: '',
+    source: 'Карточка КАД (приложение)', crmNumber: c.number || '', court: court || '', raw: JSON.stringify({ st: e.st || kadGrStage(e.gr) || (link && link.stage) || '', url: String(link && link.url || ''), kad: 1, kind: k.kind, ...(k.what ? { what: k.what } : {}), first: todayISO(), h: id, doc: e.href, file: 'pdf', ...(k.part ? { part: 1 } : {}), ...(a && a.size ? { size: a.size } : {}), ...(a && a.big ? { big: 1 } : {}), ...(base ? { base: 1 } : {}) }) };
+}
+async function kadActEvent(row, caseId) {
+  await crmMonPersist(await crmMonNormalizeRows([row], 'Карточка КАД'), { quiet: true });
+  return (await getAllRaw('monitorEvents')).find(x => x && !x._deleted && x.eventType === 'acttext' && x.externalId === row.externalId && x.caseId === caseId) || null;
+}
+async function kadActsApply(caseId, parsed, summary, link, acts) {
+  const out = { saved: [], big: 0, failed: 0 }; if (!acts || !acts.length || typeof aktSave !== 'function') return out;
+  const evs = ((summary.extra && summary.extra.events && summary.extra.events.events) || []), no = parsed.card.number || (link && link.number) || '', mem = kadActsMem(); let memNew = false;
+  for (const a of acts) try {
+    const e = evs.find(x => kadDocId(x.href) === a.id); if (!e) { out.failed++; continue; }
+    if (a.error) { out.failed++; mem.bad[a.id] = (mem.bad[a.id] || 0) + 1; memNew = true; logErr('kad:act', new Error(a.error)); continue; }
+    const c = await getOne('cases', caseId); if (!c || !aktAutoCase(c) || !crmMonAutoOn() || docfOff()) break;
+    const ev = await kadActEvent(kadActRow(e, a, no, e.court ? kadJudgeSplit(e.court).court : parsed.card.court, c, link, false), caseId); if (!ev || ev.status === 'ignored' || ev.actGone) continue;
+    if (a.big) { out.big++; continue; }
+    const r = await aktTurn(async () => { const s = await aktSave(Object.assign({}, ev, { actFile: a.b64 }), c, false); if (s.ok || s.gone) await aktMark(ev, s); return s; });
+    if (r.ok) { if (mem.bad[a.id]) { delete mem.bad[a.id]; memNew = true; } if (r.fresh) out.saved.push(r.title); }
+  } catch (err) { out.failed++; logErr('kad:act', err); }
+  if (memNew) kadActsMemSave(mem);
+  if (out.saved.length) toast(out.saved.length === 1 ? 'С сайта суда сохранён акт: ' + out.saved[0] : 'С сайта суда сохранены судебные акты: ' + out.saved.length);
+  return out;
+}
+async function kadActFetch(e, c) {
+  const q = crmMonRawObj(e), id = kadDocId(q.doc), link = kadLinkOf(c);
+  if (!kadActsOn()) return { why: 'Акт арбитражного суда сохраняет приложение для компьютера 1.4.16 и новее; в браузере скачайте его на kad.arbitr.ru' };
+  if (!link || !id) return { why: 'В деле нет ссылки на карточку kad.arbitr.ru' };
+  if (KAD_PROTO.req || KAD_Q.req) return { why: 'Окно КАД сейчас занято — повторите через минуту' };
+  const res = await kadReadOnce(link, false, { want: q.doc }), m = kadProtoResultModel(res, link); if (m.foreign) return { why: 'Открылась карточка другого дела — проверьте ссылку в деле' };
+  const a = kadActsOf(res).find(x => x.id === id); if (!a) return { why: 'Акт не получен: ' + ((m.lines.find(l => l.kind === 'err') || {}).text || 'сайт КАД не ответил, повторите позже') };
+  return a.b64 ? { x: Object.assign({}, e, { actText: '', actFile: a.b64 }) } : { why: a.big ? 'Файл акта слишком большой — скачайте его на kad.arbitr.ru' : 'Акт не получен: ' + a.error };
+}
+function kadActFlowHtml(e) { const r = e && e.eventType === 'caseflow' ? crmMonRawObj(e) : {}; return r.kad && kadDocId(r.doc) && e.caseId && kadActsOn() && typeof aktByHand === 'function' ? `<div class="actions" id="kad-act" style="margin-top:8px">${btn('Сохранить акт в документы дела', `kadActByHand('${jsq(e.id)}')`, 'small-btn', 'cloud-download')}</div>` : ''; }
+async function kadActByHand(id) {
+  const e = await getOne('monitorEvents', id), c = e && e.caseId ? await getOne('cases', e.caseId) : null; if (!c || c._deleted) { toast('Сначала привяжите событие к делу', true); return null; }
+  const q = crmMonRawObj(e), row = kadActRow({ iso: e.date, gr: q.gr, st: q.st, type: q.type, result: q.result, href: q.doc }, null, e.courtNo, e.court, c, kadLinkOf(c), true); if (!row) { toast('Файла акта у этой строки нет', true); return null; }
+  const was = (await getAllRaw('monitorEvents')).find(x => x && !x._deleted && x.eventType === 'acttext' && x.caseId === c.id && crmMonRawObj(x).h === kadDocId(q.doc)), ev = was || await kadActEvent(row, c.id);
+  if (!ev) { toast('Акт не привязан к делу — проверьте номер дела в суде', true); return null; }
+  if (ev.actSaved && !ev.actGone) { toast('Этот акт уже в документах дела'); return ev.actSaved; }
+  return aktByHand(ev);
+}
+async function kadCardApply(caseId, summary, link, acts) {
   const parsed = kadCardParse(summary && summary.card); if (!parsed) return null;
   const c = await getOne('cases', caseId); if (!c) return { error: 'Дело не найдено' };
   const known = new Map(); for (const x of await getAllRaw('monitorEvents')) if (x && !x._deleted && /^kadcal:/.test(String(x.externalId || ''))) known.set(x.externalId, String(crmMonRawObj(x).doc || ''));
@@ -13121,6 +13193,7 @@ async function kadCardApply(caseId, summary, link) {
   const norm = await crmMonNormalizeRows(rows, 'Карточка КАД');
   await crmMonPersist(norm, { quiet: true, cardAgain: true, byHand: caseId });
   if (goneN && crmMonAutoOn()) { try { await crmMonAutoApply([]); } catch (e) { logErr('kad:gone:apply', e); } }
+  const aktGot = await kadActsApply(caseId, parsed, summary, link, acts);
   const after = await getOne('cases', caseId), evAfter = (await getAllRaw('monitorEvents')).filter(x => !x._deleted);
   const FIELDS = [['courtNo', 'номер дела в суде'], ['courtNoApp', 'номер дела в суде (апелляция)'], ['courtNoCass', 'номер дела в суде (кассация)'], ['judge', 'судья'], ['judgeApp', 'судья (апелляция)'], ['judgeCass', 'судья (кассация)'],
     ['court', 'суд'], ['courtApp', 'суд (апелляция)'], ['courtCass', 'суд (кассация)'], ['i1FilingDate', 'дата поступления'], ['courtCategory', 'категория'],
@@ -13140,7 +13213,7 @@ async function kadCardApply(caseId, summary, link) {
     acts: flow.filter(r => { try { const a = JSON.parse(r.raw).act; return !!a && a !== 'none'; } catch (x) { return false; } }).length } : null;
   const pre = crmCaseApplyCard(JSON.parse(JSON.stringify(before)), parsed.card, sfx);
   const oppUnknown = pre.oppUnknown ? crmOppUnknownText(before.client, pre.oppUnknown, caseOpponentName(after || before)) : '';
-  return { done, diff, hearing, sideNames: parsed.sideNames, stage: parsed.stage, calendar, oppUnknown };
+  return { done, diff, hearing, sideNames: parsed.sideNames, stage: parsed.stage, calendar, oppUnknown, akt: aktGot };
 }
 function envOf(e) {
   if (!e || typeof e !== 'object') return null;
@@ -13358,6 +13431,7 @@ async function kadProtoRead(caseId) {
   if (!kadProtoSupported()) { toast('Карточку КАД читает ' + KAD_APPS_TEXT, true); return null; }
   const c = await getOne('cases', caseId); if (!c) { toast('Дело не найдено', true); return null; }
   const l = kadLinkOf(c); if (!l) { toast('В деле нет ссылки на kad.arbitr.ru', true); return null; }
+  let ask = null; try { ask = await kadActsAsk(c); } catch (e) { logErr('kad:acts:ask', e); }
   if (KAD_PROTO.req) { toast('Окно КАД уже открыто — дождитесь результата', true); return null; }
   const req = 'kad-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6);
   KAD_PROTO.req = req; KAD_PROTO.lastReq = req; KAD_PROTO.caseId = caseId; KAD_PROTO.link = l;
@@ -13366,7 +13440,7 @@ async function kadProtoRead(caseId) {
   KAD_PROTO.timer = setTimeout(() => { if (KAD_PROTO.req === req) { KAD_PROTO.req = null; toast(kadGiveUp(req, false, KAD_PROTO_WAIT / 60000) ? 'Окно КАД не ответило за ' + KAD_PROTO_WAIT / 60000 + ' минут — чтение прервано, окно закрыто. Нажмите «Карточка КАД» ещё раз' : 'Окно КАД не ответило — результат, если придёт, будет показан', true); } }, KAD_PROTO_WAIT);
   toast('Открываю карточку дела на сайте КАД… Окно закроется само, когда карточка будет прочитана; прервать — закройте окно');
   const failed = e => { logErr('kad:read', e); if (KAD_PROTO.req === req) { KAD_PROTO.req = null; clearTimeout(KAD_PROTO.timer); } toast('Приложение не открыло окно КАД: ' + (e && e.message || e), true); };
-  try { const p = kadBridge().read(l.url, l.number || '', req); if (p && typeof p.catch === 'function') p.catch(failed); }
+  try { const b = kadBridge(), p = ask ? b.acts(l.url, l.number || '', req, false, ask) : b.read(l.url, l.number || '', req); if (p && typeof p.catch === 'function') p.catch(failed); }
   catch (e) { failed(e); return null; }
   return req;
 }
@@ -13380,7 +13454,7 @@ async function kadProtoOnResult(id, res) {
   KAD_PROTO.text = res && typeof res === 'object' ? String(res.text || '') : '';
   let applied = null;
   if (!m.bad && !m.foreign && m.summary.cardFound && m.summary.card) {
-    try { applied = await kadCardApply(caseId, m.summary, link); }
+    try { applied = await kadCardApply(caseId, m.summary, link, kadActsOf(res)); }
     catch (e) { logErr('kad:apply', e); applied = { error: 'Запись в дело не удалась: ' + (e && e.message || e) }; }
   }
   KAD_PROTO.applied = applied;
@@ -13402,6 +13476,8 @@ function kadAppliedLines(a) {
     (a.calendar.ics ? '; заседаний по выгрузке календаря ' + a.calendar.ics + ' (новых: ' + a.calendar.icsNew + ', сведено с заседаниями дела: ' + a.calendar.icsApplied + ')' : '') +
     (a.calendar.hearings ? '; заседаний без времени ' + a.calendar.hearings + ' (новых: ' + a.calendar.hearingsNew + ', сведено с заседаниями дела: ' + a.calendar.hearingsApplied + ')' : '') +
     (a.calendar.acts ? '. Актов с распознанным видом: ' + a.calendar.acts + ' — их даты записываются в пустые поля дела, заполненные поля не меняются (предложение — в «Суды и мониторинг»)' : '. Актов с распознанным видом (принятие к производству, без движения, решение, апелляция, кассация) в календаре нет') + '.' });
+  if (a.akt && a.akt.saved.length) out.push({ kind: 'done', text: 'Сохранено в документы дела: ' + a.akt.saved.join('; ') + '.' });
+  if (a.akt && (a.akt.failed || a.akt.big)) out.push({ kind: 'info', text: [a.akt.failed ? 'Актов не скачано: ' + a.akt.failed + ' — программа попробует при следующем чтении' : '', a.akt.big ? 'слишком больших файлов: ' + a.akt.big + ' — скачайте их на kad.arbitr.ru' : ''].filter(Boolean).join('; ') + '.' });
   if (a.sideNames && a.sideNames.length) out.push({ kind: 'info', text: 'Стороны по карточке: ' + a.sideNames.join(' · ') + '. Роли сторон в ответе приложения нет, поэтому участники в дело не записаны — нужно приложение 1.15 или новее (Настройки → Проверить обновления).' });
   if (!a.done.length && !a.diff.length && !a.oppUnknown && !a.hearing && !a.calendar && !(a.sideNames && a.sideNames.length)) out.push({ kind: 'info', text: 'Новых данных для дела в карточке нет.' });
   return out;
@@ -13768,7 +13844,7 @@ function kadResultRoute(id, res) {
   return typeof kadProtoOnResult === 'function' ? kadProtoOnResult(id, res) : Promise.resolve();
 }
 function kadResultHook() { if (typeof window === 'object') window.__kadResult = (id, res) => kadResultRoute(id, res).catch(e => logErr('kad:onresult', e)); }
-function kadReadOnce(link, quiet) {
+function kadReadOnce(link, quiet, ask) {
   return new Promise(resolve => {
     if (KAD_Q.req) { resolve({ ok: false, error: 'busy' }); return; }
     const req = 'kadq-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6);
@@ -13776,7 +13852,7 @@ function kadReadOnce(link, quiet) {
     const wait = quiet ? KAD_READ_WAIT : (typeof KAD_PROTO_WAIT === 'number' ? KAD_PROTO_WAIT : KAD_READ_WAIT);
     KAD_Q.timer = setTimeout(() => { if (KAD_Q.req === req) { KAD_Q.req = null; KAD_Q.resolve = null; if (typeof kadGiveUp === 'function') kadGiveUp(req, quiet, wait / 60000); resolve({ ok: false, error: 'timeout' }); } }, wait);
     const failed = e => { if (KAD_Q.req !== req) return; logErr('kad:read', e); KAD_Q.req = null; KAD_Q.resolve = null; clearTimeout(KAD_Q.timer); resolve({ ok: false, error: 'launch', message: String((e && e.message) || e) }); };
-    try { const b = kadBridge(), p = quiet ? b.quiet(link.url, link.number || '', req) : b.read(link.url, link.number || '', req); if (p && typeof p.catch === 'function') p.catch(failed); }
+    try { const b = kadBridge(), p = ask && b.acts ? b.acts(link.url, link.number || '', req, !!quiet, ask) : quiet ? b.quiet(link.url, link.number || '', req) : b.read(link.url, link.number || '', req); if (p && typeof p.catch === 'function') p.catch(failed); }
     catch (e) { failed(e); }
   });
 }
@@ -13787,10 +13863,10 @@ async function kadApplyResult(c, link, res) {
   if (m.bad) { const blocked = !!(m.summary && (m.summary.captchaFilled || m.summary.blocked || m.summary.captcha)); const err = (m.lines.find(l => l.kind === 'err') || {}).text || 'карточка не прочитана'; return { ok: false, blocked, text: err }; }
   if (m.foreign) return { ok: false, text: 'открылась карточка другого дела — в дело ничего не записано (' + m.foreign.join('; ') + ')' };
   if (!m.summary.cardFound || !m.summary.card) return { ok: false, text: 'карточка дела на странице не найдена' };
-  let a = null; try { a = await kadCardApply(c.id, m.summary, link); } catch (e) { logErr('kad:apply', e); return { ok: false, text: 'запись в дело не удалась: ' + ((e && e.message) || e) }; }
+  let a = null; try { a = await kadCardApply(c.id, m.summary, link, typeof kadActsOf === 'function' ? kadActsOf(res) : []); } catch (e) { logErr('kad:apply', e); return { ok: false, text: 'запись в дело не удалась: ' + ((e && e.message) || e) }; }
   if (!a || a.error) return { ok: false, text: (a && a.error) || 'запись в дело не удалась' };
   const cal = a.calendar, fresh = (cal ? cal.flowNew + cal.hearingsNew + cal.icsNew : 0) + (a.hearing && a.hearing.isNew ? 1 : 0);
-  return { ok: true, text: a.nothing ? 'прочитана, записывать нечего' : [a.done.length ? 'в дело: ' + a.done.join('; ') : 'дело без изменений', fresh ? 'новых событий: ' + fresh : '', a.diff.length ? 'расхождений: ' + a.diff.length + ' (откройте «Карточка КАД»)' : ''].filter(Boolean).join(' · ') };
+  return { ok: true, text: a.nothing ? 'прочитана, записывать нечего' : [a.done.length ? 'в дело: ' + a.done.join('; ') : 'дело без изменений', fresh ? 'новых событий: ' + fresh : '', a.akt && a.akt.saved.length ? 'актов в документы дела: ' + a.akt.saved.length : '', a.diff.length ? 'расхождений: ' + a.diff.length + ' (откройте «Карточка КАД»)' : ''].filter(Boolean).join(' · ') };
 }
 function cardsAllLogRender() {
   if (typeof document !== 'object' || !document) return;
@@ -13826,7 +13902,8 @@ async function cardsAllRun(opts) {
         if (!quiet && !app) CARDS_ALL.log.push({ ...entry, what: 'КАД', ok: false, text: 'КАД читается только в приложении — для Android или для компьютера' });
         else if (blocked) CARDS_ALL.log.push({ ...entry, what: 'КАД', ok: false, text: 'пропущено: сайт просит проверку браузера' });
         else {
-          const res = await kadReadOnce(x.kad, quiet || !!opts.auto), r = await kadApplyResult(c, x.kad, res);
+          let ask = null; try { ask = typeof kadActsAsk === 'function' ? await kadActsAsk(c) : null; } catch (e) { logErr('kad:acts:ask', e); }
+          const res = await kadReadOnce(x.kad, quiet || !!opts.auto, ask), r = await kadApplyResult(c, x.kad, res);
           if (r.ok) { const s2 = kadAutoState(); s2.last[c.id] = Date.now(); kadAutoSave(s2); }
           if (r.blocked && (quiet || opts.auto)) blocked = true;
           CARDS_ALL.log.push({ ...entry, what: 'КАД', ok: r.ok, text: r.text });
@@ -35744,7 +35821,8 @@ ${typeof helpFig === 'function' ? helpFig('courtact') : ''}
 <li>Удалили такой документ — сам он не вернётся.</li>
 <li>На странице суда другой номер дела — акт сам не сохранится: в событии будет написано, какой номер на странице. Проверьте ссылку в карточке дела; если акт всё же ваш, сохраните его кнопкой.</li>
 <li>Если дело добавлено недавно, сами сохраняются акты за последние 30 дней. Более давние акты и акты завершённых дел сами не сохраняются. Чтобы взять такой акт, нажмите в карточке дела «Данные с сайта суда», откройте событие в «Судах и мониторинге» и нажмите «Сохранить в документы дела». Сами акты не сохраняются и в режимах «Бюро» и «Юрфирма», и когда снята отметка «Применять данные суда автоматически»: там тоже есть кнопка.</li>
-<li>Акт читается с сайтов судов общей юрисдикции (ГАС «Правосудие») и судов Москвы, оттуда приходит готовый файл суда. Арбитраж, Верховный Суд РФ и закрытые дела — нет: их акты скачиваются с сайта суда вручную. Акт мирового судьи — сохранённой страницей, кнопкой «Сайт участка».</li>
+<li>Акт читается с сайтов судов общей юрисдикции (ГАС «Правосудие») и судов Москвы, оттуда приходит готовый файл суда. Верховный Суд РФ и закрытые дела — нет: их акты скачиваются с сайта суда вручную. Акт мирового судьи — сохранённой страницей, кнопкой «Сайт участка».</li>
+<li id="help-akt-kad"><b>Арбитражные дела</b> (с версии 543) — в приложении для компьютера 1.4.16 и новее. Когда программа читает карточку дела на kad.arbitr.ru (сама раз в 6 часов или кнопкой «Карточка КАД»), она берёт и новые акты: файл PDF суда ложится в «Документы» дела и в папку дела, до двух за одно чтение. Более давний акт: «Суды и мониторинг» → строка движения дела с этим актом → «Сохранить акт в документы дела». В браузере и на телефоне акты арбитражных судов сами не сохраняются, но сохранённые на компьютере видны на всех ваших устройствах.</li>
 <li>Сроки по тексту акта программа не считает: дату решения и мотивированного акта она, как и раньше, берёт из движения дела.</li></ul>
 <p><b>Расписание судьи</b> (коллектор 3.28). Перед ближайшим заседанием (сегодня и два дня вперёд) коллектор читает список дел, назначенных к слушанию, и в форме заседания появляется «Расписание судьи в этот день»: другие дела того же судьи по времени и залу, ваше дело выделено — видно, насколько может задержаться начало.</p>
 <p>Функция-коллектор в вашем облаке по расписанию (утром и днём) открывает карточки дел на сайтах судов общей юрисдикции (ГАС «Правосудие», суды Москвы — с коллектора 3.31 карточки mos-gorsud.ru читаются полностью: заседания и беседы с залом и результатом, история состояний, судья, стороны), сравнивает с прошлым разом и передаёт события — назначенные заседания, движение дела, даты решений и мотивированных актов — на ваш сервер. Программа забирает их оттуда.</p>
@@ -38012,7 +38090,7 @@ async function monActSaveRun(evId) {
 }
 function monActHtml(e, c) {
   if (e && e.eventType === 'acttext' && typeof aktHtml === 'function') return aktHtml(e, c);
-  if (!e || !e.actText) return '';
+  if (!e || !e.actText) return typeof kadActFlowHtml === 'function' ? kadActFlowHtml(e) : '';
   return `<details class="act-text" id="mon-act-text"><summary class="small">Текст акта с сайта суда (${esc(String(e.actText.length))} знаков)</summary><div class="small" style="white-space:pre-wrap;max-height:320px;overflow:auto">${esc(e.actText.slice(0, 30000))}</div></details>
     <div class="actions" style="margin-top:8px">${e.actSaved ? `<span class="small muted">Сохранён в документы дела</span>` : btn('Сохранить в документы дела', `monActSave('${jsq(e.id)}')`, 'small-btn', 'cloud-download')}</div>`;
 }
@@ -38037,7 +38115,7 @@ function aktKey(e) {
 }
 function aktTitle(e) {
   const r = aktRaw(e), k = aktKey(e).replace(/\|p:.*$/, ''), n = (/\|(\d+)$/.exec(k) || [])[1];
-  return (r.kind || 'Судебный акт') + (r.nodate ? ', получено ' : ' от ') + fmtDate(String((r.nodate ? r.first : e.date) || e.date || '').slice(0, 10)) + (r.part ? ' (резолютивная часть)' : '') + (n ? ' (' + n + ')' : '');
+  return (r.kind || 'Судебный акт') + (r.nodate ? ', получено ' : ' от ') + fmtDate(String((r.nodate ? r.first : e.date) || e.date || '').slice(0, 10)) + (r.part ? ' (резолютивная часть)' : '') + (r.what ? ', ' + r.what : '') + (n ? ' (' + n + ')' : '');
 }
 const aktHead = s => s.length <= 90 && (/^именем российской федерации\W*$/i.test(s) || (s.replace(/[^А-ЯЁа-яё]/g, '').length >= 5 && s === s.toUpperCase() && !/\d{3}/.test(s)));
 function aktOoxml(title, e) {
@@ -38110,7 +38188,7 @@ const aktAutoCase = c => !!c && !c._deleted && !c.archived && !monCaseDone(c);
 const aktAutoEv = e => aktIs(e) && !e._deleted && !!e.caseId && e.status !== 'ignored' && !e.actGone && !!aktBody(e) && (!e.actSaved || !!e.actNew) && (!aktRaw(e).base || !!e.actSaved);
 async function aktLost(done) {
   const cfg = crmCollectorSrvCfg(); if (!cfg.url || !cfg.secret) return; let n = 0;
-  for (const e of (await getAll('monitorEvents')).filter(x => aktIs(x) && !x._deleted && x.caseId && x.status !== 'ignored' && !x.actGone && !aktBody(x) && (!x.actSaved || x.actNew) && !aktRaw(x).base && !aktRaw(x).big)) try {
+  for (const e of (await getAll('monitorEvents')).filter(x => aktIs(x) && !x._deleted && x.caseId && x.status !== 'ignored' && !x.actGone && !aktBody(x) && (!x.actSaved || x.actNew) && !aktRaw(x).base && !aktRaw(x).big && !aktRaw(x).kad)) try {
     const t = e.actTry || {}; if (n >= 2) break; if ((t.n || 0) >= 3 || Date.now() - (t.at || 0) < 6 * 36e5) continue;
     const c = await getOne('cases', e.caseId); if (!aktAutoCase(c) || aktForeign(e, c)) continue; n++;
     await recUpdate('monitorEvents', e.id, x => { x.actTry = { n: (t.n || 0) + 1, at: Date.now() }; });
@@ -38138,6 +38216,7 @@ if (typeof crmMonAutoApply === 'function') {
   crmMonAutoApply = async function (rows, opts) { const r = await aktApply(rows, opts); try { await aktAutoAll(); } catch (e) { logErr('akt:auto', e); } return r; };
 }
 async function aktFetch(e, c) {
+  if (aktRaw(e).kad) return kadActFetch(e, c);
   const q = aktRaw(e), numbers = [c.courtNo, c.courtNoApp, c.courtNoCass].map(v => String(v || '').trim()).filter(Boolean);
   const a = await crmCollectorCall({ action: 'collectone', url: q.url, courtNo: e.courtNo || '', number: c.number, stage: q.st || 'Первая инстанция', uid: e.caseUid || c.caseUid || '', numbers, act: e.externalId, actH: q.h || '' }, 60000); if (!a) return null; const why = crmCollectorWhy(a);
   if (why) return { why: 'Текст акта не получен: ' + why.text };
