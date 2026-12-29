@@ -24,6 +24,7 @@
 //
 //  Требуется Node.js 18+ (https://nodejs.org, версия LTS). Зависимостей нет.
 //
+//  v3.57: провозглашение приговора — заседание; участников в карточке — до 40; суд без сервера № 1 (O-487).
 //  v3.56: участник, чьё имя начинается словом роли («Прокурор … района»), имя до 400 знаков,
 //         длинная подпись роли, лицо в материале на портале судов Москвы — по замеру всех судов страны (O-487).
 //  v3.55: лицо в судебном материале («Лицо, в отношении которого поступил материал»), по итогам замера всех судов (O-487);
@@ -128,7 +129,7 @@ import dns from 'node:dns';
 import tls from 'node:tls';
 import crypto from 'node:crypto';
 
-const COLLECTOR_VER = '3.56';
+const COLLECTOR_VER = '3.57';
 // v3.27 (аудит сборки 188, R6): сетевые послабления (самоподписанные и просроченные сертификаты, устаревший TLS у многих *.sudrf.ru) —
 // ТОЛЬКО у запросов к сайтам судов ГАС «Правосудие» и только через отдельный транспорт (courtDispatcher). Процесс целиком их больше не
 // получает: личный сервер (с кодом), хранилище (с IAM-токеном), Telegram, API Assist, СУДиДЕЛО и загрузка обновлений проверяют сертификаты.
@@ -238,7 +239,8 @@ function rowsOf(html) { // все <tr> страницы → массив мас�
 
 const RE_DATE = /(\d{1,2}\.\d{1,2}\.\d{4})/;
 const RE_TIME = /\b([01]?\d|2[0-3]):([0-5]\d)\b/;
-const RE_HEARING = /заседани|слушани|беседа|подготовк|рассмотрени/i;
+// v3.57: провозглашение приговора — отдельная строка движения со своими датой, временем и залом
+const RE_HEARING = /заседани|слушани|беседа|подготовк|рассмотрени|провозглашени\S* приговор/i;
 // v3.8: строки движения, которые НЕ заседания, даже если в них есть дата и время: принятие иска к производству, регистрация, передача судье, оформление, сдача в отдел, направление копий, возврат из инстанции
 const RE_NOT_HEARING = /принят\S* к производству|принятии (иска|заявления|жалобы)|о принятии|регистрац|передач\S* (материалов|дела)|дело оформлен|сдан\S* в отдел|направлен\S* (копи|дела|в )|возвращен\S* (из|в )|поступлени|вручен|изготовлен|вынесен\S* (определени|постановлени)|определени\S* о (подготовке|назначении|принятии|возбуждении|оставлении|возврат)|назначени\S* дела к/i; // v3.10: «Вынесено определение о подготовке/назначении дела…» — акт судьи, не заседание; собеседование (подготовка дела) остаётся заседанием
 // v3.26: подготовка дела или материалов к рассмотрению (к судебному разбирательству) — действие судьи, не заседание; беседа — заседание
@@ -355,7 +357,7 @@ function parseCaseCard(html) {
     if (!name || name.length >= 400 || !/[А-Яа-яA-Za-z]{2,}/.test(name) || /скрыт|изъят/i.test(name) || PARTY_NOT_NAME.test(name) || (lic.st >= 0 && !ROLE_RE.test(role)) || card.parties.some(p => p.name === name)) return;
     add(cap(role), name);
   });
-  card.parties = card.parties.slice(0, 20);
+  card.parties = card.parties.slice(0, 40);
   return card;
 }
 const cap = s => { s = norm(s).toLowerCase(); return s.charAt(0).toUpperCase() + s.slice(1); };
@@ -1334,6 +1336,10 @@ function cp1251Url(s) {
   }
   return out;
 }
+// v3.57: сервера № 1 у суда может не быть — номера остальных стоят в ссылках страницы «Судебное делопроизводство»
+const SDP_NO = /сервер СДП не найден/i;
+const srvsOf = html => [...new Set([...String(html || '').matchAll(/srv_num=(\d)\b/g)].map(m => m[1]))].filter(x => x !== '1' && x !== '0');
+const sdpMain = site => new URL(site).origin + '/modules.php?name=sud_delo';
 // адрес поиска гражданских дел первой инстанции по участнику на сайте суда (параметры ГАС «Правосудие»)
 function courtSearchUrl(site, name) {
   let o = ''; try { o = new URL(site).origin; } catch (e) { return ''; }
@@ -1348,9 +1354,10 @@ const capUrl = (url, cap) => (url && cap ? url + '&captcha=' + cap.code + (cap.t
 async function captchaForm(body) {
   const q = String(body.q || 'g1'), site = String(body.site || ''), t = Object.prototype.hasOwnProperty.call(US_TABLES, q) ? US_TABLES[q] : null;
   if (!t || !/^https:/.test(site) || hostKind(site) !== 'sudrf') return { ok: false, error: 'нет сайта суда *.sudrf.ru' };
-  const url = `${new URL(site).origin}/modules.php?name=sud_delo&srv_num=${mcInt(body.srv, 9)}&name_op=sf&delo_id=${t[0]}`;
+  let url = `${new URL(site).origin}/modules.php?name=sud_delo&srv_num=${mcInt(body.srv, 9)}&name_op=sf&delo_id=${t[0]}`;
   try {
-    let p = await fetchPageSmart(url, 30000); if (courtBusy(p)) { await sleep(2000); p = await fetchPageSmart(url, 30000); }
+    let p = await fetchPageSmart(url, 30000);
+    if (SDP_NO.test(p.text)) { const l = srvsOf((await fetchPageSmart(sdpMain(site), 30000)).text); if (l.length) { url = url.replace(/srv_num=\d/, 'srv_num=' + l[0]); p = await fetchPageSmart(url, 30000); } } if (courtBusy(p)) { await sleep(2000); p = await fetchPageSmart(url, 30000); }
     if (courtBusy(p)) return { ok: false, error: 'сайт суда временно не отвечает (перегружен) — повторите позже' }; if (p.status >= 400) return { ok: false, error: 'сайт не отдал страницу (HTTP ' + p.status + ')' };
     const tags = [...String(p.text || '').matchAll(/<(?:img|input)\b[^>]*>/gi)].map(m => m[0]), attr = (x, n) => decodeEntities(((x || '').match(new RegExp('\\b' + n + '\\s*=\\s*(?:"([^"]*)"|\'([^\']*)\'|([^\\s>]+))', 'i')) || []).slice(1).find(v => v !== undefined) || '');
     const ns = nsForm(p.text); if (ns && !ns.cap) return { ok: true, none: true, ver: COLLECTOR_VER };
@@ -1442,12 +1449,16 @@ async function courtSearch(body) {
       try { const scap = Object.prototype.hasOwnProperty.call(caps, hostOf(site)) ? capOf(caps[hostOf(site)]) : null;
         let r = await fetchPageSmart(scap && scap.v ? capUrl(nsUrl(site, scap.v, 'g1', { name }, 1), scap) : url, Math.min(20000, left));
         if (!(scap && scap.v) && NS_RE.test(r.text)) { const f = await nsOf(site, 1, u => fetchPageSmart(u, Math.min(20000, left))); if (!f) { errors.push({ site, err: 'страница не распознана' }); continue; } if (f.cap) { errors.push({ site, err: 'сайт просит код с картинки', cap: true }); continue; } r = await fetchPageSmart(nsUrl(site, f.v, 'g1', { name }, 1), Math.min(20000, left)); }
+        const pages = [r], one = scap || NS_RE.test(r.text) ? [] : srvsOf(SDP_NO.test(r.text) ? (await fetchPageSmart(sdpMain(site), Math.min(20000, left))).text : r.text).slice(0, 3);
+        if (one.length && SDP_NO.test(r.text)) pages.pop();
+        for (const n of one) { const rest = budget - (Date.now() - started); if (rest < 3000) { errors.push({ site, err: 'не опрошен — время поиска истекло, повторите для этого суда' }); break; } pages.push(await fetchPageSmart(url.replace('srv_num=1&', 'srv_num=' + n + '&'), Math.min(20000, rest))); }
+        for (const r of pages) {
         const blocked = pageBlocked(r.text);
         // мелочь 12: страница капчи приходит с кодом 200 — так и сказано
         if (r.status >= 400 || blocked) { errors.push({ site, err: blocked ? 'похоже на капчу/блокировку' : 'сайт не отдал страницу (HTTP ' + r.status + ')' }); continue; }
         const found = parseSearchResults(r.text, r.url || url);
         if (!found.length && (CAP_BAD.test(r.text) || !/данных по запросу не (обнаружено|найдено)/i.test(stripTags(r.text)))) { const c = CAP_RE.test(r.text); errors.push({ site, err: c ? 'сайт просит код с картинки' : 'страница не распознана', ...(c ? { cap: true } : {}) }); continue; }
-        for (const x of found) results.push(Object.assign({ site: new URL(site).hostname }, x)); }
+        for (const x of found) results.push(Object.assign({ site: new URL(site).hostname }, x)); } }
       catch (e) { errors.push({ site, err: errText(e) }); }
     }
   }
@@ -1530,7 +1541,7 @@ async function uidSearch(body) {
     const r = { inst: String(it.inst || '').slice(0, 10), site: hostOf(it.site), q: it.q, state: '', rows: [], open: uidSearchUrl(it.site, it.q, uid, 1, noOf(it)), ...(noOf(it) ? { no: noOf(it) } : {}) };
     try {
       const cap = capOf(it.cap), what = noOf(it) ? { no: noOf(it) } : { uid }; let nv = cap && cap.v ? cap.v : '';
-      const ask = async srv => { const url = capUrl(nv ? nsUrl(it.site, nv, it.q, what, srv) : uidSearchUrl(it.site, it.q, uid, srv, noOf(it)), cap), left = US_BUDGET_MS - (Date.now() - started); if (left < 3000) throw new Error('время поиска истекло');
+      const ask = async (srv, at) => { const url = at || capUrl(nv ? nsUrl(it.site, nv, it.q, what, srv) : uidSearchUrl(it.site, it.q, uid, srv, noOf(it)), cap), left = US_BUDGET_MS - (Date.now() - started); if (left < 3000) throw new Error('время поиска истекло');
         let p = await fetchPageSmart(url, Math.min(45000, left));
         // v3.39: перегруженный сервер — ещё до двух попыток в пределах общего времени
         for (let i = 0; i < 2 && courtBusy(p); i++) { const pause = 2000 + i * 2000; if (US_BUDGET_MS - (Date.now() - started) < pause + 3000) break; await sleep(pause); p = await fetchPageSmart(url, Math.min(45000, US_BUDGET_MS - (Date.now() - started))); }
@@ -1539,6 +1550,7 @@ async function uidSearch(body) {
       // v3.54: ответ сайта нового образца на прежний запрос — не ответ: вид сайта узнаётся по форме, запрос повторяется
       if (!nv && NS_RE.test(a.p.text)) { const f = await nsOf(it.site, 1, async u => { const left = US_BUDGET_MS - (Date.now() - started); if (left < 3000) throw new Error('время поиска истекло'); return fetchPageSmart(u, Math.min(45000, left)); });
         if (!f) throw new Error('форма поиска на сайте суда не распознана'); nv = f.v; if (f.cap) a = { p: { text: '' }, m: { state: 'captcha', rows: [] } }; else a = await ask(1); }
+      if (SDP_NO.test(a.p.text)) { a = await ask(1, sdpMain(it.site)); const l = srvsOf(a.p.text); a.m = { state: l.length ? 'none' : 'unknown', rows: [] }; if (l.length) r.open = uidSearchUrl(it.site, it.q, uid, l[0], noOf(it)) || r.open; }
       if (nv) r.open = nsUrl(it.site, nv, it.q, what, 1) || r.open; r.state = a.m.state; r.rows = a.m.rows;
       // у части судов картотека на нескольких серверах: номера — в ссылках той же страницы
       if (r.state !== 'found') for (const srv of [...new Set([...String(a.p.text).matchAll(/srv_num=(\d)\b/g)].map(m => m[1]))].filter(x => x !== '1' && x !== '0').slice(0, 2)) { const b = await ask(Number(srv)); if (b.m.state === 'found') { r.state = 'found'; r.rows = b.m.rows; break; } if (b.m.state !== 'none' && r.state === 'none') r.state = b.m.state; }
@@ -1747,6 +1759,7 @@ async function myCases(body) {
         // v3.54: сайт нового образца прежний запрос не понимает и отдаёт весь архив
         if (!mos && !nv && NS_RE.test(p.text)) { const f = await nsOf(it.site, srv, get); if (!f) throw new Error('форма поиска на сайте суда не распознана'); nv = f.v; r.open = urlOf(srv, 1, '') || r.open;
           if (!urlOf(srv, 1, '')) { r.state = 'none'; r.total = 0; r.full = true; break; } if (f.cap) { r.state = 'captcha'; break; } await sleep(pause); url = urlOf(srv, page, vn); p = await get(url); }
+        if (!mos && SDP_NO.test(p.text)) { const l = srvsOf((await get(sdpMain(it.site))).text).filter(x => x !== String(srv)); if (srv === 1 && l.length) { r.state = 'none'; r.total = 0; r.full = true; r.srvs = l; } else { r.state = 'unknown'; r.err = 'страница не распознана'; } break; }
         const m = mos ? mosCasesPage(p.text, p.url || url, page) : myCasesPage(p.text, p.url || url);
         if (m.state === 'captcha' && page !== first && !r.err) { r.next = { page, vn }; break; }
         // продолжение не распознано — прочитанное остаётся, но полным список не считается
@@ -2777,7 +2790,8 @@ async function matAsk(it, prev, till) {
   };
   try {
     const found = [], ask = async srv => { const url = uidSearchUrl(it.site, 'm', it.uid, srv), p = await get(url), m = matPage(p.text, p.url || url); for (const x of m.rows) if (!found.some(y => y.id === x.id)) found.push(x); return { p, state: m.state }; };
-    const a = await ask(1); let state = a.state;
+    let a = await ask(1), state = a.state;
+    if (SDP_NO.test(a.p.text)) { a = { p: await get(sdpMain(it.site)) }; state = srvsOf(a.p.text).length ? 'none' : 'unknown'; }
     // картотека на нескольких серверах: проверка удачна, только если ответил каждый
     if (state === 'found' || state === 'none') for (const srv of [...new Set([...String(a.p.text).matchAll(/srv_num=(\d)\b/g)].map(m => m[1]))].filter(x => x !== '1' && x !== '0')) { await sleep(MAT_PAUSE_MS); const b = await ask(Number(srv)); if (b.state !== 'found' && b.state !== 'none') { state = b.state; break; } if (b.state === 'found') state = 'found'; }
     if (found.length > MAT_ROWS) { state = 'unknown'; r.err = 'сайт вернул слишком много материалов — похоже, по УИД не отбирает'; }
