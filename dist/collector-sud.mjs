@@ -24,6 +24,7 @@
 //
 //  Требуется Node.js 18+ (https://nodejs.org, версия LTS). Зависимостей нет.
 //
+//  v3.58: портал судов Москвы — дело первой инстанции по УИД и по суду с номером (O-487).
 //  v3.57: провозглашение приговора — заседание; участников в карточке — до 40; суд без сервера № 1 (O-487).
 //  v3.56: участник, чьё имя начинается словом роли («Прокурор … района»), имя до 400 знаков,
 //         длинная подпись роли, лицо в материале на портале судов Москвы — по замеру всех судов страны (O-487).
@@ -129,7 +130,7 @@ import dns from 'node:dns';
 import tls from 'node:tls';
 import crypto from 'node:crypto';
 
-const COLLECTOR_VER = '3.57';
+const COLLECTOR_VER = '3.58';
 // v3.27 (аудит сборки 188, R6): сетевые послабления (самоподписанные и просроченные сертификаты, устаревший TLS у многих *.sudrf.ru) —
 // ТОЛЬКО у запросов к сайтам судов ГАС «Правосудие» и только через отдельный транспорт (courtDispatcher). Процесс целиком их больше не
 // получает: личный сервер (с кодом), хранилище (с IAM-токеном), Telegram, API Assist, СУДиДЕЛО и загрузка обновлений проверяют сертификаты.
@@ -1500,10 +1501,21 @@ function uidSearchPage(html, url, q) {
 // part — прочитано не всё или попалось незнакомое; sure — искомый УИД стоит в своём поле карточки; vid — вид дела по разделу портала;
 // priv — в карточке частная жалоба. Без них программа сама в дело ничего не пишет (аудит 643).
 const MOS_UID_CARDS = 4, MOS_UID_PAGES = 4;
-const MOS_UP = /^(appeal|board|review)/, MOS_LOW = /^(civil|criminal|admin|kas|claim|material)(-|$)/;
+// v3.58: first-civil, first-admin — дела, которые Мосгорсуд рассматривает по первой инстанции
+const MOS_UP = /^(appeal|board|review)/, MOS_LOW = /^(first-)?(civil|criminal|admin|kas|claim|material)(-|$)/;
+// само дело первой инстанции: исполнение (civil-exec), материалы и заявления (claim-…) — не оно
+const MOS_I1 = /^(first-)?(civil|criminal|admin|kas)$/;
+// вид дела первой инстанции: «admin» районного суда — КоАП (05-), «first-admin» Мосгорсуда — КАС (3а-)
+const mosVid1 = k => (/criminal/.test(k) ? 'Уголовное' : /civil/.test(k) ? 'Гражданское' : /kas|^first-admin/.test(k) ? 'КАС' : k === 'admin' ? 'КоАП' : '');
+// суд в адресе «https://mos-gorsud.ru/rs/tverskoj/» — как его называет поиск портала; '' — адрес не суда
+const mosAlias = s => { const m = String(s || '').match(/^https:\/\/mos-gorsud\.ru\/(?:(mgs)|rs\/([a-z]{3,30}))\/?$/); return m ? m[1] || m[2] : ''; };
+// портал пишет «02-0005/2026», в деле бывает «2-5/2026» — это один номер
+const mosNoKey = s => String(s || '').replace(/\s+/g, '').toLowerCase().replace(/^0+(?=\d)/, '').replace(/-0+(?=\d)/, '-');
 const mosVid = k => (/criminal/.test(k) ? 'Уголовное' : /civil/.test(k) ? 'Гражданское' : /kas/.test(k) ? 'КАС' : /^review/.test(k) ? 'КоАП' : '');
-async function mosUidSearch(uid, left) {
-  const open = MOS_SITE + '/search?formType=fullForm&uid=' + uid, r = { inst: 'ap', site: 'mos-gorsud.ru', q: 'mos', state: '', rows: [], part: false, open };
+// v3.58: first — { no, alias }: дело первой инстанции; номер есть — ищется по суду и номеру, нет — по УИД
+async function mosUidSearch(uid, left, first) {
+  const byNo = first && first.no ? first.no : '';
+  const open = MOS_SITE + '/search?formType=fullForm' + (byNo ? '&courtAlias=' + first.alias + '&caseNumber=' + encodeURIComponent(byNo) : '&uid=' + uid), r = { inst: first ? 'i1' : 'ap', site: 'mos-gorsud.ru', q: 'mos', state: '', rows: [], part: false, open, ...(byNo ? { no: byNo } : {}) };
   const get = async u => { for (let i = 0; ; i++) { if (left() < 3000) throw new Error('время поиска истекло'); const p = await fetchPageSmart(u, Math.min(45000, left())); if (!courtBusy(p) && p.status !== 429) { if (p.status >= 400) throw new Error('сайт не отдал страницу (HTTP ' + p.status + ')'); return p; } if (i >= 2) throw new Error('сайт суда временно не отвечает (перегружен) — повторите позже'); await sleep(Math.min(2000 + i * 2000, Math.max(0, left()))); } };
   try {
     const all = []; let full = false;
@@ -1517,13 +1529,15 @@ async function mosUidSearch(uid, left) {
     // жалобы и дела вышестоящей инстанции; остальное — первая инстанция и материалы; незнакомый раздел — список не полон
     if (all.some(x => !MOS_UP.test(x.kind) && !MOS_LOW.test(x.kind))) full = false;
     let cards = 0;
-    for (const x of all.filter(x => MOS_UP.test(x.kind))) {
+    // по номеру портал ищет и похожие: берётся тот же номер того же суда; прежний номер дела портал показывает рядом с новым
+    const mine = x => !byNo || ([x.no].concat(x.also || []).some(n => mosNoKey(n) === mosNoKey(byNo)) && new URL(x.url).pathname.startsWith(first.alias === 'mgs' ? '/mgs/' : '/rs/' + first.alias + '/'));
+    for (const x of all.filter(x => (first ? MOS_I1 : MOS_UP).test(x.kind) && mine(x))) {
       let date = '', sure = false, priv = false;
       if (cards < MOS_UID_CARDS) { cards++; try { const c = await get(x.url), text = mcText(visibleHtml(c.text)), own = (text.match(/Уникальный идентификатор дела\s*:?\s*(\d{2}[A-Z]{2}\d{4}-\d{2}-\d{4}-\d{6}-\d{2})/i) || [])[1] || '';
         // портал искал по УИД, а в карточке — другой: не наше дело и не «дела нет»
-        if (own && own.toUpperCase() !== uid) { full = false; continue; }
-        sure = !!own; priv = /частная жалоба/i.test(text); date = (text.match(/Дата поступления[а-яё ]{0,60}:?\s*(\d{2}\.\d{2}\.\d{4})/i) || [])[1] || ''; } catch (e) { /* без даты и УИД: программа спросит */ } }
-      r.rows.push({ no: x.no, claim: '', date, sure, priv, vid: mosVid(x.kind), info: [x.court, x.cat, priv ? 'частная жалоба' : ''].filter(Boolean).join('; ').slice(0, 300), url: x.url });
+        if (!byNo && own && own.toUpperCase() !== uid) { full = false; continue; }
+        sure = !!own; priv = !first && /частная жалоба/i.test(text); date = (text.match(/Дата поступления[а-яё ]{0,60}:?\s*(\d{2}\.\d{2}\.\d{4})/i) || (first && text.match(/Дата регистрации\s*:?\s*(\d{2}\.\d{2}\.\d{4})/i)) || [])[1] || ''; } catch (e) { /* без даты и УИД: программа спросит */ } }
+      r.rows.push({ no: x.no, claim: '', date, sure, priv, vid: first ? mosVid1(x.kind) : mosVid(x.kind), ...(first ? { who: x.sides.join(' ').slice(0, 600) } : {}), info: [x.court, x.cat, priv ? 'частная жалоба' : ''].filter(Boolean).join('; ').slice(0, 300), url: x.url });
     }
     r.part = !full; r.state = r.rows.length ? 'found' : full ? 'none' : 'error'; if (r.state === 'error') r.err = 'список дел прочитан не полностью';
   } catch (e) { r.state = 'error'; r.rows = []; r.err = errText(e); }
@@ -1533,11 +1547,11 @@ async function uidSearch(body) {
   const uid = String(body.uid || '').trim().toUpperCase();
   const noOf = x => (x && x.no !== undefined ? String(x.no).replace(/\s+/g, '') : ''), sure = US_UID.test(uid);
   if (!sure && !(Array.isArray(body.items) && body.items.some(noOf))) return { ok: false, error: 'УИД не распознан' };
-  const items = (Array.isArray(body.items) ? body.items : []).filter(x => x && (noOf(x) ? US_NO_Q.includes(x.q) && US_NO.test(noOf(x)) : sure) && (x.q === 'mos' ? x.inst === 'ap' && hostOf(x.site) === 'mos-gorsud.ru' : Object.prototype.hasOwnProperty.call(US_TABLES, x.q) && hostKind(String(x.site || '')) === 'sudrf') && /^https:/.test(String(x.site))).slice(0, US_MAX);
+  const items = (Array.isArray(body.items) ? body.items : []).filter(x => x && (noOf(x) ? (US_NO_Q.includes(x.q) || (x.q === 'mos' && x.inst === 'i1' && !!mosAlias(x.site))) && US_NO.test(noOf(x)) : sure) && (x.q === 'mos' ? (x.inst === 'ap' || x.inst === 'i1') && hostOf(x.site) === 'mos-gorsud.ru' : Object.prototype.hasOwnProperty.call(US_TABLES, x.q) && hostKind(String(x.site || '')) === 'sudrf') && /^https:/.test(String(x.site))).slice(0, US_MAX);
   if (!items.length) return { ok: false, error: 'нет судов для поиска' };
   const started = Date.now();
   const out = await Promise.all(items.map(async it => {
-    if (it.q === 'mos') return mosUidSearch(uid, () => US_BUDGET_MS - (Date.now() - started));
+    if (it.q === 'mos') return mosUidSearch(uid, () => US_BUDGET_MS - (Date.now() - started), it.inst === 'i1' ? { no: noOf(it), alias: mosAlias(it.site) } : null);
     const r = { inst: String(it.inst || '').slice(0, 10), site: hostOf(it.site), q: it.q, state: '', rows: [], open: uidSearchUrl(it.site, it.q, uid, 1, noOf(it)), ...(noOf(it) ? { no: noOf(it) } : {}) };
     try {
       const cap = capOf(it.cap), what = noOf(it) ? { no: noOf(it) } : { uid }; let nv = cap && cap.v ? cap.v : '';
