@@ -10,6 +10,7 @@
 //  v173: события хранят crmNumber — точная привязка к делу CRM (коллектор v3.6)
 //  v179: запись базы быстрее — независимые операции с хранилищем идут одновременно (при небольшом таймауте функции 178
 //  не успевал: «сервер не ответил»); порядок, от которого зависит сохранность, прежний.
+//  v218: отказ Почты по токену — сказано, если это токен другого сервиса («API Отправки» вместо «API Трекинга»); логин и пароль — как прежде
 //  v217: судебный акт — полным текстом (до 200 000 знаков) и файлом Word; коллектор 3.48
 //  v216: онлайн-запись — заявка не пропускается, перенос приёма, устаревший ответ; Почта — чужая история не приписывается
 //  v215: напоминания — повтор при сбое Telegram; список со старой базы не заменяет более новый
@@ -378,7 +379,7 @@ module.exports.handler = async function (event, context) {
     // v198: «готовность» учитывает файл настроек
     await cfgLoad();
     return reply({
-      ok: true, service: 'CRM Адвоката — личный сервер', module: 'lichny-server', ver: 217,
+      ok: true, service: 'CRM Адвоката — личный сервер', module: 'lichny-server', ver: 218,
       ready: readiness()
     });
   }
@@ -411,7 +412,7 @@ module.exports.handler = async function (event, context) {
     if (body.action === 'cfgput') return reply(await cfgPut(body));
     if (body.action === 'tgfind') return reply(await tgFind());
     if (body.action === 'tgtest') return reply(await tgTest());
-    if (body.action === 'ping')  return reply({ ok: true, ready: readiness(), ver: 217, org: true, aiNoLog: true, pochtaToken: true, cal: true, ask: true, askCats: true, casePage: true, casePageReg: true, casePageGen: true, casePageGuard: true, ical: true, cfg: true, cfgReset: true });
+    if (body.action === 'ping')  return reply({ ok: true, ready: readiness(), ver: 218, org: true, aiNoLog: true, pochtaToken: true, cal: true, ask: true, askCats: true, casePage: true, casePageReg: true, casePageGen: true, casePageGuard: true, ical: true, cfg: true, cfgReset: true });
     if (body.action === 'track') return reply(await trackBarcodes(body.barcodes || []));
     if (body.action === 'ics')   return reply(await publishIcs(body.ics));
     if (body.action === 'calcheck') return reply(await calCheck());
@@ -620,6 +621,21 @@ function restShape(j) {
   if (arr) return 'ответ по токену: отправлений ' + arr.length + (arr[0] ? ', поля: ' + keys(arr[0]) : '');
   return 'ответ по токену без операций, поля: ' + (keys(j) || 'нет');
 }
+// v218: у «Почты Бизнес» два токена. «Токен авторизации» (адрес otpravka-api.pochta.ru) — для оформления посылок, отслеживание его не принимает (403), и
+// человек не понимает почему (снимок коллеги 30.12.2026). Чужой токен «API Отправки» не знает: «token value not found»; свой узнаёт — просит ключ
+// пользователя (код 1011). Спрашивается один раз на токен, только после отказа отслеживания, и только у самой Почты
+const SEND_API = { token: '', yes: false };
+async function isSendApiToken(token) {
+  if (SEND_API.token === token) return SEND_API.yes;
+  const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), 8000);
+  try {
+    const r = await fetch('https://otpravka-api.pochta.ru/1.0/settings', { method: 'GET', headers: { Authorization: 'AccessToken ' + token, Accept: 'application/json;charset=UTF-8' }, signal: ctl.signal });
+    const text = await r.text(), yes = !/token value not found/i.test(text) && (r.status === 200 || /ILLEGAL_CREDENTIALS|"1011"/.test(text));
+    if (r.status < 500 && r.status !== 429) { SEND_API.token = token; SEND_API.yes = yes; }
+    return yes;
+  } catch (e) { return false; }
+  finally { clearTimeout(timer); }
+}
 async function trackRest(barcode) {
   barcode = String(barcode || '').replace(/[^0-9A-Za-z]/g, '');
   const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), 15000);
@@ -630,6 +646,7 @@ async function trackRest(barcode) {
     text = await resp.text();
   } catch (e) { return { list: [], err: 'Почта (токен) не ответила: ' + scrub(e && e.message || e) }; }
   finally { clearTimeout(timer); }
+  if ((resp.status === 401 || resp.status === 403) && await isSendApiToken(cv('POCHTA_TOKEN'))) return { list: [], denied: true, err: 'Почта не приняла токен: он от «API Отправки», а нужен токен «API Трекинга» — в кабинете «Почта Бизнес» это другой раздел, адрес сервиса там postapi.pochta.ru' };
   if (resp.status === 401 || resp.status === 403) return { list: [], denied: true, err: 'Почта не приняла токен API трекинга (ответ ' + resp.status + ') — проверьте токен в «Настройках» otpravka.pochta.ru' };
   let j = null; try { j = JSON.parse(text || 'null'); } catch (e) { j = null; }
   if (!resp.ok) return { list: [], err: 'Почта (токен) ответила ' + resp.status + (j && (j.message || j.error) ? ': ' + scrub(String(j.message || j.error)).slice(0, 160) : '') };
