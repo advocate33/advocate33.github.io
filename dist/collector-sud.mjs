@@ -24,6 +24,7 @@
 //
 //  Требуется Node.js 18+ (https://nodejs.org, версия LTS). Зависимостей нет.
 //
+//  v3.62: вместо списка дел сайт суда показал сбой своей базы (не успела выполнить поиск) — «перегружен, повторите», а не «не распознана» (O-486).
 //  v3.61: в действии links строка ФНС без числа фирм — «не прочитано», а не «фирм нет» (O-502).
 //  v3.60: действие links — связи компании: руководители и участники (выписка ЕГРЮЛ), учреждённые компании и фирмы человека (pb.nalog.ru); O-502.
 //  v3.59: код с картинки — русские буквы, свежая картинка (cpt_ref), без пустых запросов после «нужен код»; листание дальше второй страницы (O-486).
@@ -134,7 +135,7 @@ import tls from 'node:tls';
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
 
-const COLLECTOR_VER = '3.61';
+const COLLECTOR_VER = '3.62';
 // v3.27 (аудит сборки 188, R6): сетевые послабления (самоподписанные и просроченные сертификаты, устаревший TLS у многих *.sudrf.ru) —
 // ТОЛЬКО у запросов к сайтам судов ГАС «Правосудие» и только через отдельный транспорт (courtDispatcher). Процесс целиком их больше не
 // получает: личный сервер (с кодом), хранилище (с IAM-токеном), Telegram, API Assist, СУДиДЕЛО и загрузка обновлений проверяют сертификаты.
@@ -908,7 +909,9 @@ const DOWN_RE = /Информация\s+временно\s+недоступна/
 const DOWN_HEAD = /СУДЕБНОЕ\s+ДЕЛОПРОИЗВОДСТВО\s*Информация\s+временно\s+недоступна/i;
 const courtDown = p => !!p && p.status < 400 && DOWN_RE.test(String(p.text || '')) && (h => (x => DOWN_HEAD.test(x) || (DOWN_RE.test(x) && !/<table\b|name_op=case\b/i.test(h)))(stripTags(h).replace(/&nbsp;/g, ' ')))(visibleHtml(p.text));
 const DOWN_TXT = 'сайт суда временно не отдаёт сведения о делах — повторите позже';
-const courtBusy = p => { if (!p) return false; if ([502, 503, 504].includes(p.status) || courtDown(p)) return true; if (p.status >= 400 || String(p.text || '').length > 20000) return false;
+// v3.62: Ульяновский областной суд 30.12.2026 — страница с кодом 200, вместо результатов — текст запроса к базе «QUERY: select …» и сбой по времени
+const COURT_DB = /={20,}(?:\s|<[^>]*>)*QUERY:(?:\s|<[^>]*>)*select\b/i, courtDbErr = p => p.status < 400 && COURT_DB.test(String(p.text || ''));
+const courtBusy = p => { if (!p) return false; if ([502, 503, 504].includes(p.status) || courtDown(p) || courtDbErr(p)) return true; if (p.status >= 400 || String(p.text || '').length > 20000) return false;
   return /(?:ошибка|error|http)\s*:?\s*50[234](?!\d)|50[234]\s+(?:service|bad gateway|gateway)|временно (?:недоступ|не доступ)/i.test(stripTags(visibleHtml(p.text)).slice(0, 2000)); };
 // v3.4: один повтор после паузы при сетевом сбое (таймаут, обрыв) — сайты судов часто отвечают со второго раза; v3.39: и при 503
 async function fetchPageRetry(url, timeoutMs, logf, pauseMs) {
@@ -1478,6 +1481,7 @@ async function courtSearch(body) {
         const blocked = pageBlocked(r.text);
         // мелочь 12: страница капчи приходит с кодом 200 — так и сказано
         if (r.status >= 400 || blocked) { errors.push({ site, err: blocked ? 'похоже на капчу/блокировку' : 'сайт не отдал страницу (HTTP ' + r.status + ')' }); continue; }
+        if (courtBusy(r)) { errors.push({ site, err: 'сайт суда временно не отвечает (перегружен) — повторите позже' }); continue; }
         const found = parseSearchResults(r.text, r.url || url);
         if (!found.length && (CAP_BAD.test(r.text) || !/данных по запросу не (обнаружено|найдено)/i.test(stripTags(r.text)))) { const c = CAP_RE.test(r.text); errors.push({ site, err: c ? 'сайт просит код с картинки' : 'страница не распознана', ...(c ? { cap: true } : {}) }); continue; }
         for (const x of found) results.push(Object.assign({ site: new URL(site).hostname }, x)); } }
