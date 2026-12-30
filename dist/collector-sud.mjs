@@ -24,6 +24,7 @@
 //
 //  Требуется Node.js 18+ (https://nodejs.org, версия LTS). Зависимостей нет.
 //
+//  v3.60: действие links — связи компании: руководители и участники (выписка ЕГРЮЛ), учреждённые компании и фирмы человека (pb.nalog.ru); O-502.
 //  v3.59: код с картинки — русские буквы, свежая картинка (cpt_ref), без пустых запросов после «нужен код»; листание дальше второй страницы (O-486).
 //  v3.58: портал судов Москвы — дело первой инстанции по УИД и по суду с номером (O-487).
 //  v3.57: провозглашение приговора — заседание; участников в карточке — до 40; суд без сервера № 1 (O-487).
@@ -130,8 +131,9 @@ import { fileURLToPath } from 'node:url';
 import dns from 'node:dns';
 import tls from 'node:tls';
 import crypto from 'node:crypto';
+import zlib from 'node:zlib';
 
-const COLLECTOR_VER = '3.59';
+const COLLECTOR_VER = '3.60';
 // v3.27 (аудит сборки 188, R6): сетевые послабления (самоподписанные и просроченные сертификаты, устаревший TLS у многих *.sudrf.ru) —
 // ТОЛЬКО у запросов к сайтам судов ГАС «Правосудие» и только через отдельный транспорт (courtDispatcher). Процесс целиком их больше не
 // получает: личный сервер (с кодом), хранилище (с IAM-токеном), Telegram, API Assist, СУДиДЕЛО и загрузка обновлений проверяют сертификаты.
@@ -2755,7 +2757,8 @@ const egTxt = (v, n) => String(v == null ? '' : v).replace(/\s+/g, ' ').trim().s
 function egRow(r) {
   return { type: r.k === 'fl' ? 'ip' : 'org', name: egTxt(r.n), short: egTxt(r.c), inn: egTxt(r.i, 12), ogrn: egTxt(r.o, 15), kpp: egTxt(r.p, 9), reg: egDate(r.r), end: egDate(r.e), void: egDate(r.v), head: egTxt(r.g), region: egTxt(r.rn, 120) };
 }
-async function egrul(body) {
+// raw — для разбора внутри коллектора (links): файл через облако не проходит, предел больше
+async function egrul(body, raw) {
   const inn = String((body && body.inn) || '').replace(/\D/g, ''), till = Date.now() + 45000, left = () => till - Date.now(), bad = error => ({ ok: false, error, ver: COLLECTOR_VER });
   if (!innCheck(inn)) return bad('ИНН указан с ошибкой: 10 цифр у организации, 12 — у ИП');
   let rows;
@@ -2778,10 +2781,116 @@ async function egrul(body) {
     let st; do { await sleep(EG_TURN_MS); st = await egJson('vyp-status/' + t + '?r=' + Date.now(), left); } while (st.status === 'wait');
     if (st.status !== 'ready') throw new Error('ФНС не подготовила выписку — повторите запрос');
     const f = await egGet('vyp-download/' + t, left); if (!f.ok || f.buf.subarray(0, 5).toString('latin1') !== '%PDF-') throw new Error('ФНС не отдала файл выписки (HTTP ' + f.status + ')');
+    if (raw) { if (f.buf.length > LK_PDF_MAX) throw new Error('выписка слишком большая'); out.buf = f.buf; return out; }
     if (f.buf.length > EG_PDF_MAX) throw new Error('выписка больше 2,5 МБ и через облако не проходит — возьмите её на сайте ФНС');
     out.pdf = f.buf.toString('base64');
   } catch (e) { out.pdfError = errText(e); }
   return out;
+}
+// v3.60 (O-502): связи компании. Наружу уходит только ИНН, по запросу программы; ответ нигде не сохраняется.
+// Руководители и участники — из выписки ЕГРЮЛ (у части организаций доступ к ним ограничен); «кто где руководит и участвует» — сервис ФНС
+// «Прозрачный бизнес» (pb.nalog.ru, «Участие в ЮЛ») по ИНН человека или организации. По фамилии не ищется: люди сопоставляются только по ИНН.
+// Каждая часть отвечает за себя: state ok — прочитано целиком, part — показано не всё, hidden — доступ ограничен, none — в выписке раздела нет,
+// unread — не прочитано (error — почему). Сбой никогда не выглядит как «связей нет». Код с картинки не обходится.
+const LK_PDF_MAX = 15000000, PB_BASE = 'https://pb.nalog.ru/', PB_PAGES = 3, PB_CAPTCHA = 'ФНС просит ввести код с картинки — повторите позже или откройте pb.nalog.ru';
+// ── текст выписки ФНС: PDF 1.4 без сжатых объектов, у каждого шрифта таблица ToUnicode ──
+function lkPdf(b) {
+  const s = b.toString('latin1'), objs = new Map();
+  for (const m of s.matchAll(/(?:^|[\r\n])(\d+) 0 obj\b/g)) { const a = m.index + m[0].length; objs.set(m[1], [a, s.indexOf('endobj', a)]); }
+  const dict = id => { const o = objs.get(id); if (!o) return ''; const t = s.slice(o[0], o[1]), k = t.search(/stream\r?\n/); return k < 0 ? t : t.slice(0, k); };
+  const body = id => { const o = objs.get(id), m = o && /stream\r?\n/.exec(s.slice(o[0], o[1])); if (!m) return ''; try { return zlib.inflateSync(b.subarray(o[0] + m.index + m[0].length), { finishFlush: zlib.constants.Z_SYNC_FLUSH, maxOutputLength: 8000000 }).toString('latin1'); } catch (e) { return ''; } };
+  const maps = new Map(), cmap = id => {
+    if (maps.has(id)) return maps.get(id); const c = new Map(), d = dict(id), t = body((d.match(/\/ToUnicode (\d+) 0 R/) || [])[1]); c.bold = /Bold/i.test(d);
+    for (const m of t.matchAll(/<([0-9a-f]{4})><([0-9a-f]{4})><([0-9a-f]{4})>/gi)) for (let i = parseInt(m[1], 16), e = parseInt(m[2], 16), u = parseInt(m[3], 16); i <= e; i++, u++) c.set(i, String.fromCharCode(u));
+    maps.set(id, c); return c;
+  };
+  const ESC = { n: '\n', r: '\r', t: '\t', b: '\b', f: '\f' }, str = (t, c) => { const v = t.replace(/\\([0-7]{1,3}|\r\n|[\s\S])/g, (m, x) => /^[0-7]/.test(x) ? String.fromCharCode(parseInt(x, 8)) : ESC[x] !== undefined ? ESC[x] : /^[\r\n]/.test(x) ? '' : x); let o = ''; for (let i = 0; i + 1 < v.length; i += 2) o += c.get(v.charCodeAt(i) << 8 | v.charCodeAt(i + 1)) || '\ufffd'; return o; };
+  const out = [], seen = new Set(), walk = id => { if (!id || seen.has(id)) return []; seen.add(id); const d = dict(id), k = d.match(/\/Kids\s*\[([^\]]*)\]/); return k ? [...k[1].matchAll(/(\d+) 0 R/g)].flatMap(x => walk(x[1])) : [id]; };
+  for (const id of walk((dict((s.match(/\/Root (\d+) 0 R/) || [])[1]).match(/\/Pages (\d+) 0 R/) || [])[1])) {
+    const d = dict(id), fonts = {}; for (const m of ((d.match(/\/Font\s*<<([^>]*)>>/) || [])[1] || '').matchAll(/\/(\w+) (\d+) 0 R/g)) fonts[m[1]] = cmap(m[2]);
+    const c = [...((d.match(/\/Contents\s*(\[[^\]]*\]|\d+ 0 R)/) || [])[1] || '').matchAll(/(\d+) 0 R/g)].map(x => body(x[1])).join('\n'); let f = null, x = 0, y = 0;
+    for (const m of c.matchAll(/[\d.-]+ [\d.-]+ [\d.-]+ [\d.-]+ ([\d.-]+) ([\d.-]+) Tm|\/(\w+) [\d.]+ Tf|\(((?:\\[\s\S]|[^\\()])*)\)\s*Tj/g)) {
+      if (m[1] !== undefined) { x = +m[1]; y = +m[2]; } else if (m[3]) f = fonts[m[3]] || null; else if (f && y > 45) { const v = str(m[4], f).replace(/\s+/g, ' ').trim(); if (v) out.push({ x, y, t: v, b: f.bold }); }
+    }
+  }
+  return out;
+}
+// таблица выписки: разделы → строки { k: подпись, v: значение }; n — номер участника внутри раздела, hid — «Доступ к сведениям ограничен»
+function lkSections(items) {
+  const out = []; let sec = null, row = null, part = null, head = false;
+  const open = t => { sec = { t, parts: [] }; part = null; row = null; out.push(sec); }, need = () => { if (!part) { part = { n: 0, hid: false, rows: [] }; sec.parts.push(part); } return part; };
+  for (const i of items) {
+    // номер участника набран тем же жирным, что заголовок раздела
+    if (i.b) { const num = /^\d{1,4}$/.test(i.t); if (head && !num) { sec.t += ' ' + i.t; continue; } head = false; if (num && sec) { part = { n: Number(i.t), hid: false, rows: [] }; sec.parts.push(part); row = null; continue; } open(i.t); head = true; continue; }
+    head = false; if (!sec) continue;
+    if (/Доступ к сведениям ограничен/i.test(i.t)) { need().hid = true; row = null; continue; }
+    if (i.x < 92 && /^\d{1,5}$/.test(i.t)) { row = { k: '', v: '' }; need().rows.push(row); continue; }
+    if (!row) continue; if (i.x >= 300) row.v += (row.v ? ' ' : '') + i.t; else row.k += (row.k ? ' ' : '') + i.t;
+  }
+  return out;
+}
+const lkVal = (p, re) => egTxt((p.rows.find(r => re.test(r.k)) || {}).v);
+function lkPart(p) {
+  const fio = lkVal(p, /^Фамилия/i), name = fio || lkVal(p, /наименование/i), inn = lkVal(p, /^ИНН/i).replace(/\D/g, '').slice(0, 12), share = lkVal(p, /размер доли/i);
+  return { type: fio ? 'person' : 'org', name, inn: innCheck(inn) ? inn : '', ogrn: lkVal(p, /^ОГРН/i).replace(/\D/g, '').slice(0, 15), post: lkVal(p, /^Должность/i), share: /^\d+([.,]\d+)?$/.test(share) ? share.replace('.', ',') : '', bad: p.rows.some(r => /недостовер/i.test(r.k + ' ' + r.v)) };
+}
+function lkTable(sections, re) {
+  const parts = sections.filter(x => re.test(x.t)).flatMap(x => x.parts); if (!parts.length) return { state: 'none', list: [] };
+  const list = parts.filter(p => !p.hid).map(lkPart), hidden = parts.length - list.length, odd = list.filter(x => !x.name).length;
+  return { state: hidden === parts.length ? 'hidden' : hidden || odd ? 'part' : 'ok', hidden, odd, list: list.filter(x => x.name) };
+}
+// 30.12.2026, живая проба: без пауз сервис после десятка запросов просит код; с паузой 1,2–1,5 с — не просил. Запросы идут по одному
+const PB_GAP_MS = Math.min(3000, Number(ENV.PB_GAP_MS) || 1500); let pbLast = 0;
+async function pbPost(o, left) {
+  const gap = pbLast + PB_GAP_MS - Date.now(); if (gap > 0) await sleep(gap); pbLast = Date.now();
+  const ms = Math.min(20000, left()); if (ms < 500) throw new Error('сервис ФНС не успел ответить');
+  const ctrl = new AbortController(), timer = setTimeout(() => ctrl.abort(), ms);
+  try {
+    const r = await fetch(PB_BASE + 'search-proc.json', { method: 'POST', signal: ctrl.signal, headers: { 'User-Agent': 'Mozilla/5.0 (compatible; collector)', 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8', 'X-Requested-With': 'XMLHttpRequest', Referer: PB_BASE + 'search.html' }, body: new URLSearchParams(o).toString() });
+    const j = jsonOf(await r.text());
+    if (j && (j.captchaRequired === true || (j.ERRORS && Object.keys(j.ERRORS).some(k => /captcha/i.test(k))))) throw new Error(PB_CAPTCHA);
+    if (j && j.ERRORS) throw new Error('ФНС: ' + String([].concat(...Object.values(j.ERRORS))[0] || 'запрос не принят').slice(0, 160));
+    if (!r.ok || !j) throw new Error('сервис ФНС ответил не так, как ожидалось (HTTP ' + r.status + ')'); return j;
+  } catch (e) { throw ctrl.signal.aborted ? new Error('сервис ФНС не ответил вовремя') : e instanceof TypeError ? new Error('нет связи с сервисом ФНС: ' + errText(e)) : e; }
+  finally { clearTimeout(timer); }
+}
+// ответ готовится не сразу: пока нужной таблицы нет, это «ещё не готово», а не пустой список
+async function pbFind(o, keys, left) {
+  const q = await pbPost({ page: '1', pageSize: '100', pbCaptchaToken: '', token: '', ...o }, left); if (!q.id) throw new Error('сервис ФНС не принял запрос');
+  for (let i = 0; i < 8; i++) { const b = await pbPost({ id: q.id, method: 'get-response' }, left); if (keys.every(k => b[k] && Array.isArray(b[k].data))) return b; }
+  throw new Error('сервис ФНС не подготовил ответ — повторите позже');
+}
+const pbFirm = x => ({ name: egTxt(x.namec) || egTxt(x.namep), full: egTxt(x.namep), inn: egTxt(x.inn, 12), ogrn: egTxt(x.ogrn, 15), reg: egDate(x.dtreg), region: egTxt(x.regionname, 120), st: String(x.sulst_ex || '') === '10' && String(x.pr_liq || '0') === '0' ? '' : egTxt(x.sulst_name_ex, 160) || (String(x.pr_liq || '0') !== '0' ? 'ликвидация' : 'состояние не указано'), bad: String(x.invalid || '0') !== '0' });
+// фирмы, где этот ИНН — руководитель (upr) или участник (uchr). total — сколько фирм насчитала сама ФНС: меньше прочитано — «показано не всё»
+async function pbRole(inn, found, k, left) {
+  try {
+    const t = found[k], own = t.data.filter(x => String(x.inn || '') === inn); if (t.data.length && !own.length) throw new Error('ответ ФНС не о том ИНН');
+    const by = new Map(); let total = 0, more = false;
+    for (const x of own.slice(0, 5)) {
+      total += Number(x.ul_cnt) || 0; if (!(Number(x.ul_cnt) > 0)) continue; if (!x.token) throw new Error('ФНС не дала список фирм');
+      for (let page = 1; page <= PB_PAGES; page++) {
+        const b = await pbFind({ mode: 'search-ul', queryUpr: inn, uprType1: '1', uprType0: '1', queryUl: String(x.name || ''), token: String(x.token), page: String(page) }, ['ul'], left);
+        for (const f of b.ul.data) { const v = pbFirm(f); if (v.name || v.inn) by.set(v.ogrn || v.inn || v.name, v); }
+        more = !!b.ul.hasMore; if (!more) break;
+      }
+    }
+    const list = [...by.values()]; if (total && !list.length) throw new Error('ФНС насчитала фирм: ' + total + ', но список не отдала');
+    return { state: more || own.length > 5 || list.length < total ? 'part' : 'ok', total: Math.max(total, list.length), list };
+  } catch (e) { return { state: 'unread', error: errText(e), list: [] }; }
+}
+async function pbLinks(inn, keys, left) {
+  try { const f = await pbFind({ mode: 'search-upr-uchr', queryUpr: inn, uprType1: '1', uprType0: '1' }, keys, left), out = {}; for (const k of keys) out[k] = await pbRole(inn, f, k, left); return out; }
+  catch (e) { return Object.fromEntries(keys.map(k => [k, { state: 'unread', error: errText(e), list: [] }])); }
+}
+async function links(body) {
+  const inn = String((body && body.inn) || '').replace(/\D/g, ''), till = Date.now() + 50000, left = () => till - Date.now(), at = new Date().toISOString();
+  if (!innCheck(inn)) return { ok: false, error: 'ИНН указан с ошибкой: 10 цифр у организации, 12 — у человека', ver: COLLECTOR_VER };
+  if (inn.length === 12) { const p = await pbLinks(inn, ['upr', 'uchr'], left); return { ok: true, kind: 'person', inn, head: p.upr, founder: p.uchr, at, ver: COLLECTOR_VER }; }
+  const [e, p] = await Promise.all([egrul({ inn, pdf: true }, true), pbLinks(inn, ['upr', 'uchr'], left)]), out = { ok: true, kind: 'org', inn, rec: e.rec || null, heads: null, founders: null, subs: p.uchr, managed: p.upr, at, ver: COLLECTOR_VER };
+  if (e.ok && !e.found) return { ...out, found: 0, heads: { state: 'none', list: [] }, founders: { state: 'none', list: [] } };
+  let S = null, err = e.ok ? e.pdfError || '' : e.error; if (e.buf) { try { S = lkSections(lkPdf(e.buf)); } catch (x) { S = null; } if (!S || S.length < 4) { S = null; err = 'выписка не разобрана'; } }
+  const no = () => ({ state: 'unread', error: err || 'выписка не получена', list: [] });
+  out.heads = S ? lkTable(S, /без доверенности действовать/i) : no(); out.founders = S ? lkTable(S, /Сведения об участниках|об учредителях/i) : no(); return out;
 }
 // ── v3.45 (O-380): материалы по УИД после решения ──
 // Файл состояния: { '<УИД>|<сайт>': { ok, tried, state, err, rows: [{ id, no, date, kind, subj, url, at }] } }. Имён в нём нет.
@@ -2956,6 +3065,7 @@ export async function handler(event, context) {
       if (d.action === 'courtfee') return fnResp(200, await courtFee(d.body, context));
       // v3.40 (O-319, п. 4): ЕГРЮЛ / ЕГРИП по ИНН
       if (d.action === 'egrul') return fnResp(200, await egrul(d.body));
+      if (d.action === 'links') return fnResp(200, await links(d.body));
       return fnResp(400, { ok: false, error: 'unknown_action' });
     }
     // v3.45 (O-380): материалы — до сбора дел, коротко: после него времени может не остаться
