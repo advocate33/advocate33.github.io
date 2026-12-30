@@ -24,6 +24,7 @@
 //
 //  Требуется Node.js 18+ (https://nodejs.org, версия LTS). Зависимостей нет.
 //
+//  v3.59: код с картинки — русские буквы, свежая картинка (cpt_ref), без пустых запросов после «нужен код»; листание дальше второй страницы (O-486).
 //  v3.58: портал судов Москвы — дело первой инстанции по УИД и по суду с номером (O-487).
 //  v3.57: провозглашение приговора — заседание; участников в карточке — до 40; суд без сервера № 1 (O-487).
 //  v3.56: участник, чьё имя начинается словом роли («Прокурор … района»), имя до 400 знаков,
@@ -130,7 +131,7 @@ import dns from 'node:dns';
 import tls from 'node:tls';
 import crypto from 'node:crypto';
 
-const COLLECTOR_VER = '3.58';
+const COLLECTOR_VER = '3.59';
 // v3.27 (аудит сборки 188, R6): сетевые послабления (самоподписанные и просроченные сертификаты, устаревший TLS у многих *.sudrf.ru) —
 // ТОЛЬКО у запросов к сайтам судов ГАС «Правосудие» и только через отдельный транспорт (courtDispatcher). Процесс целиком их больше не
 // получает: личный сервер (с кодом), хранилище (с IAM-токеном), Telegram, API Assist, СУДиДЕЛО и загрузка обновлений проверяют сертификаты.
@@ -1349,9 +1350,22 @@ function courtSearchUrl(site, name) {
 // v3.49 (O-486): проверочный код вводит человек. cap — { id: номер картинки, code: что введено }; другое в адрес не попадает
 const CAP_RE = /неверно указан проверочный код|captcha|провер(очн|яющ)\S* (код|числ)|код с картинки/i;
 const CAP_BAD = /неверно указан проверочный код/i;
-const capOf = v => { const id = String((v && v.id) || ''), code = String((v && v.code) || '').trim(); const ns = id.match(/^n-([ARB])([tc])-([0-9A-Za-z,_-]{8,200})$/), c = /^[0-9A-Za-z]{3,10}$/.test(code); return c && ns ? { id: ns[3], code, v: ns[1], tok: ns[2] === 't' } : c && /^[0-9A-Za-z,-]{8,128}$/.test(id) ? { id, code } : null; };
-const capUrl = (url, cap) => (url && cap ? url + '&captcha=' + cap.code + (cap.tok ? '&captcha_token=' : '&captchaid=') + cap.id : url);
+const capOf = v => { const id = String((v && v.id) || ''), code = String((v && v.code) || '').trim(); const ns = id.match(/^n-([ARB])([tc])-([0-9A-Za-z,_-]{8,200})$/), c = /^[0-9A-Za-zА-Яа-яЁё]{3,10}$/.test(code); return c && ns ? { id: ns[3], code, v: ns[1], tok: ns[2] === 't' } : c && /^[0-9A-Za-z,-]{8,128}$/.test(id) ? { id, code } : null; };
+const capUrl = (url, cap) => (url && cap ? url + '&captcha=' + cp1251Url(cap.code) + (cap.tok ? '&captcha_token=' : '&captchaid=') + cap.id : url);
 // картинка с формы поиска: { ok, img, id }; none — форма открылась, кода на ней нет
+// v3.59: страницу формы сайт нового образца отдаёт из кэша, код с её картинки уже не действует. Сама форма сразу запрашивает новую — name_op=cpt_ref.
+// → { img, token }; 'busy' — сайт не ответил; null — такого запроса на сайте нет
+async function capFresh(form) {
+  const u = new URL(form), srv = u.searchParams.get('srv_num') || '1', till = Date.now() + 40000;
+  for (let i = 0; i < 3 && (!i || till - Date.now() > 8000); i++) {
+    if (i) await sleep(Number(process.env.MC_PAUSE_MS) || 2000);
+    let p; try { p = await fetchPageSmart(`${u.origin}/modules.php?name=sud_delo&name_op=cpt_ref&nc=1&srv_num=${srv}&_t=${Date.now()}`, Math.min(30000, Math.max(5000, till - Date.now()))); } catch (e) { continue; }
+    if (courtBusy(p) || p.status === 429) continue;
+    const t = decodeEntities(String(p.text || '')).replace(/\\\//g, '/'), img = (t.match(/"image"\s*:\s*"(data:image\/(?:png|jpe?g|gif);base64,[A-Za-z0-9+\/=]{20,200000})"/) || [])[1], token = (t.match(/"token"\s*:\s*"([0-9A-Za-z,_-]{8,200})"/) || [])[1];
+    return img && token ? { img, token } : null;
+  }
+  return 'busy';
+}
 async function captchaForm(body) {
   const q = String(body.q || 'g1'), site = String(body.site || ''), t = Object.prototype.hasOwnProperty.call(US_TABLES, q) ? US_TABLES[q] : null;
   if (!t || !/^https:/.test(site) || hostKind(site) !== 'sudrf') return { ok: false, error: 'нет сайта суда *.sudrf.ru' };
@@ -1364,6 +1378,10 @@ async function captchaForm(body) {
     const ns = nsForm(p.text); if (ns && !ns.cap) return { ok: true, none: true, ver: COLLECTOR_VER };
     const id = ns ? ns.id : attr(tags.find(x => /^<input/i.test(x) && attr(x, 'name') === 'captchaid'), 'value'), m = tags.map(x => (/^<img/i.test(x) ? attr(x, 'src') : '')).map(x => x.match(/^data:\s*image\/(png|jpe?g|gif)\s*;\s*base64\s*,\s*([A-Za-z0-9+\/=\s]+)$/i)).find(Boolean);
     if (!id && !tags.some(x => /^<input/i.test(x) && attr(x, 'name') === 'captcha')) return /name=["']?(?:name_op|delo_id)\b/i.test(p.text) ? { ok: true, none: true, ver: COLLECTOR_VER } : { ok: false, error: 'форма поиска на сайте суда не распознана' };
+    if (ns && /^n-[ARB]t-/.test(id)) {
+      const f = await capFresh(url); if (f === 'busy') return { ok: false, error: 'сайт суда временно не отвечает (перегружен) — повторите позже' };
+      if (f) return { ok: true, site: hostOf(site), q, id: id.slice(0, 5) + f.token, img: f.img, ver: COLLECTOR_VER };
+    }
     const b64 = m ? m[2].replace(/\s/g, '') : ''; if (!b64 || b64.length > 200000 || !capOf({ id, code: '000' })) return { ok: false, error: 'картинка с кодом на сайте суда не распознана' };
     return { ok: true, site: hostOf(site), q, id, img: 'data:image/' + m[1].toLowerCase() + ';base64,' + b64, ver: COLLECTOR_VER };
   } catch (e) { return { ok: false, error: errText(e) }; }
@@ -1714,7 +1732,7 @@ function myCasesPage(html, url) {
   const tot = text.match(/Всего по запросу найдено\D{0,12}(\d+)/i), ab = text.match(/записи с\s*(\d+)\s*по\s*(\d+)/i), nx = [...String(html || '').matchAll(/<a\b[^>]*>/gi)].map(x => decodeEntities(x[0])).find(x => /title\s*=\s*["']?Следующая страница/i.test(x));
   const none = /данных по запросу не (обнаружено|найдено)/i.test(text), p = nx && nx.match(/[?&]page=(\d+)/), vn = nx && nx.match(/[?&]vnkod=([0-9A-Za-z]{4,12})/);
   // v3.54: новый образец — по 20 записей, ссылки листания без подписи «Следующая страница»
-  if (NS_RE.test(String(html || ''))) { const total = tot ? Number(tot[1]) : none ? 0 : -1, b = ab ? Number(ab[2]) : 0, nn = Math.floor(b / 20) + 1, l = b && b < total ? [...String(html).matchAll(/href\s*=\s*["']([^"']*[?&;]_page=(\d+)[^"']*)/gi)].find(x => Number(x[2]) === nn) : null;
+  if (NS_RE.test(String(html || ''))) { const total = tot ? Number(tot[1]) : none ? 0 : -1, b = ab ? Number(ab[2]) : 0, nn = Math.floor(b / 20) + 1, l = b && b < total ? [...String(html).matchAll(/href\s*=\s*["']([^"']*?[?&;]_page=(\d+)[^"']*)/gi)].find(x => Number(x[2]) === nn) : null;
     return { rows, bad, total, a: ab ? Number(ab[1]) : 0, b, next: l ? nn : 0, vn: l ? (decodeEntities(l[1]).match(/[?&]vnkod=([0-9A-Za-z]{4,12})/) || [])[1] || '' : '', srvs: [], size: 20, ns: true, state: rows.length || bad ? 'found' : none ? 'none' : 'unknown' }; }
   return { rows, bad, total: tot ? Number(tot[1]) : none ? 0 : -1, a: ab ? Number(ab[1]) : 0, b: ab ? Number(ab[2]) : 0, next: p ? Number(p[1]) : 0, vn: vn ? vn[1] : '', srvs: [...new Set([...String(html || '').matchAll(/srv_num=(\d)\b/g)].map(x => x[1]))].filter(x => x !== '0'),
     state: rows.length || bad ? 'found' : CAP_BAD.test(html) ? 'captcha' : none ? 'none' : /captcha|провер(очн|яющ)\S* (код|числ)|код с картинки/i.test(html) || pageBlocked(html) ? 'captcha' : 'unknown' };
@@ -1763,10 +1781,12 @@ async function myCases(body) {
     if (!courtBusy(p) && p.status !== 429) { if (p.status >= 400) throw new Error('сайт не отдал страницу (HTTP ' + p.status + ')'); if (NS_RE.test(p.text)) seenPages.set(url, p); return p; }
     if (i >= 2) throw new Error('сайт суда временно не отвечает (перегружен) — повторите позже'); await sleep(Math.min(2000 + i * 2000, Math.max(0, left())));
   } };
+  const asked = new Set();
   const one = async (it, i) => {
     const name = nameOf(it), mos = it.q === 'mos', cap = mos ? null : capOf(it.cap), urlOf = (srv, page, vn) => (mos ? mosCasesUrl(name, from, page) : nv ? nsUrl(it.site, nv, it.q, { name, from }, srv, page, vn) : myCasesUrl(it.site, it.q, name, from, srv, page, vn)); let nv = cap && cap.v ? cap.v : '';
     const srv = mcInt(it.srv, 9), first = mcInt(it.page, MC_PAGES); let vn = /^[0-9A-Za-z]{4,12}$/.test(String(it.vn || '')) ? String(it.vn) : '', page = first, seen = 0;
-    const r = out[i] = { site: hostOf(it.site), q: it.q, name, srv, page: first, state: '', full: false, total: -1, rows: [], next: null, srvs: [], err: '', open: urlOf(srv, 1, '') };
+    const r = out[i] = { site: hostOf(it.site), q: it.q, name, srv, page: first, state: '', full: false, total: -1, rows: [], next: null, srvs: [], err: '', open: urlOf(srv, 1, '') }, askKey = r.site + '|' + srv + '|' + (cap ? cap.id + cap.code : '');
+    if (asked.has(askKey)) { r.state = 'captcha'; r.err = 'сайт просит код с картинки'; return 0; }
     try {
       for (;;) {
         let url = capUrl(urlOf(srv, page, vn), cap), p = await get(url);
@@ -1791,7 +1811,7 @@ async function myCases(body) {
     } catch (e) { const gap = r.err; if (gap) r.gap = gap; if (e && e.time) { r.next = { page, vn }; if (!r.state) r.state = 'error'; r.err = 'не хватило времени'; } else { if (!r.rows.length) r.state = 'error'; r.err = errText(e); r.next = r.rows.length ? { page, vn } : null; } }
     // v3.54: общая картотека гражданских дел и КАС — строки своей, и после обрыва тоже; счёт — по ним
     if (nv && nsShared(nv, it.q)) { r.rows = r.rows.filter(x => nsKas(x.no) === (it.q[0] === 'p')); if (r.full) { r.total = r.rows.length; if (!r.rows.length) r.state = 'none'; } }
-    if (r.state === 'captcha') r.err = 'сайт просит код с картинки'; else if (r.state === 'unknown') r.err = 'страница не распознана';
+    if (r.state === 'captcha') { r.err = 'сайт просит код с картинки'; asked.add(askKey); } else if (r.state === 'unknown') r.err = 'страница не распознана';
     return seen;
   };
   // очередь по судам: разные суды — одновременно, картотеки одного — по одной
