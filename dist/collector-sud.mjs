@@ -24,6 +24,7 @@
 //
 //  Требуется Node.js 18+ (https://nodejs.org, версия LTS). Зависимостей нет.
 //
+//  v3.61: в действии links строка ФНС без числа фирм — «не прочитано», а не «фирм нет» (O-502).
 //  v3.60: действие links — связи компании: руководители и участники (выписка ЕГРЮЛ), учреждённые компании и фирмы человека (pb.nalog.ru); O-502.
 //  v3.59: код с картинки — русские буквы, свежая картинка (cpt_ref), без пустых запросов после «нужен код»; листание дальше второй страницы (O-486).
 //  v3.58: портал судов Москвы — дело первой инстанции по УИД и по суду с номером (O-487).
@@ -133,7 +134,7 @@ import tls from 'node:tls';
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
 
-const COLLECTOR_VER = '3.60';
+const COLLECTOR_VER = '3.61';
 // v3.27 (аудит сборки 188, R6): сетевые послабления (самоподписанные и просроченные сертификаты, устаревший TLS у многих *.sudrf.ru) —
 // ТОЛЬКО у запросов к сайтам судов ГАС «Правосудие» и только через отдельный транспорт (courtDispatcher). Процесс целиком их больше не
 // получает: личный сервер (с кодом), хранилище (с IAM-токеном), Telegram, API Assist, СУДиДЕЛО и загрузка обновлений проверяют сертификаты.
@@ -2867,7 +2868,9 @@ async function pbRole(inn, found, k, left) {
     const t = found[k], own = t.data.filter(x => String(x.inn || '') === inn); if (t.data.length && !own.length) throw new Error('ответ ФНС не о том ИНН');
     const by = new Map(); let total = 0, more = false;
     for (const x of own.slice(0, 5)) {
-      total += Number(x.ul_cnt) || 0; if (!(Number(x.ul_cnt) > 0)) continue; if (!x.token) throw new Error('ФНС не дала список фирм');
+      // v3.61: ФНС не прислала число фирм — это «не прочитано», а не «фирм нет»
+      if (!/^\d+$/.test(String(x.ul_cnt == null ? '' : x.ul_cnt))) throw new Error('ФНС не прислала число фирм');
+      total += Number(x.ul_cnt); if (!(Number(x.ul_cnt) > 0)) continue; if (!x.token) throw new Error('ФНС не дала список фирм');
       for (let page = 1; page <= PB_PAGES; page++) {
         const b = await pbFind({ mode: 'search-ul', queryUpr: inn, uprType1: '1', uprType0: '1', queryUl: String(x.name || ''), token: String(x.token), page: String(page) }, ['ul'], left);
         for (const f of b.ul.data) { const v = pbFirm(f); if (v.name || v.inn) by.set(v.ogrn || v.inn || v.name, v); }
