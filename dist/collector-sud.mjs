@@ -24,6 +24,7 @@
 //
 //  Требуется Node.js 18+ (https://nodejs.org, версия LTS). Зависимостей нет.
 //
+//  v3.64: действие egrname — организации и ИП в ЕГРЮЛ / ЕГРИП по названию (egrul.nalog.ru): список для выбора человеком (O-516).
 //  v3.63: карточка жалобы на постановление по КоАП (12-…) в районном суде находится по номеру дела.
 //  v3.62: вместо списка дел сайт суда показал сбой своей базы (не успела выполнить поиск) — «перегружен, повторите», а не «не распознана» (O-486).
 //  v3.61: в действии links строка ФНС без числа фирм — «не прочитано», а не «фирм нет» (O-502).
@@ -136,7 +137,7 @@ import tls from 'node:tls';
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
 
-const COLLECTOR_VER = '3.63';
+const COLLECTOR_VER = '3.64';
 // v3.27 (аудит сборки 188, R6): сетевые послабления (самоподписанные и просроченные сертификаты, устаревший TLS у многих *.sudrf.ru) —
 // ТОЛЬКО у запросов к сайтам судов ГАС «Правосудие» и только через отдельный транспорт (courtDispatcher). Процесс целиком их больше не
 // получает: личный сервер (с кодом), хранилище (с IAM-токеном), Telegram, API Assist, СУДиДЕЛО и загрузка обновлений проверяют сертификаты.
@@ -2794,6 +2795,21 @@ async function egrul(body, raw) {
   } catch (e) { out.pdfError = errText(e); }
   return out;
 }
+// v3.64 (O-516): поиск по названию. Программа не решает, кто из найденных нужен: отдаётся список, выбирает человек. more — ФНС нашла больше, чем показано
+async function egrName(body) {
+  const name = egTxt(body && body.name, 200), region = /^\d{2}$/.test(String((body && body.region) || '')) ? String(body.region) : '', till = Date.now() + 35000, left = () => till - Date.now(), bad = error => ({ ok: false, error, ver: COLLECTOR_VER });
+  if (name.replace(/[^а-яёa-z0-9]/gi, '').length < 3) return bad('название слишком короткое');
+  try {
+    const q = await egJson('', left, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' }, body: new URLSearchParams({ vyp3CaptchaToken: '', page: '', query: name, region, PreventChromeAutocomplete: '' }).toString() });
+    if (!q.t) throw new Error('сервис ФНС не принял запрос');
+    let j; do { await sleep(EG_TURN_MS); j = await egJson('search-result/' + encodeURIComponent(q.t) + '?r=' + Date.now(), left); } while (j.status === 'wait');
+    if (!Array.isArray(j.rows) || /err|fail/i.test(String(j.status || ''))) throw new Error('сервис ФНС ответил не так, как ожидалось');
+    const list = j.rows.filter(r => r && innCheck(r.i)).map(egRow);
+    // дата прекращения в незнакомом виде — фирму нельзя показать действующей
+    j.rows.filter(r => r && innCheck(r.i)).forEach((r, i) => { if ((r.e && !list[i].end) || (r.v && !list[i].void)) list[i].odd = true; });
+    return { ok: true, list: list.filter(x => !x.odd), more: Number((j.rows[0] || {}).tot) > j.rows.length || list.length < j.rows.length || list.some(x => x.odd), region, at: new Date().toISOString(), ver: COLLECTOR_VER };
+  } catch (e) { return bad(errText(e)); }
+}
 // v3.60 (O-502): связи компании. Наружу уходит только ИНН, по запросу программы; ответ нигде не сохраняется.
 // Руководители и участники — из выписки ЕГРЮЛ (у части организаций доступ к ним ограничен); «кто где руководит и участвует» — сервис ФНС
 // «Прозрачный бизнес» (pb.nalog.ru, «Участие в ЮЛ») по ИНН человека или организации. По фамилии не ищется: люди сопоставляются только по ИНН.
@@ -3075,6 +3091,7 @@ export async function handler(event, context) {
       // v3.40 (O-319, п. 4): ЕГРЮЛ / ЕГРИП по ИНН
       if (d.action === 'egrul') return fnResp(200, await egrul(d.body));
       if (d.action === 'links') return fnResp(200, await links(d.body));
+      if (d.action === 'egrname') return fnResp(200, await egrName(d.body));
       return fnResp(400, { ok: false, error: 'unknown_action' });
     }
     // v3.45 (O-380): материалы — до сбора дел, коротко: после него времени может не остаться
