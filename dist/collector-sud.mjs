@@ -24,6 +24,7 @@
 //
 //  Требуется Node.js 18+ (https://nodejs.org, версия LTS). Зависимостей нет.
 //
+//  v3.66 (аудит 649): дополнительное решение не сдвигает дату решения; «Отменён — Приговор» — не вынесение; строка списка без ссылки — «прочитано не всё».
 //  v3.65: мировые судьи Псковской области (mirsud.pskov.ru): карточка дела, заседания, тексты решений, поиск по УИД и номеру (O-180).
 //  Мировые судьи Чечни (*.mirsud-chr.ru), Ставропольского края (stavmirsud.ru), ХМАО (mirsud86.ru) и ЯНАО (mirsud.yanao.ru): карточка дела по ссылке.
 //  v3.64: действие egrname — организации и ИП в ЕГРЮЛ / ЕГРИП по названию (egrul.nalog.ru): список для выбора человеком (O-516).
@@ -139,7 +140,7 @@ import tls from 'node:tls';
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
 
-const COLLECTOR_VER = '3.65';
+const COLLECTOR_VER = '3.66';
 // v3.27 (аудит сборки 188, R6): сетевые послабления (самоподписанные и просроченные сертификаты, устаревший TLS у многих *.sudrf.ru) —
 // ТОЛЬКО у запросов к сайтам судов ГАС «Правосудие» и только через отдельный транспорт (courtDispatcher). Процесс целиком их больше не
 // получает: личный сервер (с кодом), хранилище (с IAM-токеном), Telegram, API Assist, СУДиДЕЛО и загрузка обновлений проверяют сертификаты.
@@ -1022,8 +1023,8 @@ function pskMove(doc, state, date) {
   const d = pskDoc(doc), order = /^судебный приказ/i.test(d), end = /^(заочное решение|решение|дополнительное решение|приговор|судебный приказ|постановление о (назначении административного наказания|прекращении)|определение о прекращении|определение об оставлении .*без рассмотрения)/i.test(d), low = d ? d[0].toLowerCase() + d.slice(1) : '';
   if (/^вступило в силу/i.test(state)) return { title: order ? 'Судебный приказ вступил в законную силу' : 'Вступило в законную силу', date, time: '', result: '', basis: doc };
   if (/^зарегистрировано/i.test(state)) return { title: 'Регистрация дела', date, time: '', result: '', basis: doc };
-  // «Обжаловано», «Отменено»: документ здесь — жалоба или определение, а не итог дела
-  return { title: d ? state + ' — ' + d : state, date, time: '', result: end && !/^(обжалован|отменен)/i.test(state) ? (/^(приговор|судебный приказ)/i.test(d) ? 'Вынесен ' : 'Вынесено ') + low : '', basis: doc };
+  // «Обжаловано», «Отменено», «Отменён»: документ здесь — жалоба или определение, а не итог дела
+  return { title: d ? state + ' — ' + d : state, date, time: '', result: end && !/^(обжалован|отмен[её]н)/i.test(state) ? (/^(приговор|судебный приказ)/i.test(d) ? 'Вынесен ' : 'Вынесено ') + low : '', basis: doc };
 }
 const PSK_NAME = /^[А-ЯЁ][а-яё-]+(?:\s+[А-ЯЁ][а-яё-]+)?\s+[А-ЯЁ]\.\s?(?:[А-ЯЁ]\.)?$/;
 // несколько человек через запятую — несколько участников; запятая внутри названия организации — нет
@@ -1036,7 +1037,7 @@ function pskCard(html) {
   page.judge = card.judge; for (const k of ['uid', 'judge', 'court', 'category', 'registered']) if (!card[k]) delete card[k];
   let last = null, off = false; for (const r of pskRows(f['история состояний'])) {
     const date = r.length === 3 ? pskDay(r[2]) : ''; if (!date || !r[1] || !/^\d{2}\.\d{2}\.\d{4}$/.test(r[2])) continue; const m = pskMove(r[0], r[1], date); flow.push(m);
-    if (/^вынесен/i.test(m.result)) { last = m; off = false; } else if (/^отменено/i.test(r[1])) off = true;
+    if (/^вынесен/i.test(m.result)) { if (!/дополнительн/i.test(m.result)) { last = m; off = false; } } else if (/^отмен[её]н/i.test(r[1])) off = true;
   }
   // дата решения — только у решения: по судебному приказу встал бы срок апелляционной жалобы; решение отменено — даты нет
   if (last && !off && !/приказ/i.test(last.result)) { card.decided = isoOf(last.date); if (/о прекращении/i.test(last.result)) card.result = 'Производство по делу прекращено'; }
@@ -1051,12 +1052,12 @@ function pskCard(html) {
 // список дел или текстов: { rows: [{ id, url, c: { подпись столбца: значение } }], head: список узнан, more }
 const pskNone = src => /name=["']?catalog_search[\s\S]*<\/form>[\s\S]{0,200}?Ничего не найдено/i.test(src);
 function pskList(html, url) {
-  const src = pskSrc(html), rows = [], th = [...src.matchAll(/<th\b[^>]*>([\s\S]*?)<\/th>/gi)].map(x => pskTxt(x[1]).toLowerCase().replace(/^№ дела$/, 'номер дела')), sec = (String(url).match(/\/activity\s*\/([a-z]+)\//) || [])[1] || '';
+  const src = pskSrc(html), rows = []; let lost = 0; const th = [...src.matchAll(/<th\b[^>]*>([\s\S]*?)<\/th>/gi)].map(x => pskTxt(x[1]).toLowerCase().replace(/^№ дела$/, 'номер дела')), sec = (String(url).match(/\/activity\s*\/([a-z]+)\//) || [])[1] || '';
   for (const m of src.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi)) {
-    const id = (m[1].match(new RegExp('/courtsst/activity/' + sec + '/\\?(?:[^"\'\\s>]*[?&;])?id=(\\d{1,12})')) || [])[1]; if (!id || !sec) continue; const c = {}; [...m[1].matchAll(/<td\b[^>]*>([\s\S]*?)<\/td>/gi)].forEach((x, i) => { if (th[i]) c[th[i]] = pskTxt(x[1]); });
+    const id = (m[1].match(new RegExp('/courtsst/activity/' + sec + '/\\?(?:[^"\'\\s>]*[?&;])?id=(\\d{1,12})')) || [])[1]; if (!id && [...m[1].matchAll(/<td\b[^>]*>([\s\S]*?)<\/td>/gi)].some(x => PSK_NO.test(pskTxt(x[1]).replace(/\s+/g, '')))) lost++; if (!id || !sec) continue; const c = {}; [...m[1].matchAll(/<td\b[^>]*>([\s\S]*?)<\/td>/gi)].forEach((x, i) => { if (th[i]) c[th[i]] = pskTxt(x[1]); });
     if (!rows.some(x => x.id === id)) rows.push({ id, url: PSK_SITE + 'courtsst/activity/' + sec + '/?id=' + id, c });
   }
-  return { rows, head: th.some(x => /^номер дела/.test(x)) || pskNone(src), more: /[?&;]pn=\d/.test(src) && rows.length >= 20 };
+  return { rows, lost, head: th.some(x => /^номер дела/.test(x)) || pskNone(src), more: /[?&;]pn=\d/.test(src) && rows.length >= 20 };
 }
 const pskSides = c => Object.entries(c).filter(([k, v]) => v && /^(истец|ответчик|привлекаемое лицо|обвиняемый)/.test(k)).flatMap(([k, v]) => pskNames(v).map(name => ({ role: k[0].toUpperCase() + k.slice(1), name })));
 const pskOk = p => !!p && p.status < 400 && !pageBlocked(p.text);
@@ -1085,7 +1086,7 @@ async function pskSearch(uid, no, vid, left) {
   const get = async u => { if (left() < 3000) throw new Error('время поиска истекло'); const p = await fetchPageSmart(u, Math.min(45000, left())); if (p.status >= 400) throw new Error('сайт не отдал страницу (HTTP ' + p.status + ')'); if (courtBusy(p)) throw new Error('сайт суда временно не отвечает (перегружен) — повторите позже'); await sleep(500); return p; };
   try {
     let cards = 0; for (const sec of secs) {
-      const s = PSK_SITE + 'courtsst/activity/' + sec + '/' + q, l = pskList((await get(s)).text, s); if (!l.head) { r.state = 'unknown'; r.rows = []; r.err = 'страница не распознана'; return r; } if (l.more) r.part = true;
+      const s = PSK_SITE + 'courtsst/activity/' + sec + '/' + q, l = pskList((await get(s)).text, s); if (!l.head) { r.state = 'unknown'; r.rows = []; r.err = 'страница не распознана'; return r; } if (l.more || l.lost) r.part = true;
       for (const x of l.rows) {
         const n = (x.c['номер дела'] || '').replace(/\s+/g, ''); if (no && mosNoKey(n) !== mosNoKey(no)) continue; if (cards >= PSK_CARDS) { r.part = true; break; } cards++;
         const c = pskCard((await get(x.url)).text).card; if (!c.number) { r.part = true; continue; } if (!no && c.uid && c.uid !== uid) continue;
@@ -1101,7 +1102,7 @@ async function pskSearch(uid, no, vid, left) {
 const PSK_FIND = { pskI: ['decisioncs', 'sf12'], pskO: ['decisioncs', 'sf13'], pskA: ['decisionas', 'sf12'], pskU: ['decisionus', 'sf12'] }, pskFind = q => Object.prototype.hasOwnProperty.call(PSK_FIND, q);
 const pskCasesUrl = (q, name, from, page) => PSK_SITE + 'courtsst/activity/' + PSK_FIND[q][0] + '/?' + (page > 1 ? 'pn=' + (page - 1) + '&' : '') + PSK_FIND[q][1] + '=' + cp1251Url(mosName(name)) + (from ? '&sf2=' + from : '') + '&ms=0';
 function pskCasesPage(html, url, page) {
-  const src = pskSrc(html), l = pskList(html, url), next = /class\s*=\s*["']next active["']/i.test(src), rows = [], none = pskNone(src); let bad = 0;
+  const src = pskSrc(html), l = pskList(html, url), next = /class\s*=\s*["']next active["']/i.test(src), rows = [], none = pskNone(src); let bad = l.lost;
   for (const x of l.rows) {
     const c = x.c, no = (c['номер дела'] || '').replace(/\s+/g, ''); if (!PSK_NO.test(no)) { bad++; continue; }
     rows.push({ id: x.id, no, also: [], date: isoOf(pskDay(c['дата дела'])), cat: (c['категория'] || c['статья коап'] || c['статья ук'] || '').slice(0, 300), sides: pskSides(c).map(y => (y.role + ': ' + y.name).slice(0, 300)).slice(0, 40), court1: '', no1: '', judge: (c['судья'] || '').slice(0, 80), done: '',
@@ -1138,7 +1139,7 @@ function mspRead(html, url) {
   page.judge = card.judge; for (const k of ['was', 'uid', 'judge', 'court', 'category', 'registered']) if (!card[k]) delete card[k];
   let last = null, off = false; for (const r of hist.rows) {
     const date = pskDay(r[0]); if (!date || !r[1]) continue; const m = pskMove(r[2] || '', r[1], date); flow.push(m);
-    if (/^вынесен/i.test(m.result) && !/^вступило/i.test(r[1])) { last = m; off = false; } else if (/^отменено/i.test(r[1]) || /^определение об отмене/i.test(r[2] || '')) off = true;
+    if (/^вынесен/i.test(m.result) && !/^вступило/i.test(r[1])) { if (!/дополнительн/i.test(m.result)) { last = m; off = false; } } else if (/^отмен[её]н/i.test(r[1]) || /^определение об отмене/i.test(r[2] || '')) off = true;
   }
   // материал исполнения («13-…») — не само дело: его определение не решение по делу
   const mat = /^0?13/.test(card.number) || /\/cases\/[a-z-]*(?:-exec|material|claim)[a-z-]*\//i.test(String(url));
