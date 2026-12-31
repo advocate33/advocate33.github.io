@@ -24,6 +24,8 @@
 //
 //  Требуется Node.js 18+ (https://nodejs.org, версия LTS). Зависимостей нет.
 //
+//  v3.65: мировые судьи Псковской области (mirsud.pskov.ru): карточка дела, заседания, тексты решений, поиск по УИД и номеру (O-180).
+//  Мировые судьи Чечни (*.mirsud-chr.ru), Ставропольского края (stavmirsud.ru), ХМАО (mirsud86.ru) и ЯНАО (mirsud.yanao.ru): карточка дела по ссылке.
 //  v3.64: действие egrname — организации и ИП в ЕГРЮЛ / ЕГРИП по названию (egrul.nalog.ru): список для выбора человеком (O-516).
 //  v3.63: карточка жалобы на постановление по КоАП (12-…) в районном суде находится по номеру дела.
 //  v3.62: вместо списка дел сайт суда показал сбой своей базы (не успела выполнить поиск) — «перегружен, повторите», а не «не распознана» (O-486).
@@ -137,7 +139,7 @@ import tls from 'node:tls';
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
 
-const COLLECTOR_VER = '3.64';
+const COLLECTOR_VER = '3.65';
 // v3.27 (аудит сборки 188, R6): сетевые послабления (самоподписанные и просроченные сертификаты, устаревший TLS у многих *.sudrf.ru) —
 // ТОЛЬКО у запросов к сайтам судов ГАС «Правосудие» и только через отдельный транспорт (courtDispatcher). Процесс целиком их больше не
 // получает: личный сервер (с кодом), хранилище (с IAM-токеном), Telegram, API Assist, СУДиДЕЛО и загрузка обновлений проверяют сертификаты.
@@ -930,7 +932,8 @@ function pageHasNumber(html, courtNo) {
   // v3.37 (Су1): номер целиком — перед ним не цифра, после него не цифра; пробелы внутри номера допускаются, как и прежде
   const t = String(html || '').replace(/<[^>]+>/g, ' ').replace(/&#(\d+);/g, (m, d) => String.fromCharCode(+d)).replace(/&#x([0-9a-f]+);/gi, (m, h) => String.fromCharCode(parseInt(h, 16)))
     .replace(/&nbsp;/g, ' ').replace(/[\u2010-\u2015\u2212\u00ad]/g, '-').replace(/№/g, ' ').toLowerCase();
-  return new RegExp('(?<!\\d)' + [...n].map(ch => ch.replace(/[.*+?^${}()|[\]\\\/]/g, '\\$&')).join('\\s*') + '(?!\\d)').test(t);
+  const pre = PSK_NO.test(n) ? '0*' : '', m3 = pre ? n.replace(/^0+(?=\d)/, '').replace(/-0+(?=\d)/, '-') : n;
+  return new RegExp('(?<!\\d)' + pre + [...m3].map(ch => ch.replace(/[.*+?^${}()|[\]\\\/]/g, '\\$&')).map((x, i) => (pre && m3[i] === '-' ? x + '\\s*0*' : x)).join('\\s*') + '(?!\\d)').test(t);
 }
 // v3.17: что за страница пришла (заголовок, размер, адрес после переадресаций) — чтобы по сообщению было видно, что отдал сайт суда
 function pageBrief(r) {
@@ -942,7 +945,7 @@ function pageBrief(r) {
 function pageCaseNumbers(html) {
   const t = String(html || '').replace(/<[^>]+>/g, ' ').replace(/&#(\d+);/g, (m, d) => String.fromCharCode(+d)).replace(/[\u2010-\u2015\u2212]/g, '-');
   // v3.20: и номера с буквами — 8Г-31317/2026 (кассация), 33а-512/2026, А11-1234/2026 (арбитраж)
-  const out = []; const re = /(?:^|[^0-9А-Яа-яA-Za-z])((?:[АA]\d{2}|\d{1,3}[а-яёa-zА-ЯЁA-Z]{0,2}|[МмM])-\d{1,7}\/\d{4})(?!\d)/g; let m;
+  const out = []; const re = /(?:^|[^0-9А-Яа-яA-Za-z])((?:[АA]\d{2}|\d{1,3}[а-яёa-zА-ЯЁA-Z]{0,2}|[МмM])-\d{1,7}(?:\/\d{1,5})?\/\d{4})(?!\d)/g; let m;
   while ((m = re.exec(t)) && out.length < 4) if (!out.includes(m[1])) out.push(m[1]);
   return out;
 }
@@ -972,6 +975,8 @@ function hostKind(url) {
   if (hostIn(h, 'sudrf.ru')) return 'sudrf';
   if (hostIn(h, 'mos-gorsud.ru') || hostIn(h, 'mos-sud.ru')) return 'mos';
   if (hostIn(h, 'arbitr.ru')) return 'kad';
+  if (hostIn(h, 'mirsud.pskov.ru')) return 'pskov';
+  if (mspHost(h)) return 'msport';
   return 'other';
 }
 // v3.46 (O-400): суд Москвы — по адресу страницы портала. Перечень — меню mos-gorsud.ru, сверен 23.12.2026; тот же, что в программе (sync/moscourt.js)
@@ -989,6 +994,165 @@ function mosCard(card, url) {
   const court = p[0] === 'mgs' ? 'Московский городской суд' : p[0] === 'rs' && Object.prototype.hasOwnProperty.call(MOS_COURTS, p[1]) ? MOS_COURTS[p[1]] + ' районный суд г. Москвы' : /(^|\s)суд(\s+г\. Москвы)?$/i.test(was) ? was : '';
   const out = Object.assign({}, card); if (court) out.court = court; else delete out.court; return out;
 }
+// ── v3.65 (O-180): портал мировых судей Псковской области mirsud.pskov.ru ──────────
+// Один портал на все участки, код с картинки не спрашивает. Разметка снята с настоящих страниц 31.12.2026: карточка — таблица «подпись: | значение»,
+// вложенные таблицы «История состояний», «Слушания по делу», «Участники»; стороны — только в строке списка дел; тексты решений — отдельный раздел, файлы.
+// Чего портал не говорит, коллектор не додумывает: иск удовлетворён или отклонён — видно только из текста решения; судебный приказ решением не называется.
+const PSK_SITE = 'https://mirsud.pskov.ru/', PSK_NO = /^\d{1,2}[а-я]?-\d{1,6}\/\d{1,5}\/\d{4}$/i;
+const PSK_SEC = { decisioncs: 'Гражданское', decisionas: 'КоАП', decisionus: 'Уголовное' }, PSK_ACTS = 5, PSK_CARDS = 4;
+const pskTxt = h => norm(decodeEntities(String(h || '').replace(/<[^>]+>/g, ' ')).replace(/\u00a0/g, ' '));
+// «07-10-2026» и «07.10.2026» → «07.10.2026»; дата, которой нет, — пусто
+function pskDay(v) {
+  const m = String(v || '').match(/(?<!\d)(\d{2})[-.](\d{2})[-.](\d{4})(?!\d)/); if (!m) return ''; const y = +m[3], d = new Date(Date.UTC(y, +m[2] - 1, +m[1]));
+  return y >= 1995 && y <= new Date().getFullYear() + 2 && d.getUTCMonth() === +m[2] - 1 && d.getUTCDate() === +m[1] ? `${m[1]}.${m[2]}.${m[3]}` : '';
+}
+const pskRows = h => [...String(h || '').matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi)].map(x => [...x[1].matchAll(/<t[dh]\b[^>]*>([\s\S]*?)<\/t[dh]>/gi)].map(y => pskTxt(y[1])));
+const pskSrc = h => String(h || '').replace(/<!--[\s\S]*?-->/g, ' ').replace(/<(script|style)\b[\s\S]*?<\/\1\s*>/gi, ' ');
+// поля страницы: { подпись: разметка значения }
+function pskFields(html) {
+  const out = {}; for (const p of pskSrc(html).split(/<td\b[^>]*>\s*<strong>/i).slice(1)) { const m = p.match(/^([^<]{2,60}?):?\s*<\/strong>\s*<\/td>\s*<td\b[^>]*>([\s\S]*)$/i); if (!m) continue; const k = pskTxt(m[1]).toLowerCase(), t = /^\s*<table\b/i.test(m[2]);
+    out[k] = m[2].slice(0, (e => (e < 0 ? m[2].length : e))(m[2].search(t ? /<\/table\s*>/i : /<\/td\s*>/i))); }
+  return out;
+}
+const pskPlace = no => (/^\d{1,3}$/.test(no) ? 'Судебный участок № ' + Number(no) + ' Псковской области' : '');
+// документ без даты и номера: «Решение от 01.02.2026» → «Решение»
+const pskDoc = v => norm(String(v || '').replace(/\s+от\s+\d{2}\.\d{2}\.\d{4}.*$/i, '').replace(/\s*№\s*\S+$/, ''));
+// строка истории состояний → строка движения. Итог называется документом, который его закончил
+function pskMove(doc, state, date) {
+  const d = pskDoc(doc), order = /^судебный приказ/i.test(d), end = /^(заочное решение|решение|дополнительное решение|приговор|судебный приказ|постановление о (назначении административного наказания|прекращении)|определение о прекращении|определение об оставлении .*без рассмотрения)/i.test(d), low = d ? d[0].toLowerCase() + d.slice(1) : '';
+  if (/^вступило в силу/i.test(state)) return { title: order ? 'Судебный приказ вступил в законную силу' : 'Вступило в законную силу', date, time: '', result: '', basis: doc };
+  if (/^зарегистрировано/i.test(state)) return { title: 'Регистрация дела', date, time: '', result: '', basis: doc };
+  // «Обжаловано», «Отменено»: документ здесь — жалоба или определение, а не итог дела
+  return { title: d ? state + ' — ' + d : state, date, time: '', result: end && !/^(обжалован|отменен)/i.test(state) ? (/^(приговор|судебный приказ)/i.test(d) ? 'Вынесен ' : 'Вынесено ') + low : '', basis: doc };
+}
+const PSK_NAME = /^[А-ЯЁ][а-яё-]+(?:\s+[А-ЯЁ][а-яё-]+)?\s+[А-ЯЁ]\.\s?(?:[А-ЯЁ]\.)?$/;
+// несколько человек через запятую — несколько участников; запятая внутри названия организации — нет
+const pskNames = v => { const l = String(v || '').split(/,\s*/).map(norm).filter(Boolean); return l.length > 1 && l.every(x => PSK_NAME.test(x)) ? l : [norm(v)].filter(Boolean); };
+// карточка дела; страница другая — пустая карточка
+function pskCard(html) {
+  const f = pskFields(html), v = k => pskTxt(f[k]), page = { hearings: [], acts: [], judge: '' }, flow = [], card = { parties: [] }, no = v('номер дела').replace(/\s+/g, '');
+  if (!PSK_NO.test(no) || f['история состояний'] === undefined) return { page, flow, card };
+  Object.assign(card, { number: no, uid: ((v('уид').toUpperCase().match(/\d{2}[A-Z]{2}\d{4}-\d{2}-\d{4}-\d{6}-\d{2}/)) || [''])[0], judge: v('судья'), court: pskPlace(v('номер участка мс')), category: v('категория') || v('статья коап') || v('статья ук'), registered: isoOf(pskDay(v('дата регистрации дела') || v('дата регистрации'))) });
+  page.judge = card.judge; for (const k of ['uid', 'judge', 'court', 'category', 'registered']) if (!card[k]) delete card[k];
+  let last = null, off = false; for (const r of pskRows(f['история состояний'])) {
+    const date = r.length === 3 ? pskDay(r[2]) : ''; if (!date || !r[1] || !/^\d{2}\.\d{2}\.\d{4}$/.test(r[2])) continue; const m = pskMove(r[0], r[1], date); flow.push(m);
+    if (/^вынесен/i.test(m.result)) { last = m; off = false; } else if (/^отменено/i.test(r[1])) off = true;
+  }
+  // дата решения — только у решения: по судебному приказу встал бы срок апелляционной жалобы; решение отменено — даты нет
+  if (last && !off && !/приказ/i.test(last.result)) { card.decided = isoOf(last.date); if (/о прекращении/i.test(last.result)) card.result = 'Производство по делу прекращено'; }
+  for (const r of pskRows(f['слушания по делу'])) {
+    const m = (r[0] || '').match(/^(\d{2}\.\d{2}\.\d{4})(?:\s+(\d{1,2}:\d{2}))?$/), date = m ? pskDay(m[1]) : ''; if (!date) continue; const time = m[2] && m[2] !== '00:00' ? m[2].padStart(5, '0') : '';
+    page.hearings.push({ date, time, room: '', label: r[1] || 'Судебное заседание', result: [r[2], r[3]].filter(Boolean).join(' — ') });
+  }
+  for (const r of pskRows(f['участники'])) if (r.length === 2 && r[0] && r[1] && !/^(категория|вид участника)$/i.test(r[0]) && r[1].length < 400) card.parties.push({ role: r[0], name: r[1] });
+  return { page, flow, card };
+}
+// на второй и следующих страницах ссылка на дело — «…/?pn=1/?pn=1&id=N»; дел нет — таблицы нет, после формы отбора стоит «Ничего не найдено.»
+// список дел или текстов: { rows: [{ id, url, c: { подпись столбца: значение } }], head: список узнан, more }
+const pskNone = src => /name=["']?catalog_search[\s\S]*<\/form>[\s\S]{0,200}?Ничего не найдено/i.test(src);
+function pskList(html, url) {
+  const src = pskSrc(html), rows = [], th = [...src.matchAll(/<th\b[^>]*>([\s\S]*?)<\/th>/gi)].map(x => pskTxt(x[1]).toLowerCase().replace(/^№ дела$/, 'номер дела')), sec = (String(url).match(/\/activity\s*\/([a-z]+)\//) || [])[1] || '';
+  for (const m of src.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi)) {
+    const id = (m[1].match(new RegExp('/courtsst/activity/' + sec + '/\\?(?:[^"\'\\s>]*[?&;])?id=(\\d{1,12})')) || [])[1]; if (!id || !sec) continue; const c = {}; [...m[1].matchAll(/<td\b[^>]*>([\s\S]*?)<\/td>/gi)].forEach((x, i) => { if (th[i]) c[th[i]] = pskTxt(x[1]); });
+    if (!rows.some(x => x.id === id)) rows.push({ id, url: PSK_SITE + 'courtsst/activity/' + sec + '/?id=' + id, c });
+  }
+  return { rows, head: th.some(x => /^номер дела/.test(x)) || pskNone(src), more: /[?&;]pn=\d/.test(src) && rows.length >= 20 };
+}
+const pskSides = c => Object.entries(c).filter(([k, v]) => v && /^(истец|ответчик|привлекаемое лицо|обвиняемый)/.test(k)).flatMap(([k, v]) => pskNames(v).map(name => ({ role: k[0].toUpperCase() + k.slice(1), name })));
+const pskOk = p => !!p && p.status < 400 && !pageBlocked(p.text);
+// карточка целиком: стороны — из списка дел, тексты — из раздела решений. Списки не открылись — карточка отдаётся и без них
+async function pskRead(html, url, get) {
+  const x = Object.assign(pskCard(html), { akts: [] }); let u; try { u = new URL(url); } catch (e) { return x; } const sec = (u.pathname.match(/^\/courtsst\/activity\/([a-z]+)\/?$/) || [])[1], id = u.searchParams.get('id');
+  if (!x.card.number || !Object.prototype.hasOwnProperty.call(PSK_SEC, sec)) return x;
+  try { const s = PSK_SITE + 'courtsst/activity/' + sec + '/?sf1=' + encodeURIComponent(x.card.number) + '&ms=0', p = await get(s), r = pskOk(p) ? pskList(p.text, s).rows.find(y => y.id === id) : null; if (r) x.card.parties = pskSides(r.c).concat(x.card.parties); } catch (e) { /* штатно: стороны — в другой раз */ }
+  // адрес раздела решений стоит в карточке; в нём бывает перенос строки. Итога ещё нет — и текста нет
+  const a = x.card.decided || x.flow.some(f => /^вынесен/i.test(f.result)) ? (pskSrc(html).match(/href\s*=\s*(["'])([^"']*\/dectexts?[a-z]*\/[^"']*)\1/i) || [])[2] : '';
+  if (a) try {
+    const s = new URL(decodeEntities(a).replace(/\s+/g, ''), PSK_SITE); s.protocol = 'https:'; if (s.hostname !== 'mirsud.pskov.ru') return x; const p = await get(s.href), l = pskOk(p) ? pskList(p.text, s.href).rows : [];
+    for (const r of l.filter(y => (y.c['номер дела'] || '').replace(/\s+/g, '') === x.card.number).slice(0, PSK_ACTS)) {
+      const q = await get(r.url); if (!pskOk(q)) continue; const f = pskFields(q.text), doc = pskTxt(f['документ 1 инст']), day = pskDay((doc.match(/ от (\d{2}\.\d{2}\.\d{4})/) || [])[1]);
+      for (const h of String(f['тексты решений'] || '').matchAll(/href\s*=\s*["']?(\/files\/docs\/[^"'\s>]+)/gi)) x.akts.push({ kind: (pskDoc(doc) || 'Судебный акт').slice(0, 120), part: /резолютивн/i.test(doc), date: isoOf(day), file: PSK_SITE.slice(0, -1) + decodeEntities(h[1]) });
+    }
+  } catch (e) { /* штатно: тексты — при следующем обходе */ }
+  return x;
+}
+// портал пишет «02-0011/41/2026» и ищет по этим знакам: номер, вписанный без нулей, дополняется
+const pskPad = no => String(no).replace(/^\d(?=[а-я]?-)/i, '0$&').replace(/-(\d{1,3})\//, (m, d) => '-' + d.padStart(4, '0') + '/');
+// дело без ссылки: по УИД или по номеру. Вид дела известен — один раздел, иначе все три. Своя карточка — та, где стоит тот же УИД
+async function pskSearch(uid, no, vid, left) {
+  const want = Object.keys(PSK_SEC).filter(k => PSK_SEC[k] === (vid === 'КАС' ? 'Гражданское' : vid)), secs = want.length ? want : Object.keys(PSK_SEC), q = no ? '?sf1=' + encodeURIComponent(pskPad(no)) + '&ms=0' : '?sf11=' + uid + '&ms=0';
+  const r = { inst: 'i1', site: 'mirsud.pskov.ru', q: 'pskov', state: '', rows: [], part: false, open: PSK_SITE + 'courtsst/activity/' + secs[0] + '/' + q, ...(no ? { no } : {}) };
+  const get = async u => { if (left() < 3000) throw new Error('время поиска истекло'); const p = await fetchPageSmart(u, Math.min(45000, left())); if (p.status >= 400) throw new Error('сайт не отдал страницу (HTTP ' + p.status + ')'); if (courtBusy(p)) throw new Error('сайт суда временно не отвечает (перегружен) — повторите позже'); await sleep(500); return p; };
+  try {
+    let cards = 0; for (const sec of secs) {
+      const s = PSK_SITE + 'courtsst/activity/' + sec + '/' + q, l = pskList((await get(s)).text, s); if (!l.head) { r.state = 'unknown'; r.rows = []; r.err = 'страница не распознана'; return r; } if (l.more) r.part = true;
+      for (const x of l.rows) {
+        const n = (x.c['номер дела'] || '').replace(/\s+/g, ''); if (no && mosNoKey(n) !== mosNoKey(no)) continue; if (cards >= PSK_CARDS) { r.part = true; break; } cards++;
+        const c = pskCard((await get(x.url)).text).card; if (!c.number) { r.part = true; continue; } if (!no && c.uid && c.uid !== uid) continue;
+        r.rows.push({ no: c.number, claim: '', date: c.registered ? c.registered.split('-').reverse().join('.') : '', sure: !!c.uid, priv: false, vid: sec === 'decisioncs' && /^\d{1,2}а-/i.test(c.number) ? 'КАС' : PSK_SEC[sec], who: pskSides(x.c).map(y => y.role + ': ' + y.name).join('; ').slice(0, 600), info: [c.court, c.category].filter(Boolean).join('; ').slice(0, 300), url: x.url });
+      }
+    }
+    r.state = r.rows.length ? 'found' : r.part ? 'error' : 'none'; if (r.state === 'error') r.err = 'список дел прочитан не полностью';
+  } catch (e) { r.state = 'error'; r.rows = []; r.err = errText(e); }
+  return r;
+}
+// «Найти мои дела» по доверителю: портал показывает только стороны, адвоката — нет. Ищет по началу имени в виде «Фамилия И.О.»; счёта записей не пишет,
+// страница — 20 дел, есть ли следующая — видно по стрелке. Проверено на портале 31.12.2026
+const PSK_FIND = { pskI: ['decisioncs', 'sf12'], pskO: ['decisioncs', 'sf13'], pskA: ['decisionas', 'sf12'], pskU: ['decisionus', 'sf12'] }, pskFind = q => Object.prototype.hasOwnProperty.call(PSK_FIND, q);
+const pskCasesUrl = (q, name, from, page) => PSK_SITE + 'courtsst/activity/' + PSK_FIND[q][0] + '/?' + (page > 1 ? 'pn=' + (page - 1) + '&' : '') + PSK_FIND[q][1] + '=' + cp1251Url(mosName(name)) + (from ? '&sf2=' + from : '') + '&ms=0';
+function pskCasesPage(html, url, page) {
+  const src = pskSrc(html), l = pskList(html, url), next = /class\s*=\s*["']next active["']/i.test(src), rows = [], none = pskNone(src); let bad = 0;
+  for (const x of l.rows) {
+    const c = x.c, no = (c['номер дела'] || '').replace(/\s+/g, ''); if (!PSK_NO.test(no)) { bad++; continue; }
+    rows.push({ id: x.id, no, also: [], date: isoOf(pskDay(c['дата дела'])), cat: (c['категория'] || c['статья коап'] || c['статья ук'] || '').slice(0, 300), sides: pskSides(c).map(y => (y.role + ': ' + y.name).slice(0, 300)).slice(0, 40), court1: '', no1: '', judge: (c['судья'] || '').slice(0, 80), done: '',
+      res: (c['текущее состояние'] || c['состояние'] || '').slice(0, 160), url: x.url, court: pskPlace(c['№ участка мс'] || no.split('/')[1]), kind: '' });
+  }
+  const n = rows.length + bad, a = (page - 1) * 20 + 1, b = n ? a + n - 1 : 0;
+  // следующая страница есть — всего дел заведомо больше, чем прочитано; точный счёт известен на последней
+  return { rows, bad, total: none ? 0 : n ? b + (next ? 1 : 0) : -1, a, b, next: next && n ? page + 1 : 0, vn: '', srvs: [], size: 20, state: n ? 'found' : none ? 'none' : pageBlocked(html) ? 'captcha' : 'unknown' };
+}
+// ── v3.65 (O-180): порталы мировых судей Чечни (*.mirsud-chr.ru), Ставропольского края (stavmirsud.ru), ХМАО (mirsud86.ru) и ЯНАО (mirsud.yanao.ru) ──
+// Татарстан (<участок>.mirsud.tatarstan.ru) — та же платформа (robots.txt и вид сайта совпадают), но настоящей карточки ещё не видели: читается тем же разбором.
+// Одна разметка (снята с двадцати пяти настоящих карточек 31.12.2026): поля — таблица «подпись | значение», разделы — по заголовкам h3. Карточка открывается
+// по ссылке. Поиск портала закрыт проверкой Google и robots.txt — коллектор его не трогает: дело находит человек и вставляет ссылку.
+// «Дата окончания» бывает и у идущего дела, поэтому дата решения берётся из истории состояний; судебный приказ решением не называется.
+const MSP_NO = /(?:^|[^0-9А-Яа-я])(\d{1,2}[а-я]?-\d{1,6}\/\d{1,4}\/\d{4})(?!\d)/gi;
+const mspHost = h => { h = String(h || '').toLowerCase().replace(/\.$/, '').replace(/^www\./, ''); return h === 'stavmirsud.ru' || h === 'mirsud86.ru' || h === 'mirsud.yanao.ru' || /^[a-z]+(?:-[a-z]+)*-\d{1,3}\.mirsud-chr\.ru$/.test(h) || /^[a-z]+(?:-[a-z]+)*\d{0,3}\.mirsud\.tatarstan\.ru$/.test(h); };
+const mspOut = v => (/удовлетвор|отказан|прекращ|без рассмотрени|возвращ/i.test(v) ? v : '');
+function mspRead(html, url) {
+  const src = pskSrc(html), page = { hearings: [], acts: [], judge: '' }, flow = [], card = { parties: [] }, akts = [], none = { page, flow, card, akts }, parts = src.split(/<h3\b[^>]*>/i), f = {};
+  for (const m of parts[0].matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi)) { const x = [...m[1].matchAll(/<td\b[^>]*>([\s\S]*?)<\/td>/gi)].map(y => y[1]); if (x.length > 1) f[pskTxt(x[0]).replace(/^C(?=удья)/, 'С').toLowerCase()] = x[1]; }
+  const pick = re => f[Object.keys(f).find(k => re.test(k))] || '', v = re => pskTxt(pick(re)), nos = [...v(/^номер дела/).matchAll(MSP_NO)].map(m => m[1]);
+  // раздел по заголовку: { head, rows: [[ячейки]], raw: [[разметка]] }
+  const sec = re => { const p = parts.slice(1).find(x => re.test(pskTxt(x.split(/<\/h3>/i)[0]))); if (!p) return null; const t = (p.split(/<table\b/i)[1] || '').split(/<\/table>/i)[0], raw = [...t.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi)].map(x => [...x[1].matchAll(/<t[dh]\b[^>]*>([\s\S]*?)<\/t[dh]>/gi)].map(y => y[1])); return raw.length ? { head: raw[0].map(pskTxt), rows: raw.slice(1).map(r => r.map(pskTxt)), raw: raw.slice(1) } : null; };
+  const hist = sec(/^история состояний/i); if (!nos.length || !hist) return none;
+  // с нового года — новый номер, прежний рядом в скобках: «02-0005/1/2027 (02-2409/1/2026)»
+  const was = (v(/^номер дела/).match(/\(([^()]*)\)/) || [])[1] || '', old = [...was.matchAll(MSP_NO)].map(m => m[1]).pop() || '';
+  const crumb = [...parts[0].matchAll(/<a\b[^>]*href\s*=\s*["'](?:https?:\/\/[a-z0-9.-]+)?\/?(?:\d{1,3})?\/?["'][^>]*>([\s\S]*?)<\/a>/gi)].map(x => pskTxt(x[1])).find(x => /^судебный участок\s*№/i.test(x)) || '';
+  Object.assign(card, { number: nos[0], was: old && old !== nos[0] ? old : '', uid: (v(/^уникальный идентификатор/).toUpperCase().match(/\d{2}[A-Z]{2}\d{4}-\d{2}-\d{4}-\d{6}-\d{2}/) || [''])[0], judge: v(/^судья/).slice(0, 120), court: crumb.slice(0, 200), category: v(/^(категория|статья)/).slice(0, 300), registered: isoOf(pskDay(v(/^дата (регистрации|поступления)/))) });
+  const side = (role, name) => { const n = pskTxt(name).slice(0, 300); if (n && !card.parties.some(p => p.role === role && p.name === n)) card.parties.push({ role, name: n }); };
+  // уголовное: в ХМАО — «Подсудимый», в Ставрополье — «Стороны»; роли в ХМАО — «<strong>Истец: </strong>Имя<br>»
+  { const h = pick(/^(стороны|подсудим)/); let role = ''; for (const m of h.matchAll(/<strong\b[^>]*>([^<]*):\s*<\/strong>([\s\S]*?)(?=<br|<strong|$)/gi)) side(pskTxt(m[1]), m[2]); for (const d of h.matchAll(/<(div|span)\b[^>]*class\s*=\s*["']([^"']*)["'][^>]*>([\s\S]*?)<\/\1>/gi)) { if (/small-heading/.test(d[2])) role = pskTxt(d[3]).replace(/\s*:$/, ''); else if (/paragraph/.test(d[2])) side(role || 'Сторона', d[3]); else if (/participant-with-article/.test(d[2])) side('Подсудимый', d[3]); }
+    const a = [...h.replace(/<span\b[\s\S]*?<\/span>/gi, '|').matchAll(/\((Ст\.[^)]*)\)/gi)].map(y => pskTxt(y[1]).replace(/\s*;\s*$/, '').replace(/;\s*;/g, ';')); if (a.length) card.category = [...new Set(a)].join('; ').slice(0, 300); }
+  { const h = pick(/^привлекаемое лицо/), l = [...h.matchAll(/<div\b[^>]*>([\s\S]*?)<\/div>/gi)].map(y => y[1]); for (const n of l.length ? l : [h]) side('Привлекаемое лицо', n); }
+  page.judge = card.judge; for (const k of ['was', 'uid', 'judge', 'court', 'category', 'registered']) if (!card[k]) delete card[k];
+  let last = null, off = false; for (const r of hist.rows) {
+    const date = pskDay(r[0]); if (!date || !r[1]) continue; const m = pskMove(r[2] || '', r[1], date); flow.push(m);
+    if (/^вынесен/i.test(m.result) && !/^вступило/i.test(r[1])) { last = m; off = false; } else if (/^отменено/i.test(r[1]) || /^определение об отмене/i.test(r[2] || '')) off = true;
+  }
+  // материал исполнения («13-…») — не само дело: его определение не решение по делу
+  const mat = /^0?13/.test(card.number) || /\/cases\/[a-z-]*(?:-exec|material|claim)[a-z-]*\//i.test(String(url));
+  if (last && !off && !mat && !/приказ/i.test(last.result)) { card.decided = isoOf(last.date); const out = mspOut(v(/^текущее состояние/).replace(/,?\s*\d{2}\.\d{2}\.\d{4}.*$/, '')); if (/о прекращении/i.test(last.result)) card.result = 'Производство по делу прекращено'; else if (out && /решение/i.test(last.result)) card.result = out; }
+  const ses = sec(/^судебные заседания/i); if (ses) {
+    const at = re => ses.head.findIndex(x => re.test(x)), iZ = at(/^зал/i), iS = at(/^стадия/i), iT = at(/^тип/i), iR = at(/^результат/i), iB = at(/^основание/i), g = (r, i) => (i >= 0 ? r[i] || '' : '');
+    for (const r of ses.rows) { const m = (r[0] || '').match(/^(\d{2}\.\d{2}\.\d{4})(?:\s+(\d{1,2}:\d{2}))?/), date = m ? pskDay(m[1]) : ''; if (!date) continue; const word = [g(r, iS), g(r, iT)].find(x => /заседани|беседа|собеседовани/i.test(x)) || 'Судебное заседание'; page.hearings.push({ date, time: m[2] && !/^0?0:00$/.test(m[2]) ? m[2].padStart(5, '0') : '', room: g(r, iZ).slice(0, 120), label: word, result: [g(r, iR), g(r, iB)].filter(Boolean).join(' — ') }); }
+  }
+  // текст акта — файл портала; «Публикация запрещена» — ссылка без адреса файла
+  const docs = sec(/^документы/i); if (docs) docs.raw.forEach((r, i) => { const href = (r.join(' ').match(/href\s*=\s*["']([^"']*\/docs\/content\/[^"']+)["']/i) || [])[1]; if (!href) return; let u; try { u = new URL(decodeEntities(href), url); } catch (e) { return; } if (!mspHost(u.hostname) || u.hostname !== new URL(url).hostname) return; const kind = docs.rows[i][1] || 'Судебный акт'; akts.push({ kind: kind.slice(0, 120), part: /резолютивн/i.test(kind), date: isoOf(pskDay(docs.rows[i][0])), file: u.href }); });
+  return { page, flow, card, akts };
+}
+// «2-11/99/2026» в деле и «02-0011/99/2026» на портале — один номер: в деле он остаётся таким, как вписан
+const mspOwnNo = (card, own) => { if (card && card.number && own && PSK_NO.test(normCaseNo(own)) && mosNoKey(card.number) === mosNoKey(own)) card.number = own; return card; };
 // v3.19 (аудит 14.10.2026): куда коллектор не ходит — внутренние сети и служебные адреса облака (169.254.169.254 — метаданные функции
 // с её токеном), localhost, *.local, *.internal; переадресация — только в пределах сайта ссылки; страница — не больше PAGE_MAX
 const PAGE_MAX = 5 * 1024 * 1024;
@@ -1226,14 +1390,15 @@ async function collectRun(pack, cfg, logf, deadlineMs) {
         // v3.20: номера своей инстанции на странице нет, дело узнано по УИД или другому номеру — страница читается; в журнале назван номер со
         // страницы (карточка дела в программе предложит исправить номер)
         if (pm.byUid || pm.byOther) logf(`· ${c.number} (${l.stage}): номера ${l.courtNo} на странице нет, дело узнано по ${pm.byUid ? 'УИД' : 'номеру ' + pm.byOther}${pm.found.length ? '; на странице номер ' + pm.found.join(', ') : ''} — проверьте номер в деле`);
-        const page = parseCasePage(r.text), flow = parseFlow(r.text), cardP = mosCard(parseCaseCard(r.text), l.url), cmpP = parseComplaints(r.text); // v3.11: суд страницы (из title) — в события
+        const psk = kind === 'pskov' ? await pskRead(r.text, r.url || l.url, async u => { await sleep(Math.min(delay, 1500)); return fetchPageSmart(u, cfg.timeoutMs, logf); }) : kind === 'msport' ? mspRead(r.text, r.url || l.url) : null; if (psk) mspOwnNo(psk.card, l.courtNo || c.courtNo);
+        const page = psk ? psk.page : parseCasePage(r.text), flow = psk ? psk.flow : parseFlow(r.text), cardP = psk ? psk.card : mosCard(parseCaseCard(r.text), l.url), cmpP = psk ? [] : parseComplaints(r.text); // v3.11: суд страницы (из title) — в события
         if (!page.hearings.length && !page.acts.length && !flow.length && !cmpP.length && AA.mode !== 'primary' && await tryAA('таблицы не распознаны')) return;
         apply(page, flow, cardP, parseUid(r.text) || c.uid || '', '', cmpP);
         if (kind === 'sudrf') await extras(r.text, page, cardP, r.url);
         // v3.48: судебные акты страницы; что уже известно — в pack.akts (слепок)
-        if (kind === 'sudrf' || kind === 'mos') {
+        if (kind === 'sudrf' || kind === 'mos' || psk) {
           const sk = seenKey(c, l), ctx = { number: c.number, uid: parseUid(r.text) || c.uid || '', courtNo: l.courtNo || (l.mat ? cardP.number || '' : c.courtNo) || '', stage: l.stage, url: l.url, judge: page.judge || cardP.judge || '', court: cardP.court || '', pageNo: cardP.number || '', pageUid: parseUid(r.text) || '' };
-          const x = await aktEvents(aktList(r.text, kind, r.url, cardP, todayISO()), ctx, { known: pack.akts && pack.akts[sk], wk: !!c.wk, timeoutMs: cfg.timeoutMs, pause: Math.min(delay, 1500), logf });
+          const x = await aktEvents(psk ? psk.akts : aktList(r.text, kind, r.url, cardP, todayISO()), ctx, { known: pack.akts && pack.akts[sk], wk: !!c.wk, timeoutMs: cfg.timeoutMs, pause: Math.min(delay, 1500), logf });
           stats.akts.set(sk, x.known); stats.actTexts = (stats.actTexts || 0) + x.events.length; stats.actTextErrors = (stats.actTextErrors || 0) + x.errors;
           for (const e of x.events) { mk(e); byId.set(e.externalId, e); }
         }
@@ -1575,10 +1740,11 @@ async function uidSearch(body) {
   const uid = String(body.uid || '').trim().toUpperCase();
   const noOf = x => (x && x.no !== undefined ? String(x.no).replace(/\s+/g, '') : ''), sure = US_UID.test(uid);
   if (!sure && !(Array.isArray(body.items) && body.items.some(noOf))) return { ok: false, error: 'УИД не распознан' };
-  const items = (Array.isArray(body.items) ? body.items : []).filter(x => x && (noOf(x) ? (US_NO_Q.includes(x.q) || (x.q === 'mos' && x.inst === 'i1' && !!mosAlias(x.site))) && US_NO.test(noOf(x)) : sure) && (x.q === 'mos' ? (x.inst === 'ap' || x.inst === 'i1') && hostOf(x.site) === 'mos-gorsud.ru' : Object.prototype.hasOwnProperty.call(US_TABLES, x.q) && hostKind(String(x.site || '')) === 'sudrf') && /^https:/.test(String(x.site))).slice(0, US_MAX);
+  const items = (Array.isArray(body.items) ? body.items : []).filter(x => x && x.q === 'pskov' ? x.inst === 'i1' && /^https:\/\/mirsud\.pskov\.ru\/$/.test(String(x.site)) && (noOf(x) ? PSK_NO.test(noOf(x)) : sure) : x && (noOf(x) ? (US_NO_Q.includes(x.q) || (x.q === 'mos' && x.inst === 'i1' && !!mosAlias(x.site))) && US_NO.test(noOf(x)) : sure) && (x.q === 'mos' ? (x.inst === 'ap' || x.inst === 'i1') && hostOf(x.site) === 'mos-gorsud.ru' : Object.prototype.hasOwnProperty.call(US_TABLES, x.q) && hostKind(String(x.site || '')) === 'sudrf') && /^https:/.test(String(x.site))).slice(0, US_MAX);
   if (!items.length) return { ok: false, error: 'нет судов для поиска' };
   const started = Date.now();
   const out = await Promise.all(items.map(async it => {
+    if (it.q === 'pskov') return pskSearch(uid, noOf(it), String(it.vid || ''), () => US_BUDGET_MS - (Date.now() - started));
     if (it.q === 'mos') return mosUidSearch(uid, () => US_BUDGET_MS - (Date.now() - started), it.inst === 'i1' ? { no: noOf(it), alias: mosAlias(it.site) } : null);
     const r = { inst: String(it.inst || '').slice(0, 10), site: hostOf(it.site), q: it.q, state: '', rows: [], open: uidSearchUrl(it.site, it.q, uid, 1, noOf(it)), ...(noOf(it) ? { no: noOf(it) } : {}) };
     try {
@@ -1674,7 +1840,7 @@ const aktExt = b => { const h = b.subarray(0, 5).toString('latin1'); return b.le
 // какой акт просит программа: дата, вид и номер из его externalId, без отметок рассмотрения
 const aktWant = id => (String(id || '').replace(/\|[cnp]:[^|]*/g, '').match(/([^|]*\|-\|akt:.*)$/) || [])[1] || '';
 // карточка на сайте суда — в ключе события: у двух судов совпадают и номер дела, и дата, и вид акта
-const aktCard = url => { try { const u = new URL(url); return h8(u.hostname + '/' + (u.searchParams.get('case_id') || u.searchParams.get('case_uid') || u.searchParams.get('_uid') || u.searchParams.get('_id') || u.pathname)).slice(0, 8); } catch (e) { return ''; } };
+const aktCard = url => { try { const u = new URL(url); return h8(u.hostname + '/' + (u.searchParams.get('case_id') || u.searchParams.get('case_uid') || u.searchParams.get('_uid') || u.searchParams.get('_id') || (hostIn(u.hostname, 'mirsud.pskov.ru') ? u.pathname + '?' + (u.searchParams.get('id') || '') : u.pathname))).slice(0, 8); } catch (e) { return ''; } };
 // события acttext. o.known — что уже было на этой ссылке ({ ключ: { h, f, b } }); нет — первое чтение. o.hand — чтение по кнопке: все акты;
 // o.want — акт, у которого нужен текст, o.wantH — его отпечаток. Прежний акт узнаётся по содержанию, а не по месту на странице: суд добавил акт того же
 // дня или в карточке появилась дата — ключ прежнего не меняется. Акт, пропавший со страницы, из памяти не уходит. Ответ: { events, known, errors }
@@ -1780,7 +1946,7 @@ async function myCases(body) {
   const name = mcName(body.name), from = String(body.from || ''), raw = Array.isArray(body.items) ? body.items : [], nameOf = it => (it.name === undefined ? name : mcName(it.name));
   if (raw.some(it => it && !nameOf(it)) || (!raw.length && !name)) return { ok: false, error: 'фамилия — русскими буквами, от 3 знаков' };
   if (from && !(/^\d{4}-\d{2}-\d{2}$/.test(from) && Date.parse(from) > 0)) return { ok: false, error: 'дата не распознана' };
-  const all = raw.filter(x => x && (x.q === 'mos' ? hostOf(x.site) === 'mos-gorsud.ru' : Object.prototype.hasOwnProperty.call(MC_NAME, x.q) && hostKind(String(x.site || '')) === 'sudrf') && /^https:/.test(String(x.site)));
+  const all = raw.filter(x => x && (x.q === 'mos' ? hostOf(x.site) === 'mos-gorsud.ru' : pskFind(x.q) ? hostOf(x.site) === 'mirsud.pskov.ru' : Object.prototype.hasOwnProperty.call(MC_NAME, x.q) && hostKind(String(x.site || '')) === 'sudrf') && /^https:/.test(String(x.site)));
   if (!all.length) return { ok: false, error: 'нет сайтов судов: *.sudrf.ru или mos-gorsud.ru' };
   const items = all.slice(0, MC_MAX), till = Date.now() + (Number(process.env.MC_BUDGET_MS) || MC_BUDGET_MS), left = () => till - Date.now(), out = new Array(items.length);
   const pause = Number(process.env.MC_PAUSE_MS) || 1200;
@@ -1793,7 +1959,7 @@ async function myCases(body) {
   } };
   const asked = new Set();
   const one = async (it, i) => {
-    const name = nameOf(it), mos = it.q === 'mos', cap = mos ? null : capOf(it.cap), urlOf = (srv, page, vn) => (mos ? mosCasesUrl(name, from, page) : nv ? nsUrl(it.site, nv, it.q, { name, from }, srv, page, vn) : myCasesUrl(it.site, it.q, name, from, srv, page, vn)); let nv = cap && cap.v ? cap.v : '';
+    const name = nameOf(it), psk = pskFind(it.q), mos = psk || it.q === 'mos', cap = mos ? null : capOf(it.cap), urlOf = (srv, page, vn) => (psk ? pskCasesUrl(it.q, name, from, page) : mos ? mosCasesUrl(name, from, page) : nv ? nsUrl(it.site, nv, it.q, { name, from }, srv, page, vn) : myCasesUrl(it.site, it.q, name, from, srv, page, vn)); let nv = cap && cap.v ? cap.v : '';
     const srv = mcInt(it.srv, 9), first = mcInt(it.page, MC_PAGES); let vn = /^[0-9A-Za-z]{4,12}$/.test(String(it.vn || '')) ? String(it.vn) : '', page = first, seen = 0;
     const r = out[i] = { site: hostOf(it.site), q: it.q, name, srv, page: first, state: '', full: false, total: -1, rows: [], next: null, srvs: [], err: '', open: urlOf(srv, 1, '') }, askKey = r.site + '|' + srv + '|' + (cap ? cap.id + cap.code : '');
     if (asked.has(askKey)) { r.state = 'captcha'; r.err = 'сайт просит код с картинки'; return 0; }
@@ -1804,7 +1970,7 @@ async function myCases(body) {
         if (!mos && !nv && NS_RE.test(p.text)) { const f = await nsOf(it.site, srv, get); if (!f) throw new Error('форма поиска на сайте суда не распознана'); nv = f.v; r.open = urlOf(srv, 1, '') || r.open;
           if (!urlOf(srv, 1, '')) { r.state = 'none'; r.total = 0; r.full = true; break; } if (f.cap) { r.state = 'captcha'; break; } await sleep(pause); url = urlOf(srv, page, vn); p = await get(url); }
         if (!mos && SDP_NO.test(p.text)) { const l = srvsOf((await get(sdpMain(it.site))).text).filter(x => x !== String(srv)); if (srv === 1 && l.length) { r.state = 'none'; r.total = 0; r.full = true; r.srvs = l; } else { r.state = 'unknown'; r.err = 'страница не распознана'; } break; }
-        const m = mos ? mosCasesPage(p.text, p.url || url, page) : myCasesPage(p.text, p.url || url);
+        const m = psk ? pskCasesPage(p.text, url, page) : mos ? mosCasesPage(p.text, p.url || url, page) : myCasesPage(p.text, p.url || url);
         if (m.state === 'captcha' && page !== first && !r.err) { r.next = { page, vn }; break; }
         // продолжение не распознано — прочитанное остаётся, но полным список не считается
         if (m.state !== 'found') { if (page === first) { r.state = m.state; r.total = m.total; r.full = m.state === 'none' && page === 1; if (page > 1) r.err = 'страница ' + page + ' не распознана'; } else r.err = 'страница ' + page + ' не распознана'; r.srvs = [...new Set(r.srvs.concat(m.srvs))].filter(x => x !== String(srv)); break; }
@@ -1957,6 +2123,10 @@ function runTests() {
   const mc2 = parseCaseCard('<div class="row"><div class="left">Номер заявления</div><div class="right">Ма-0003/2026</div></div><div class="row"><div class="left">Подсудимый</div><div class="right">Вымыслов В.В.<br>(Ст. 158, Ч. 1)</div></div>');
   t('v3.31 Москва: номер заявления «Ма-…», подсудимый без статьи', mc2.number === 'Ма-0003/2026' && mc2.parties.length === 1 && mc2.parties[0].role === 'Подсудимый' && mc2.parties[0].name === 'Вымыслов В.В.');
   t('kad', hostKind('https://kad.arbitr.ru/card/xxxx') === 'kad');
+  t('v3.65: портал мировых судей Псковской области', hostKind('https://mirsud.pskov.ru/courtsst/activity/decisioncs/?id=1') === 'pskov' && hostKind('https://xmirsud.pskov.ru/') === 'other');
+  t('v3.65: порталы Чечни, Ставрополья, ХМАО и ЯНАО', hostKind('https://mirsud.yanao.ru/10/cases') === 'msport' && hostKind('https://old.mirsud.yanao.ru/') === 'other' && hostKind('https://arsk1.mirsud.tatarstan.ru/cases') === 'msport' && hostKind('https://n-savin3.mirsud.tatarstan.ru/') === 'msport' && hostKind('https://mirsud.tatarstan.ru/') === 'other' && hostKind('https://arsk1.mirsud.tatarstan.ru.example.com/') === 'other' && hostKind('https://mirsud86.ru/60/cases') === 'msport' && hostKind('https://mirsud86.ru.example.org/') === 'other' && pageHasNumber('№ 02-0020/2605/2027', '2-20/2605/2027') && hostKind('https://visaitovsky-5.mirsud-chr.ru/cases') === 'msport' && hostKind('https://stavmirsud.ru/1') === 'msport' && ['https://mirsud-chr.ru.example.org/', 'https://xstavmirsud.ru/', 'https://a.b.mirsud-chr.ru/'].every(u => hostKind(u) === 'other'));
+  t('v3.65: номер участка с нулями и без', pageHasNumber('Дело № 02-0011/99/2026', '2-11/99/2026') && pageHasNumber('№ 2-11/99/2026', '02-0011/99/2026') && !pageHasNumber('№ 02-0111/99/2026', '2-11/99/2026') && !pageHasNumber('№ 02-0011/9/2026', '2-11/99/2026') && !pageHasNumber('2-011/2026', '2-11/2026'));
+  t('v3.65: дата через дефис и невозможная дата', pskDay('07-10-2026') === '07.10.2026' && pskDay('31.02.2026') === '' && pskDay('01.01.0226') === '');
 
   // декодер cp1251: «Дело» = 0xC4 0xE5 0xEB 0xEE
   t('cp1251 вручную', decode1251(Buffer.from([0xC4, 0xE5, 0xEB, 0xEE])) === 'Дело');
@@ -2540,7 +2710,8 @@ async function collectOne(body) {
     const pm = bad ? null : pageMatchesCase(r.text, { courtNo }, { uid: uidIn, numbers });
     if (pm && !pm.ok) { const found = pm.found; return found.length ? { ok: false, error: `ссылка ведёт на другое дело: на странице номер ${found.join(', ')}, а в деле ${pm.known.join(', ')}${uidIn ? ' (и УИД дела на странице нет)' : ''}`, mismatch: true, found } : { ok: false, error: `страница не распознана: на ней нет номера дела ${courtNo} — получено ${pageBrief(r)}`, unparsed: true }; }
     if (pm && (pm.byUid || pm.byOther)) match = { byUid: pm.byUid, byOther: pm.byOther, found: pm.found, link: courtNo };
-    if (!bad) { card = mosCard(parseCaseCard(r.text), url); page = parseCasePage(r.text); flow = parseFlow(r.text); cmp = parseComplaints(r.text); akts = aktList(r.text, kind, r.url, card, todayISO()); aktUid = parseUid(r.text) || ''; }
+    if (!bad && (kind === 'pskov' || kind === 'msport')) { const x = kind === 'msport' ? mspRead(r.text, r.url || url) : await pskRead(r.text, r.url || url, async u => { await sleep(500); return fetchPageSmart(u, timeoutMs, () => {}); }); mspOwnNo(x.card, courtNo); card = x.card; page = x.page; flow = x.flow; akts = x.akts; aktUid = parseUid(r.text) || ''; if (!card.number) return { ok: false, error: 'на странице нет карточки дела — откройте на сайте само дело и вставьте его адрес', unparsed: true }; }
+    else if (!bad) { card = mosCard(parseCaseCard(r.text), url); page = parseCasePage(r.text); flow = parseFlow(r.text); cmp = parseComplaints(r.text); akts = aktList(r.text, kind, r.url, card, todayISO()); aktUid = parseUid(r.text) || ''; }
     if ((bad || (!page.hearings.length && !page.acts.length && !flow.length && !cmp.length)) && kind === 'sudrf' && aaEnabled() && AA.mode !== 'primary') { try { await viaAA(); } catch (e) { if (bad) return { ok: false, error: `сайт суда не отдал страницу (HTTP ${r ? r.status : '—'}); ${errText(e)}` }; } }
     else if (bad) return { ok: false, error: `сайт суда не отдал страницу (HTTP ${r ? r.status : '—'})` };
   }
@@ -2578,6 +2749,7 @@ function courtInfoPage(url) {
     if (h === 'kad.arbitr.ru' || h === 'arbitr.ru' || h === 'www.arbitr.ru' || h === 'my.arbitr.ru') return { err: 'по ссылке КАД суд не определить — нужен адрес сайта арбитражного суда (например, https://<суд>.arbitr.ru)' };
     return { page: 'https://' + h + '/' };
   }
+  if (k === 'pskov' || k === 'msport') return { err: 'мировые судьи: контакты участка коллектор не читает — впишите их в карточку суда вручную' };
   return { err: 'сайт не распознан как сайт суда (sudrf.ru, mos-gorsud.ru, arbitr.ru)' };
 }
 // строки страницы: переносы — по блокам и ячейкам, теги сняты
