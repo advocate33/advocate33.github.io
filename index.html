@@ -10,8 +10,8 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Санегор">
 <link rel="manifest" id="manifest-placeholder">
-<meta name="build" content="31.12.2026 02:15 · 3ee5034a">
-<meta name="build-no" content="554">
+<meta name="build" content="31.12.2026 10:36 · 7e3e1cf2">
+<meta name="build-no" content="555">
 <meta name="theme-color" content="#172c48">
 <title>Санегор</title>
 <style>
@@ -13734,11 +13734,14 @@ async function kadProtoCopy() {
 // ▼▼▼ sync/msproto.js
 const MS_READ = { req: null, caseId: null, timer: null }, MS_WAIT = 15 * 60000, MS_FILE_MAX = 12 * 1024 * 1024;
 function msHostOk(url) {
-  let u; try { u = new URL(String(url || '').trim()); } catch (e) { return false; }
-  return /^https?:$/.test(u.protocol) && /(^|\.)msudrf\.ru$/.test(u.hostname.toLowerCase().replace(/\.$/, ''));
+  return msWinOk(url) || !!msPortal(url);
+}
+function msWinOk(url) {
+  let u; try { u = new URL(String(url || '').trim()); } catch (e) { return false; } if (!/^https?:$/.test(u.protocol)) return false;
+  const h = u.hostname.toLowerCase().replace(/\.$/, ''), b = /(^|\.)msudrf\.ru$/.test(h) ? null : msBridge(); return b ? u.protocol === 'https:' && !!msPortal(url) && b.hosts.includes(h.replace(/^www\./, '')) : /(^|\.)msudrf\.ru$/.test(h);
 }
 function msLinkOf(c) { const url = String((c && c.link) || '').trim(); return url && msHostOk(url) ? { url, number: String(c.courtNo || '').trim(), stage: 'Первая инстанция', field: 'link' } : null; }
-function msCardId(url) { if (!msHostOk(url)) return ''; const u = new URL(String(url).trim()), id = u.searchParams.get('case_id'); return id ? u.hostname.toLowerCase() + '|' + id : ''; }
+function msCardId(url) { if (!msHostOk(url)) return ''; if (msMosOk(url)) { const m = msMosCard(url); return m ? 'mos-sud.ru|' + m[3].toLowerCase() : ''; } if (msSpbOk(url)) { const m = msSpbCard(url); return m ? 'mirsud.spb.ru|' + msNo(m.id) : ''; } const u = new URL(String(url).trim()), id = u.searchParams.get('case_id'); return id ? u.hostname.toLowerCase() + '|' + id : ''; }
 function msDropLinks(list) { return (list || []).filter(l => !(l && msHostOk(l.url))); }
 function msCaseNoMs(c) { return msLinkOf(c) ? Object.assign({}, c, { link: '' }) : c; }
 
@@ -13790,6 +13793,8 @@ const MS_NO_RE = /№\s*([0-9]{1,2}(?:\/[0-9]{1,2})?[а-яёa-z]{0,2}[-–][0-9]
 function msCourtName(html) { return msTxt((String(html).match(/id\s*=\s*["']?court_name["']?[^>]*>([\s\S]*?)<\/span>/i) || [])[1] || (String(html).match(/<title\b[^>]*>([\s\S]*?)<\/title>/i) || [])[1]).slice(0, 200); }
 function msParse(html, url, today) {
   today = today || todayISO(); const src = String(html || '').replace(/<(script|style|noscript)\b[\s\S]*?<\/\1\s*>/gi, ' '), court = msCourtName(src), ms = msHostOk(url) || (!url && /\bmsudrf\.ru\b/i.test(src)), base = { url: msHostOk(url) ? String(url).trim() : '', court, ms };
+  if (msMosOk(url)) return msParseMos(src, base, today);
+  if (msSpbOk(url)) return msParseSpb(src, base, today);
   if (!ms) return { kind: 'other', ...base };
   const doc = src.search(/<div\b[^>]*class\s*=\s*["'][^"']*\blawcase-document\b/i);
   if (doc >= 0) return msParseAct(src.slice(doc), base, today);
@@ -13820,16 +13825,20 @@ function msParseCard(src, tabs, base, today) {
       else if (/^результат/i.test(k)) card.result = v.slice(0, 300); else if (/^(дело рассмотрено|дата (рассмотрения|решения))/i.test(k)) decS = v;
     }
   }
+  return msCardDone(card, flow, odd, decS, seen, base, today);
+}
+function msCardDone(card, flow, odd, decS, seen, base, today) {
+  const bad = (what, s) => odd.push({ what, s }), isHear = f => (f.hearing === undefined ? /заседани|собеседовани|^беседа/i.test(f.title) : f.hearing);
   if (decS) { const d = msDate(decS, today); if (d && d.iso && d.iso <= today) card.decided = d.iso; else bad('Дело рассмотрено', decS); }
   const out = []; for (const f of flow) {
     const d = msDate(f.dateS, today); if (!d) { if (f.dateS) bad(f.title, f.dateS); continue; } if (d.bad) { bad(f.title, d.bad); continue; }
     if (card.decided && d.iso < card.decided && /окончание производства|сдача в архив|обращение к исполнению/i.test(f.title)) { bad(f.title, fmtDate(d.iso) + ' — раньше решения'); continue; }
-    out.push({ title: f.title, date: d.iso, time: f.time, result: f.result, judge: f.judge, hearing: /заседани|собеседовани|^беседа/i.test(f.title) });
+    out.push({ title: f.title, date: d.iso, time: f.time, result: f.result, judge: f.judge, hearing: isHear(f), ...(f.place ? { place: f.place } : {}) });
   }
-  const refused = /приказ/i.test(card.result) && /отказ|возвра|отмен/i.test(card.result), named = /приказ/i.test(card.result) && !refused, said = flow.some(f => /судебн\S* приказ/i.test(f.title + ' ' + f.result)), roles = card.parties.some(p => /^(взыскатель|должник)/i.test(p.role)), noHear = !flow.some(f => /заседани/i.test(f.title));
+  const refused = /приказ/i.test(card.result) && /отказ|возвра|отмен/i.test(card.result), named = /приказ/i.test(card.result) && !refused, said = flow.some(f => /судебн\S* приказ/i.test(f.title + ' ' + f.result)), roles = card.parties.some(p => /^(взыскатель|должник)/i.test(p.role)), noHear = !flow.some(f => (f.hearing === undefined ? /заседани/i.test(f.title) : f.hearing));
   const order = named || (!refused && noHear && !!(card.decided || card.result) && (said || roles));
-  const unsure = !order && noHear && /удовлетвор/i.test(card.result) && !flow.some(f => /решени|заочн|упрощ/i.test(f.title + ' ' + f.result));
-  const full = seen.flow && seen.sides && out.length > 0 && !flow.some(f => /заседани|собеседовани|^беседа/i.test(f.title) && (!(msDate(f.dateS, today) || {}).iso || (!f.time && msDate(f.dateS, today).iso >= today)));
+  const unsure = !order && noHear && (/удовлетвор/i.test(card.result) || (!!msPortal(base.url) && !refused && !!card.result)) && !flow.some(f => /решени|заочн|упрощ/i.test(f.title + ' ' + f.result));
+  const full = seen.flow && seen.sides && out.length > 0 && !flow.some(f => isHear(f) && (!(msDate(f.dateS, today) || {}).iso || (!f.time && msDate(f.dateS, today).iso >= today)));
   return { kind: 'card', ...base, card, flow: out, odd, order, unsure, refused, full };
 }
 const MS_MON = ['январ', 'феврал', 'март', 'апрел', 'ма', 'июн', 'июл', 'август', 'сентябр', 'октябр', 'ноябр', 'декабр'];
@@ -13846,16 +13855,89 @@ function msParseAct(seg, base, today) {
   return { kind: 'act', ...base, act: { name, label, text: text.slice(0, 200000), len: text.length, date: d && d.iso && d.iso <= today ? d.iso : '', part, uid: (top.match(MS_UID_RE) || [''])[0], number: (top.match(MS_NO_RE) || ['', ''])[1].replace(/–/g, '-') } };
 }
 
+const msMosOk = url => { try { const u = new URL(String(url || '').trim()); return /^https?:$/.test(u.protocol) && /^(www\.)?mos-sud\.ru$/.test(u.hostname.toLowerCase().replace(/\.$/, '')); } catch (e) { return false; } };
+const msMosCard = url => (msMosOk(url) ? (new URL(String(url).trim()).pathname.match(/^\/(\d{1,3})\/cases\/([a-z-]+)\/details\/([0-9a-z-]{8,})\/?$/i) || null) : null);
+const msMosName = n => 'Судебный участок № ' + Number(n) + ' г. Москвы';
+function msMosPlace(c) {
+  const u = (/^77MS0*(\d{1,4})(?=-|$)/i.exec(String((c && c.caseUid) || '').trim()) || [])[1], t = String((c && c.court) || ''), n = u || (/участ|миров/i.test(t) && /москв/i.test(t) && !/московск\S*\s+обл/i.test(t) ? (/№\s*(\d{1,3})(?!\d)/.exec(t) || [])[1] : '');
+  return Number(n) > 0 && Number(n) < 1000 ? { code: '77MS' + String(Number(n)).padStart(4, '0'), num: String(Number(n)), name: msMosName(n), site: 'https://mos-sud.ru/' + Number(n), reg: '77' } : null;
+}
+const msWhole = src => /<\/html\s*>/i.test(src);
+function msParseMos(src, base, today) {
+  const label = s => msTxt(s).replace(/^C(?=удья)/, 'С'), m = msMosCard(base.url), code = (src.match(/name\s*=\s*["']courtCode["'][^>]*value\s*=\s*["']77MS0*(\d{1,4})["']/i) || [])[1] || (m && m[1]) || '';
+  if (code) base.court = msMosName(code);
+  const cut = src.search(/class\s*=\s*["'][^"']*\bcardsud_wrapper\b/i); if (cut < 0) return { kind: /class\s*=\s*["'][^"']*\bdetailsLink\b/i.test(src) ? 'list' : /smart-?captcha|не робот/i.test(src) ? 'code' : 'other', ...base };
+  const body = src.slice(cut), end = body.search(/id\s*=\s*["']tabs-1["']|id\s*=\s*["']state-history["']/i), top = end > 0 ? body.slice(0, end) : body;
+  const card = { number: '', uid: '', judge: '', court: base.court, registered: '', category: '', result: '', decided: '', parties: [], material: '' }, flow = [], odd = []; let decS = '', parent = '', state = '';
+  for (const r of top.split(/<div\b[^>]*class\s*=\s*["']row_card["'][^>]*>/i).slice(1)) {
+    const x = r.match(/class\s*=\s*["']left["'][^>]*>([\s\S]*?)<\/div>\s*<div\b[^>]*class\s*=\s*["']right["'][^>]*>([\s\S]*?)<\/div>/i); if (!x) continue; const k = label(x[1]), v = msTxt(x[2]); if (!v) continue;
+    if (/^уникальный идентификатор/i.test(k)) card.uid = (v.toUpperCase().match(MS_UID_RE) || [''])[0]; else if (/^номер дела/i.test(k)) card.number = ((('№ ' + v).match(MS_NO_RE) || [])[1] || '').replace(/–/g, '-');
+    else if (/^стороны/i.test(k)) { for (const s of x[2].split(/<strong\b[^>]*>/i).slice(1)) { const q = s.match(/^([\s\S]*?)<\/strong>([\s\S]*)$/i); if (q) for (const n of q[2].split(/<br\s*\/?>/i).map(msTxt)) if (n && !card.parties.some(p => p.name === n && p.role === msRole(q[1]))) card.parties.push({ role: msRole(q[1]), name: n.slice(0, 300) }); } }
+    else if (/^дата (регистрации|поступления)/i.test(k)) { const d = msDate(v, today); if (d && d.iso && d.iso <= today) card.registered = d.iso; else odd.push({ what: k, s: v }); }
+    else if (/^судья/i.test(k)) card.judge = v.slice(0, 120); else if (/^категория/i.test(k)) card.category = v.slice(0, 300); else if (/^текущее состояние/i.test(k)) state = v.slice(0, 200); else if (/^дата рассмотрения/i.test(k)) decS = v; else if (/^результат/i.test(k)) card.result = v.slice(0, 300);
+    else if (/<a\b[^>]*href\s*=\s*["'][^"']*\/cases\/[a-z-]+\/details\//i.test(x[2])) parent = (('№ ' + v).match(MS_NO_RE) || [])[1] || '';
+  }
+  if ((m && /-exec$|material|claim/i.test(m[2])) || /^(0?13|0?3\/)/.test(card.number)) card.material = parent || 'да';
+  const box = id => { const i = body.search(new RegExp('id\\s*=\\s*["\']' + id + '["\']', 'i')); return i < 0 ? '' : body.slice(i).split(/<div\b[^>]*id\s*=\s*["']tabs-\d+["']/i)[0]; };
+  const table = (html, head) => { for (const t of html.split(/<table\b/i).slice(1)) { const rows = msRows(t.split(/<\/table>/i)[0]); if (rows.length && head.every((re, i) => !re || re.test(rows[0][i] || ''))) return { head: rows[0], rows: rows.slice(1) }; } return null; };
+  const hist = table(box('state-history'), [/^дата/i, /^состояние/i]), sess = table(box('sessions'), [/^дата и время/i]), docs = table(box('act-documents'), [/^дата/i, /^вид документа/i]);
+  for (const r of (hist || { rows: [] }).rows) if (r[1]) flow.push({ title: r[1].slice(0, 200), dateS: r[0], time: '', result: String(r[2] || '').slice(0, 300), judge: '', hearing: false });
+  if (sess) { const at = re => sess.head.findIndex(x => re.test(x)), iZ = at(/^зал/i), iS = at(/^стадия/i), iR = at(/^результат/i), g = (r, i) => (i >= 0 ? r[i] || '' : '');
+    for (const r of sess.rows) { const st = g(r, iS); flow.push({ title: (/заседани|беседа|собеседовани/i.test(st) ? st : 'Судебное заседание' + (st ? ' (' + st + ')' : '')).slice(0, 200), dateS: r[0] || '', time: ((r[0] || '').match(/\b([01]?\d|2[0-3]):[0-5]\d\b/) || [''])[0].replace(/^(\d:)/, '0$1').replace(/^00:00$/, ''), result: g(r, iR).slice(0, 300), judge: '', place: g(r, iZ).slice(0, 120), hearing: true }); } }
+  for (const r of (docs || { rows: [] }).rows) if (r[1] && !flow.some(f => f.result === r[1] && f.dateS.slice(0, 10) === String(r[0]).slice(0, 10))) flow.push({ title: 'Документ: ' + r[1].slice(0, 180), dateS: r[0], time: '', result: '', judge: '', hearing: false });
+  if (!card.result && decS) { const same = flow.filter(f => f.result && f.dateS.slice(0, 10) === decS.slice(0, 10)), h = same.find(f => f.hearing) || same[0]; if (h) card.result = h.result; }
+  return Object.assign(msCardDone(card, flow, odd, decS, { flow: !!(hist && sess) && msWhole(src), sides: card.parties.length > 0 }, base, today), { state });
+}
+const msSpbOk = url => { try { const u = new URL(String(url || '').trim()); return /^https?:$/.test(u.protocol) && /^(www\.)?mirsud\.spb\.ru$/.test(u.hostname.toLowerCase().replace(/\.$/, '')); } catch (e) { return false; } };
+const msSpbCard = url => { if (!msSpbOk(url)) return null; const u = new URL(String(url).trim()), m = u.pathname.match(/^\/cases\/detail\/(\d{1,3})\/?$/i), id = u.searchParams.get('id') || ''; return m && id ? { site: m[1], id } : null; };
+const msSpbName = n => 'Судебный участок № ' + Number(n) + ' Санкт-Петербурга';
+const MS_SPB_PLACE = { code: '78MS0000', num: '', name: 'Портал мировых судей Санкт-Петербурга', site: 'https://mirsud.spb.ru/cases/', reg: '78' };
+const msPortal = url => (msMosOk(url) ? 'mos' : msSpbOk(url) ? 'spb' : '');
+function msPortalPlace(c) {
+  const t = String((c && c.court) || ''); if (/^78MS/i.test(String((c && c.caseUid) || '').trim()) || (/участ|миров/i.test(t) && /петербург/i.test(t))) return MS_SPB_PLACE; return msMosPlace(c);
+}
+function msParseSpb(src, base, today) {
+  const at = src.search(/class\s*=\s*["'][^"']*\bcase-info\b/i), m = msSpbCard(base.url), h = msTxt((src.match(/<h1\b[^>]*>([\s\S]*?)<\/h1>/i) || [])[1]), no = (h.match(/(\d{1,2}(?:\/\d{1,2})?[а-яё]{0,2}-[0-9а-яё/-]*\/\d{4}(?:-\d{1,3})?)/i) || [])[1] || '';
+  if (at < 0 || !no) return { kind: /ng-repeat\s*=\s*["'][^"']*\bin\s+(cases|results|items)\b|\/cases\/detail\/\d+\/\?id=/i.test(src) ? 'list' : 'other', ...base };
+  const cut = src.slice(at).split(/<div\b[^>]*class\s*=\s*["'][^"']*\bcase-print\b/i)[0], card = { number: no, uid: '', judge: '', court: '', registered: '', category: '', result: '', decided: '', parties: [], material: /^(13|3\/)/.test(no) ? 'да' : '' }, flow = [], odd = []; let state = '', decS = '', site = m ? m[1] || m.site : '';
+  for (const r of cut.matchAll(/<b\b[^>]*class\s*=\s*["']table-title["'][^>]*>([\s\S]*?)<\/b>\s*<span\b[^>]*>([\s\S]*?)<\/span>/gi)) {
+    const k = msTxt(r[1]), v = msTxt(r[2]); if (!v) continue;
+    if (/участк/i.test(k)) site = (v.match(/\d{1,3}/) || [site])[0]; else if (/^судья/i.test(k)) card.judge = v.slice(0, 120); else if (/^уид/i.test(k)) card.uid = (v.toUpperCase().match(MS_UID_RE) || [''])[0]; else if (/^(сущность|категория)/i.test(k)) card.category = v.slice(0, 300);
+    else if (/^дата (поступления|регистрации)/i.test(k)) { const d = msDate(v, today); if (d && d.iso && d.iso <= today) card.registered = d.iso; else odd.push({ what: k, s: v }); } else if (/^статус/i.test(k)) state = v.slice(0, 200);
+  }
+  base.court = card.court = site ? msSpbName(site) : '';
+  const cells = re => cut.split(re).slice(1).map(x => x.split(/<\/article>|<div\b[^>]*class\s*=\s*["'][^"']*\bmodal\b/i)[0]).map(x => [...x.matchAll(/<div\b([^>]*)>([\s\S]*?)<\/div>/gi)].filter(y => !/hidden-lg/i.test(y[1])).map(y => msTxt(y[2])));
+  for (const r of cells(/<div\b[^>]*ng-repeat\s*=\s*["']person in [^>]*>/i)) if (r[0] && r[1] && !card.parties.some(p => p.name === r[0] && p.role === msRole(r[1]))) card.parties.push({ role: msRole(r[1]), name: r[0].slice(0, 300) });
+  for (const r of cells(/<div\b[^>]*ng-repeat\s*=\s*["']history_record in [^>]*>/i)) {
+    const [what, ...res] = String(r[2] || '').split(/\s+\/\s+/); if (!what) continue;
+    const time = (String(r[1] || '').match(/\b([01]?\d|2[0-3]):[0-5]\d\b/) || [''])[0].replace(/^(\d:)/, '0$1').replace(/^00:00$/, '');
+    flow.push({ title: what.slice(0, 200), dateS: r[0] || '', time, result: res.join(' / ').slice(0, 300), judge: '', hearing: /^((судебное|предварительное|открытое|закрытое|выездное)\s+)*заседание|^(собеседование|беседа)/i.test(what) });
+  }
+  const vague = flow.some(f => !f.hearing && /заседани/i.test(f.title) && ((msDate(f.dateS, today) || {}).iso || '') >= today);
+  const last = re => flow.filter(f => re.test(f.title)).pop(), off = last(/^отмен\S*\s+судебн\S*\s+приказ/i), made = last(/^вынесен\S*\s+судебн\S*\s+приказ/i), given = last(/^выдач\S*\s+судебн\S*\s+приказ/i);
+  if (off || made || given) { card.result = off ? 'Судебный приказ отменён' : 'Судебный приказ вынесен'; decS = (off || made || {}).dateS || ''; }
+  return Object.assign(msCardDone(card, flow, odd, decS, { flow: flow.length > 0 && !vague && msWhole(src), sides: card.parties.length > 0 }, base, today), { state });
+}
+
 const msNo = s => String(s || '').replace(/[\u2010-\u2015\u2212]/g, '-').replace(/[№\s]/g, '').toLowerCase();
+const msNoKey = s => msNo(s).replace(/^0+(?=\d)/, '').replace(/-0+(?=\d)/, '-');
+const msNoSame = (a, b) => !!msNo(a) && (msNoKey(a) === msNoKey(b) || msNoKey(a) === msNoKey(b).replace(/(\/\d{4})-\d{1,3}$/, '$1'));
 function msIdentity(p, c) {
   const link = msLinkOf(c), own = msNo(c && c.courtNo), uid = typeof crmUidOf === 'function' ? crmUidOf(c) : (c && c.caseUid) || '';
   if (p.kind === 'card') {
     const a = link ? msCardId(link.url) : '', b = msCardId(p.url), n = msNo(p.card.number);
-    if (own && n && own !== n) return { ok: false, why: 'на странице дело № ' + p.card.number + ', а в карточке № ' + c.courtNo };
+    const mat = p.card.material, portal = msPortal(p.url), same = !!own && !!n && (portal === 'spb' ? msNoSame(own, n) : msNoKey(own) === msNoKey(n)), pUid = p.card.uid ? msNo(p.card.uid) : '';
+    if (mat && own && !same) return { ok: false, why: 'это материал № ' + p.card.number + (mat !== 'да' ? ', а само дело — № ' + mat + ': нажмите на этот номер на странице суда и сохраните открывшуюся' : ', а не само дело: откройте на сайте дело № ' + c.courtNo) };
+    const uidOff = portal && pUid && uid && msNo(uid) !== pUid; if (uidOff && !(same && msNoKey(own) === msNoKey(n))) return { ok: false, why: 'УИД на странице — ' + p.card.uid + ', а в деле ' + uid };
+    if (mat && !own) return { ask: true, why: 'на странице не само дело, а материал № ' + p.card.number };
+    if (own && n && !same) return { ok: false, why: 'на странице дело № ' + p.card.number + ', а в карточке № ' + c.courtNo };
     if (a && b && a !== b) return { ok: false, why: 'страница другой карточки: её адрес не совпадает со ссылкой в деле' };
     if (link && p.url && new URL(link.url).hostname.toLowerCase() !== new URL(p.url).hostname.toLowerCase()) return { ok: false, why: 'страница другого судебного участка' };
+    if (uidOff) return { ask: true, why: 'номер совпал, а УИД разный: на странице — ' + p.card.uid + ', в деле — ' + uid };
+    if (portal && ((same && msNoKey(own) === msNoKey(n) && /\/\d+\/\d{4}$|\/\d{4}-\d+$/.test(n)) || (pUid && uid && msNo(uid) === pUid))) return { ok: true };
     if (own && n && !(a && b) && c.court && p.court && !courtNameSame(c.court, p.court)) return { ask: true, why: 'номер совпал, а суд в деле — «' + c.court + '», на странице — «' + p.court + '»' };
-    return (own && n) || (a && b) ? { ok: true } : { ask: true, why: 'в деле нет номера в суде — сверить страницу нечем' };
+    if (portal && same && msNoKey(own) !== msNoKey(n) && !(a && b) && !c.court) return { ask: true, why: 'номер совпал, а участок в деле не указан; на странице — «' + (p.court || p.card.number) + '»' };
+    return same || (a && b) ? { ok: true } : { ask: true, why: 'в деле нет номера в суде — сверить страницу нечем' };
   }
   const x = p.act; if (link && p.url && new URL(link.url).hostname.toLowerCase() !== new URL(p.url).hostname.toLowerCase()) return { ok: false, why: 'это акт другого судебного участка' };
   if (x.uid && uid) return msNo(x.uid) === msNo(uid) ? { ok: true } : { ok: false, why: 'УИД в тексте акта — ' + x.uid + ', а в деле ' + uid };
@@ -13867,10 +13949,11 @@ const msCaseKey = (p, c) => c.msKey || msCardId(p.url) || msCardId(c.link) || (m
 function msRowsOf(p, c, today) {
   const no = p.card.number || c.courtNo || '', st = 'Первая инстанция', url = p.url || c.link || '', src = 'Сайт мирового судьи', key = msCaseKey(p, c), rows = [], common = { courtNo: no, caseUid: '', source: src, crmNumber: c.number || '', court: p.card.court };
   const card = Object.assign({}, p.card); if (p.order || p.unsure || p.refused || !card.decided) { card.result = ''; card.decided = ''; }
+  if (c.courtNo && (msNoKey(c.courtNo) === msNoKey(card.number) || (msSpbOk(p.url) && msNoSame(c.courtNo, card.number)))) card.number = common.courtNo = c.courtNo;
   rows.push({ ...common, externalId: 'card:ms:' + key, title: ('Карточка дела ' + no).trim(), date: card.registered || (p.flow[0] || {}).date || today, eventType: 'casecard', judge: card.judge, raw: JSON.stringify({ card, st, url }) });
   for (const f of p.flow) {
     if (f.hearing) rows.push({ ...common, externalId: `ms|${key}|${f.date}|${f.time || '-'}|h`, date: f.date, eventType: 'hearing', judge: f.judge || card.judge,
-      title: (f.date >= today ? f.title + ' ' + fmtDate(f.date) + (f.time ? ' в ' + f.time : '') + (f.result ? ' — ' + f.result : '') : f.title + ' ' + fmtDate(f.date) + (f.result ? ': ' + f.result : '')), raw: `${c.number ? c.number + ' · ' : ''}${st}\n${url}\n${[f.title, fmtDate(f.date), f.time, f.result].filter(Boolean).join(' | ')}` });
+      title: (f.date >= today ? f.title + ' ' + fmtDate(f.date) + (f.time ? ' в ' + f.time : '') + (f.result ? ' — ' + f.result : '') : f.title + ' ' + fmtDate(f.date) + (f.result ? ': ' + f.result : '')), raw: `${c.number ? c.number + ' · ' : ''}${st}\n${url}\n${[f.title, fmtDate(f.date), f.time, f.place && 'зал ' + f.place, f.result].filter(Boolean).join(' | ')}` });
     rows.push({ ...common, externalId: `flow:ms:${key}:${f.date}:${f.time || '-'}:${msNo(f.title).slice(0, 80)}`, title: f.title, date: f.date, eventType: 'caseflow', judge: f.judge || card.judge, raw: JSON.stringify({ ...(f.result ? { result: f.result } : {}), ...(f.time ? { time: f.time } : {}), st, act: 'none' }) });
   }
   return { rows, card };
@@ -13923,7 +14006,7 @@ async function msActWrite(caseId, p, at) {
   await crmRecUpdate('cases', caseId, rc => { rc.msActs = Object.assign({}, rc.msActs, { [key]: at }); }); await refreshCasesCache(); return { act: r.title, fresh: r.fresh, uid, part: x.part };
 }
 function msKindWhy(p) {
-  return !p.ms ? 'Это не страница сайта мирового судьи (адрес участка кончается на msudrf.ru).' : p.kind === 'list' ? 'Это список дел. Нажмите в нём номер своего дела и сохраните открывшуюся страницу.'
+  return !p.ms ? 'Это не страница сайта мирового судьи (адрес участка кончается на msudrf.ru, в Москве — mos-sud.ru, в Петербурге — mirsud.spb.ru).' : p.kind === 'list' ? 'Это список дел. Нажмите в нём номер своего дела и сохраните открывшуюся страницу.'
     : p.kind === 'code' ? 'Сайт показал проверку с кодом, а не дело. Введите код, откройте дело и сохраните страницу заново.' : 'Дела на этой странице нет. Откройте на сайте участка само дело (заголовок «Дело № …») или текст судебного акта и сохраните страницу.';
 }
 async function msTake(caseId, html, url, at, sure) {
@@ -13949,6 +14032,7 @@ function msLines(r) {
   else if (p.unsure) out.push({ warn: true, both: true, order: p.card.decided || '', t: 'На сайте «' + p.card.result + '»' + (p.card.decided ? ' от ' + fmtDate(p.card.decided) : '') + ', а заседаний не было. Это судебный приказ или решение (например, в упрощённом производстве)? Пока не записано.' });
   else if (p.card.result && (r.kind === 'КоАП' || r.kind === 'Уголовное')) out.push({ warn: true, t: 'На сайте результат «' + p.card.result + '»' + (p.card.decided ? ' от ' + fmtDate(p.card.decided) : '') + '. По уголовным делам и делам КоАП программа его сама не записывает — впишите в форме дела.' });
   else if (p.card.result && !p.card.decided) out.push({ warn: true, t: 'На сайте результат «' + p.card.result + '», а верной даты решения нет — в дело не записан.' });
+  if (p.state && !p.card.decided && /реш[её]н|рассмотрен|заверш|прекращ|вступил|отказ|возвра/i.test(p.state)) out.push({ warn: true, t: 'На сайте состояние дела — «' + p.state + '». Дату и результат решения программа с этой страницы не берёт — впишите их в дело сами.' });
   if (r.diff.length) out.push({ warn: true, t: 'Расхождения (в деле оставлено как было): ' + r.diff.join('; ') + '.' });
   if (p.odd.length) out.push({ warn: true, t: 'Сомнительные даты на сайте, в дело не записаны: ' + p.odd.map(o => '«' + o.what + '» — ' + o.s).join('; ') + '.' });
   if (r.opp) out.push({ warn: true, t: r.opp });
@@ -13956,10 +14040,10 @@ function msLines(r) {
 }
 
 function msBridge() {
-  if (typeof AndroidApp !== 'undefined' && AndroidApp && typeof AndroidApp.msRead === 'function') return { read: (u, r) => AndroidApp.msRead(u, r) };
-  const D = typeof window === 'object' && window ? window.CRMDesktop : null; return D && typeof D.msRead === 'function' ? { read: (u, r) => D.msRead(u, r) } : null;
+  if (typeof AndroidApp !== 'undefined' && AndroidApp && typeof AndroidApp.msRead === 'function') return { read: (u, r) => AndroidApp.msRead(u, r), hosts: typeof AndroidApp.msHosts === 'function' ? String(AndroidApp.msHosts()).split(' ') : [] };
+  const D = typeof window === 'object' && window ? window.CRMDesktop : null; return D && typeof D.msRead === 'function' ? { read: (u, r) => D.msRead(u, r), hosts: String(D.msHosts || '').split(' ') } : null;
 }
-function msCase(c) { return !!c && (!!msLinkOf(c) || (!String(c.link || '').trim() && (/^\d{2}MS\d{4}-/i.test(String(c.caseUid || '').trim()) || (typeof isMagistrateCourt === 'function' && isMagistrateCourt(c.court))))); }
+function msCase(c) { return !!c && (!!msLinkOf(c) || (!String(c.link || '').trim() && !!msPortalPlace(c)) || (!String(c.link || '').trim() && (/^\d{2}MS\d{4}-/i.test(String(c.caseUid || '').trim()) || (typeof isMagistrateCourt === 'function' && isMagistrateCourt(c.court))))); }
 function msButton(c) { return msCase(c) ? `<button type="button" class="button small-btn" id="case-ms-read" onclick="openMsSheet('${jsq(c.id)}')">${icon('landmark')}Сайт участка</button>` : ''; }
 function msSteps(find) { return '<ol style="margin:8px 0 12px;padding-left:22px;line-height:1.6"><li>Откройте сайт участка и ' + (find || 'найдите своё дело') + '. Попросит код с картинки — введите.</li><li>Сохраните страницу: на компьютере Ctrl+S, на телефоне — меню браузера, «Скачать».</li><li>Выберите сохранённый файл.</li></ol>'; }
 function msOpenBtn(url) { const u = safeExternalUrl(url); return u ? `<a class="button" id="ms-open" href="${esc(u)}" target="_blank" rel="noopener noreferrer">${icon('landmark')}Открыть сайт участка</a>` : ''; }
@@ -13974,14 +14058,14 @@ async function msDecisionSet(caseId) {
 }
 async function openMsSheet(caseId, r) {
   const c = await getOne('cases', caseId); if (!c) { toast('Дело не найдено', true); return; }
-  await msPickInit(c); const t = msTarget(c), url = t ? t.url : '', app = !!msBridge(), win = app && !!url, id = jsq(caseId), good = !!r && !r.error && !r.ask, pick = msFileBtn(`msFilePick('${id}', this)`, !win && !good && !!url);
+  await msPickInit(c); const t = msTarget(c), url = t ? t.url : '', mos = !!msPortal(url), app = !!msBridge(), win = app && msWinOk(url), id = jsq(caseId), good = !!r && !r.error && !r.ask, pick = msFileBtn(`msFilePick('${id}', this)`, !win && !good && !!url);
   const res = r ? `<div id="ms-result" role="status">${r.ask ? `<div class="info-box warning">Это страница вашего дела? ${esc(r.ask.charAt(0).toUpperCase() + r.ask.slice(1))}.${r.p && r.p.card ? ` На странице: дело № ${esc(r.p.card.number || 'без номера')}, ${esc(r.p.court || 'суд не назван')}.` : ''}<div class="form-actions" style="margin:8px 0 0"><button type="button" class="button small-btn primary" id="ms-sure" onclick="msSure('${id}')">Да, это дело</button><button type="button" class="button small-btn" onclick="openMsSheet('${id}')">Нет</button></div></div>` : msLines(r).map(x => `<div class="info-box${x.warn ? ' warning' : ''}">${esc(x.t)}${x.order || x.both ? `<div class="form-actions" style="margin:8px 0 0">${x.order ? `<button type="button" class="button small-btn" id="ms-order" onclick="msOrderSet('${id}', '${x.order}')">${x.both ? 'Приказ' : 'Да, это приказ — записать дату'}</button>` : ''}${x.both ? `<button type="button" class="button small-btn" id="ms-decision" onclick="msDecisionSet('${id}')">Решение</button>` : ''}</div>` : ''}</div>`).join('')}</div>` : '';
   const place = t && t.place ? `<p id="ms-place"><b>${esc(t.place.name)}</b> <button type="button" class="button small-btn" id="ms-other" onclick="msPlaceOther()">Другой участок</button></p>` : '', find = t && t.card ? 'откройте дело' : 'найдите своё дело по фамилии или номеру и откройте его';
   const how = !url ? `${msPickHtml()}<details style="margin-top:12px"><summary>Страница дела уже сохранена</summary><div class="form-actions" style="margin-top:8px">${pick}</div></details>`
     : win ? `${place}<ol style="margin:8px 0 12px;padding-left:22px;line-height:1.6"><li>Нажмите «Открыть сайт участка».</li><li>Попросит код с картинки — введите, затем ${find}.</li><li>Нажмите «Записать в дело».</li></ol><div class="form-actions"><button type="button" class="button primary" id="ms-window" onclick="msWindow('${id}')">${icon('landmark')}Открыть сайт участка</button></div><p class="small muted">Не получилось — сохраните страницу дела в браузере и выберите файл.</p><div class="form-actions">${pick}</div>`
       : `${place}${msSteps(find)}<div class="form-actions">${msOpenBtn(url)}${pick}</div>`;
   openSheet('Сайт мирового судьи', res + (good ? `<div class="form-actions"><button type="button" class="button primary" onclick="openCaseSheet('${id}')">${icon('briefcase-business')}Вернуться в дело</button></div><details style="margin-top:12px"><summary>Прочитать ещё одну страницу</summary>` : '') + how
-    + `<p class="small muted">Так же сохраняется текст решения: откройте его на сайте участка${win ? ' и нажмите «Записать в дело»' : ', сохраните страницу и выберите файл'} — он ляжет в «Документы» дела. Код с картинки вводите только вы: сама программа за участком не следит.${win ? '' : ' Браузер может предупредить о сертификате: у сайтов участков он выдан на другое имя.'}</p>` + (good ? '</details>' : ''), sheetIsOpen() ? true : undefined);
+    + `<p class="small muted">${mos ? 'С этого портала программа читает страницу дела. Текст решения скачайте на сайте и добавьте в «Документы» дела сами.' : `Так же сохраняется текст решения: откройте его на сайте участка${win ? ' и нажмите «Записать в дело»' : ', сохраните страницу и выберите файл'} — он ляжет в «Документы» дела.`} Код с картинки вводите только вы: сама программа за участком не следит.${win || mos ? '' : ' Браузер может предупредить о сертификате: у сайтов участков он выдан на другое имя.'}</p>` + (good ? '</details>' : ''), sheetIsOpen() ? true : undefined);
 }
 let MS_ASK = null, MS_LAST = null;
 async function msShow(caseId, html, url, at) {
@@ -14001,7 +14085,7 @@ async function msFilePick(caseId, el) {
   if (x.error) { await openMsSheet(caseId, { error: x.error }); return null; } return msShow(caseId, x.html, x.url, x.at);
 }
 async function msWindow(caseId) {
-  const b = msBridge(), c = await getOne('cases', caseId), l = c && msTarget(c); if (!b || !l || !msHostOk(l.url)) { toast('Сначала выберите участок', true); return null; }
+  const b = msBridge(), c = await getOne('cases', caseId), l = c && msTarget(c); if (!b || !l || !msWinOk(l.url)) { toast('Сначала выберите участок', true); return null; }
   if (MS_READ.req) { toast('Окно суда уже открыто', true); return null; }
   const req = 'ms-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6); Object.assign(MS_READ, { req, caseId }); clearTimeout(MS_READ.timer);
   MS_READ.timer = setTimeout(() => { if (MS_READ.req === req) { MS_READ.req = null; toast('Окно суда не ответило — откройте его ещё раз', true); } }, MS_WAIT);
@@ -21053,19 +21137,20 @@ function caseLinkInst(url) {
   if (!/\.sudrf\.ru$/.test(h)) return '';
   if (/^\d+kas\.sudrf\.ru$/.test(h)) return 'cs';
   if (/^\d+ap\.sudrf\.ru$/.test(h)) return 'ap';
-  { const r = typeof ruFind === 'function' ? ruFind(h) : null; if (r && r.code) return { OS: 'ap', AV: 'ap', KV: 'cs' }[r.code.slice(2, 4)] || ''; }
+  { const r = typeof ruFind === 'function' ? ruFind(h) : null; if (r && r.code) return { OS: 'ap', OV: 'ap', AV: 'ap', KV: 'cs' }[r.code.slice(2, 4)] || ''; }
   if (/(^|[.-])(oblsud|obsud|kraevoy|kraysud|kraisud)([.-]|$)/.test(h) || /(^|\.)vs(--|\.)/.test(h)) return 'ap';
   return '';
 }
 const CASE_LINK_SLOT = { ap: { title: 'апелляцию', tab: 'Апелляция', link: ['linkApp', 'Ссылка на дело (апелляция)'], no: ['courtNoApp', '№ дела в апелляции'], noRe: /^(33а?|22[а-яё]?|12)-/i },
   cs: { title: 'кассацию', tab: 'Кассация', link: ['linkCass', 'Ссылка на дело (кассация)'], no: ['courtNoCass', '№ дела в кассации'], noRe: /^(8[гау]?|88а?|77|16)-/i } };
-const caseCourtHigh = n => { const s = String(n || ''); return /(московск|петербургск|севастопольск)\S*\s+городск\S*\s+суд/i.test(s) || (/областно|краево|верховн\S*\s+суд|кассацион|апелляцион|^\s*суд\s+\S+.*автономн/i.test(s) && !/районн|(^|\s)городск|гарнизонн|мирово|участ/i.test(s)); };
+const caseCourtHigh = n => { const s = String(n || ''); return /(московск|петербургск|севастопольск)\S*\s+городск\S*\s+суд/i.test(s) || (/областно|краево|(окружн|флотск)\S*\s+военн|верховн\S*\s+суд|кассацион|апелляцион|^\s*суд\s+\S+.*автономн/i.test(s) && !/районн|(^|\s)городск|гарнизонн|мирово|участ/i.test(s)); };
 const caseCourtInst = n => { const s = String(n || ''); return !caseCourtHigh(s) || /верховн\S*\s+суд\S*\s+(рф|российск)/i.test(s) ? '' : /кассацион/i.test(s) ? 'cs' : 'ap'; };
-function caseFirstLow(c, uid, no) { const p = typeof uidParse === 'function' ? uidParse((c && c.caseUid) || uid) : null; return !!p && ['RS', 'MS'].includes(p.type) && ![c && c.courtNo, no].some(x => /^\s*3[аa]?-/i.test(String(x || ''))); }
+function caseFirstLow(c, uid, no) { const p = typeof uidParse === 'function' ? uidParse((c && c.caseUid) || uid) : null; return !!p && ['RS', 'MS', 'GV'].includes(p.type) && ![c && c.courtNo, no].some(x => /^\s*3[аa]?-/i.test(String(x || ''))); }
 function caseFirstWrong(c) { return caseFirstLow(c) ? caseLinkInst(c && c.link) : ''; }
 function caseLinkMisplaced(c) {
   const inst = caseLinkInst(c && c.link); if (!inst) return null;
   if (caseCourtHigh(c && c.court) && !caseFirstLow(c)) return null;
+  { const p = typeof uidParse === 'function' ? uidParse(c && c.caseUid) : null, r = p && inst === 'ap' && typeof ruFind === 'function' ? ruFind(new URL(String(c.link).trim()).hostname.toLowerCase()) : null; if (r && r.code && ['OS', 'OV'].includes(p.type) && r.code.slice(2, 4) === p.type) return null; }
   return inst;
 }
 function caseLinkMoveModel(c) {
@@ -21086,7 +21171,7 @@ async function caseLinkMoveOpen(id) {
   const c = await getOne('cases', id); if (!c) { toast('Дело не найдено', true); return; }
   const m = caseLinkMoveModel(c); if (!m) { toast('Ссылка уже на своём месте'); return; }
   const row = x => `<li>«${esc(x.fromLabel)}»: <b>${esc(x.v)}</b> → «${esc(x.toLabel)}»; поле «${esc(x.fromLabel)}» станет пустым</li>`;
-  openSheet('Перенести в ' + m.s.title, `<p class="small muted">Дело ${esc(c.number || 'без номера')}${c.client ? ' · ' + esc(c.client) : ''}. В поле первой инстанции стоит ссылка ${m.inst === 'ap' ? 'областного (краевого) суда — это суд апелляции' : 'кассационного суда'}, а суд дела — «${esc(c.court || 'не указан')}». Из-за этого события с сайта ${m.inst === 'ap' ? 'апелляционного' : 'кассационного'} суда относятся к первой инстанции, а стадия не поднимается.</p>
+  openSheet('Перенести в ' + m.s.title, `<p class="small muted">Дело ${esc(c.number || 'без номера')}${c.client ? ' · ' + esc(c.client) : ''}. В поле первой инстанции стоит ссылка ${m.inst === 'ap' ? 'вышестоящего (областного, краевого, окружного военного) суда — это суд апелляции' : 'кассационного суда'}, а суд дела — «${esc(c.court || 'не указан')}». Из-за этого события с сайта ${m.inst === 'ap' ? 'апелляционного' : 'кассационного'} суда относятся к первой инстанции, а стадия не поднимается.</p>
     ${m.moves.length ? `<div class="section-label">Что изменится</div><ol class="steps-list">${m.moves.map(row).join('')}</ol>` : ''}
     ${m.ask ? `<div class="info-box warning" role="alert">«${esc(m.ask.label)}» уже заполнено: <b>${esc(m.ask.cur)}</b>. Откройте ссылку и сверьте номер дела на сайте суда — переносить, только если это то же дело.</div>
     <label class="check"><input type="checkbox" id="link-move-ok"> Ссылка относится к делу № ${esc(m.ask.cur)}</label>` : ''}
@@ -21125,7 +21210,7 @@ function integrityCaseKind(cases, out) {
     const w = typeof importCaseWords === 'function' ? importCaseWords(c, true) : null;
     if (w) for (const [k, n, why] of [['kind', 'Вид', 'сроки считаются по правилам ГПК'], ['status', 'Статус', 'дело считается действующим'], ['stage', 'Стадия', 'дело стоит вне стадий']]) if (w[k] && String(c[k] || '').trim() && w[k] !== c[k]) out.push({ type: 'Слово из таблицы, которого программа не знает', label: t + (c.client ? ' · ' + c.client : ''), detail: n + ' «' + c[k] + '»: ' + why + '. Выберите «' + w[k] + '» и проверьте сроки дела', open: ['caseFormFullOpen', c.id] });
     const inst = caseLinkMisplaced(c);
-    if (inst) out.push({ type: 'Ссылка вышестоящего суда в поле первой инстанции', label: t + (c.client ? ' · ' + c.client : ''), detail: 'Ссылка ' + (inst === 'ap' ? 'областного (краевого) суда' : 'кассационного суда') + ' стоит в «Ссылка на дело (сайт суда)», суд дела — «' + (c.court || 'не указан') + '». «Перенести в ' + CASE_LINK_SLOT[inst].title + '» — с предпросмотром', open: ['caseLinkMoveOpen', c.id] });
+    if (inst) out.push({ type: 'Ссылка вышестоящего суда в поле первой инстанции', label: t + (c.client ? ' · ' + c.client : ''), detail: 'Ссылка ' + (inst === 'ap' ? 'областного (краевого, окружного военного) суда' : 'кассационного суда') + ' стоит в «Ссылка на дело (сайт суда)», суд дела — «' + (c.court || 'не указан') + '». «Перенести в ' + CASE_LINK_SLOT[inst].title + '» — с предпросмотром', open: ['caseLinkMoveOpen', c.id] });
     else if (caseFirstLow(c) && (caseCourtHigh(c.court) || /^\s*(33а?|22к?|8[гау]|88а?|77|16)-/i.test(String(c.courtNo || '')))) out.push({ type: 'Данные вышестоящего суда в первой инстанции', label: t + (c.client ? ' · ' + c.client : ''), detail: 'Дело начато в районном суде или у мирового судьи (по УИД), а в полях первой инстанции — суд «' + (c.court || 'не указан') + '», № ' + (c.courtNo || 'не указан') + '. Исправьте суд, номер, судью и даты первой инстанции: от даты решения считаются сроки', open: ['caseFirstFixOpen', c.id] });
   }
 }
@@ -36043,6 +36128,7 @@ ${typeof fsyncGuideHtml === 'function' ? fsyncGuideHtml('') : ''}
 <p><b>Утерянное устройство.</b> «Настройки» → «Защита входа» → «Утерянное устройство»: список устройств, которые работали с этой базой (появляются после обмена с сервером или через облако), и когда каждое было на связи. «Пометить утерянным» — отметка уходит обменом; помеченное устройство при следующем обмене стирает у себя базу, настройки, пароли и ключи и открывается пустым. «Данные стёрты» программа пишет, только когда очищены все её базы — основная, локальная (ключ устройства и пароли) и база синхронизации через файл, даже если браузер не умеет перечислять базы; если браузер отказал, на экране «Стирание не завершено» с кнопкой «Повторить», а отметка остаётся — стирание повторится при следующем запуске. Стирание срабатывает, только когда программа на том устройстве запущена и получила отметку. На сервере и на других устройствах данные остаются. Пока устройство не вышло на связь, отметку можно снять. Сразу после отметки смените код сервера и пароль шифрования — тогда утерянное устройство не получит данные, даже если не выйдет в сеть. Там же — «Журнал входов на этом устройстве»: каждый ввод PIN-кода (верный и неверный) и вход по отпечатку, последние 50. Стирание убирает и настройки прежнего адреса /next/ и демонстрации; если хоть один ключ программы не удалился, вместо «Данные стёрты» — «Стирание не завершено» и «Повторить».</p>` },
   { id: 'monitor', title: 'Мониторинг судов', html: `
 <p id="help-uidfirst"><b>Ссылку на дело программа находит сама</b> (с версии 535). Заведите дело, выберите суд из списка и впишите номер — в течение часа программа найдёт карточку на сайте суда, запишет ссылку, УИД, судью и заседания, а затем сама поищет апелляцию и кассацию. На «Сегодня» появится строка «Найдена карточка дела на сайте суда» с кнопкой «Отменить». Сразу — карточка дела → «Сайты судов» → «Найти дело на сайтах судов». Если стороны на сайте другие или сайт просит код с картинки, программа спросит. Суды Москвы ищутся так же, на их общем портале (с версии 545). Не ищутся так дела мировых судей (о них — ниже) и арбитраж (он — по номеру через КАД).</p>
+<h3 id="help-mirovye">Мировые судьи</h3>
 <p id="help-uchastok"><b>Дело у мирового судьи</b> (с версии 536). Сайты участков (адрес кончается на msudrf.ru) просят код с картинки, поэтому страницу дела открываете вы, а программа её читает:</p>
 <ol><li>В карточке дела нажмите «Ещё» → «Сайт участка». Кнопка есть, если суд в деле — судебный участок мирового судьи или вставлена ссылка на его сайт. Ссылки нет — программа узнает участок по УИД, а нет и его — спросит (с версии 537): впишите номер и город, например «5 Ковров», и нажмите нужный. Ссылку она потом возьмёт со страницы дела.</li>
 <li>«Открыть сайт участка» — введите код, если сайт его спросит, и найдите своё дело.</li>
@@ -36050,8 +36136,10 @@ ${typeof fsyncGuideHtml === 'function' ? fsyncGuideHtml('') : ''}
 <li>«Выбрать сохранённую страницу» — программа запишет в пустые поля дела номер, судью, стороны и результат, добавит заседания и движение и скажет, что изменилось.</li></ol>
 <p id="help-uchastok-okno"><b>В приложениях «Санегор»</b> (для Android — с версии 1.45, для компьютера — с 1.4.19) сохранять страницу не нужно: «Открыть сайт участка» открывает его прямо в приложении. Введите код, откройте дело и нажмите «Записать в дело» — кнопка заработает, когда открыто само дело или текст решения. Приложение обновляется в «Настройках» → «Проверить обновления».</p>
 ${typeof helpFig === 'function' ? helpFig('uchastok') : ''}
-<p>Так же сохраняется текст решения: откройте его на сайте участка и выберите сохранённый файл — он ляжет в «Документы» дела. Страницу другого дела программа не запишет. Сомнительные даты сайта (бывает «31.12.0226») она не записывает, а называет. Судебный приказ решением не считает: дату приказа запишет кнопка, а дату вручения впишите сами — от неё считается срок возражений. Следить за участком сама программа не может: загляните на сайт перед заседанием и сохраните страницу ещё раз. Браузер может предупредить о сертификате — у сайтов участков он выдан на другое имя; паролей на этих сайтах не вводите. Проверено на гражданских делах; уголовные дела и дела КоАП устроены похоже, но если что-то не записалось — впишите в форме дела. Участки Москвы, Санкт-Петербурга, Татарстана, Красноярского и Ставропольского краёв и ещё нескольких регионов ведут свои сайты — так они не читаются, программа скажет об этом при выборе региона.</p>
-<p><b>Дело в апелляции и кассации</b> (карточка дела → «Сайты судов» → «Найти в апелляции и кассации»): программа ищет дело по УИД на сайтах областного и кассационного судов, а по делам Москвы — на портале московских судов: и в Мосгорсуде, и в районных судах по жалобам на мировых судей (с версии 532, коллектор 3.50). Нашлось — кнопка «Записать в дело» ставит ссылку и номер, дальше за делом следит мониторинг; «Не это дело» — больше не предлагать (с версии 440 — на всех ваших устройствах). Раз в неделю программа ищет сама, а дело, которое суд первой инстанции отправил в вышестоящий суд, — каждый день. <b>Найденное сама программа записывает в дело</b> (с версии 423): ссылку и номер, стадию «Апелляция» или «Кассация», и закрывает то, что от апелляции теряет смысл. На «Сегодня» — строка «Дело записано в апелляции: № …» с кнопкой «Отменить». Само записывается только производство по жалобе на итоговый акт: в деле есть дата подачи жалобы, а производство поступило не раньше неё и не раньше обжалуемого акта (с версии 425). Иначе — например, частная жалоба, рассмотренная до решения, — программа спрашивает на «Сегодня» и в листе называет причину; спрашивает и тогда, когда нашлось несколько дел или в деле записан другой номер. Если прежняя версия записала такое производство ошибочно, программа сама уберёт его из дела, вернёт стадию и сроки в работу и сообщит строкой «Исправлено» на «Сегодня». Сайт суда не ответил — поиск повторится через час. <b>Новый номер в суде первой инстанции</b> (с версии 431, коллектор 3.44): если дело вернулось на новое рассмотрение или заочное решение отменено, программа ищет новую карточку по УИД на сайте того же суда — кнопка в деле называется «Найти дело на сайтах судов». Прежняя карточка и поступившее раньше возврата не предлагаются. Нашлось одно дело, а номера и ссылки нового рассмотрения в карточке ещё нет — они записываются сами, на «Сегодня» — строка «Дело записано в суде первой инстанции: № …» с кнопкой «Отменить». Если в деле остались прежние номер и ссылка — строка «Похоже, у дела новый номер», решаете вы. Не ищется: арбитраж, апелляция на акты мировых судей вне Москвы и сами мировые судьи; если сайт суда просит код с картинки, программа даст ссылку.</p>
+<p>Так же сохраняется текст решения: откройте его на сайте участка и выберите сохранённый файл — он ляжет в «Документы» дела. Страницу другого дела программа не запишет. Сомнительные даты сайта (бывает «31.12.0226») она не записывает, а называет. Судебный приказ решением не считает: дату приказа запишет кнопка, а дату вручения впишите сами — от неё считается срок возражений. Следить за участком сама программа не может: загляните на сайт перед заседанием и сохраните страницу ещё раз. Браузер может предупредить о сертификате — у сайтов участков он выдан на другое имя; паролей на этих сайтах не вводите. Проверено на гражданских делах; уголовные дела и дела КоАП устроены похоже, но если что-то не записалось — впишите в форме дела. Участки Татарстана, Красноярского и Ставропольского краёв и ещё нескольких регионов ведут свои сайты — так они не читаются, программа скажет об этом при выборе региона.</p>
+<p id="help-uchastok-portal"><b>Мировые судьи Москвы и Санкт-Петербурга</b> (с версии 555): у них свои порталы — mos-sud.ru и mirsud.spb.ru, порядок тот же. «Ещё» → «Сайт участка» → «Открыть сайт участка», найдите своё дело и откройте его. В приложениях «Санегор» (для Android — с версии 1.47, для компьютера — с 1.4.20) портал открывается в окне: нажмите «Записать в дело». В браузере сохраните страницу и выберите файл. Для Москвы достаточно номера участка, для Петербурга участок выбирать не нужно. Программа запишет номер, УИД, судью, стороны, движение и заседания (для Москвы — с залом). Если открыт материал исполнения (в Москве номер начинается с 13), программа назовёт номер самого дела и попросит открыть его. Итог дела порталы пишут по-разному: если даты решения на странице нет, программа скажет об этом — впишите её сами. Текст решения с этих порталов скачайте и добавьте в «Документы» дела.</p>
+<h3 id="help-vyshe">Апелляция, кассация, поиск своих дел</h3>
+<p><b>Дело в апелляции и кассации</b> (карточка дела → «Сайты судов» → «Найти в апелляции и кассации»): программа ищет дело по УИД на сайтах областного и кассационного судов, а по делам Москвы — на портале московских судов: и в Мосгорсуде, и в районных судах по жалобам на мировых судей (с версии 532, коллектор 3.50). С версии 555 так же ищутся дела, которые начались в областном суде (апелляционный суд общей юрисдикции) и в военных судах (окружной, Апелляционный и Кассационный военные суды), а по делам мировых судей вне Москвы — апелляция в районном суде: он берётся из поля «Апелляционный суд», а если оно пустое — по названию участка. Если районный суд не определился, программа попросит вписать его. Нашлось — кнопка «Записать в дело» ставит ссылку и номер, дальше за делом следит мониторинг; «Не это дело» — больше не предлагать (с версии 440 — на всех ваших устройствах). Раз в неделю программа ищет сама, а дело, которое суд первой инстанции отправил в вышестоящий суд, — каждый день. <b>Найденное сама программа записывает в дело</b> (с версии 423): ссылку и номер, стадию «Апелляция» или «Кассация», и закрывает то, что от апелляции теряет смысл. На «Сегодня» — строка «Дело записано в апелляции: № …» с кнопкой «Отменить». Само записывается только производство по жалобе на итоговый акт: в деле есть дата подачи жалобы, а производство поступило не раньше неё и не раньше обжалуемого акта (с версии 425). Иначе — например, частная жалоба, рассмотренная до решения, — программа спрашивает на «Сегодня» и в листе называет причину; спрашивает и тогда, когда нашлось несколько дел или в деле записан другой номер. Если прежняя версия записала такое производство ошибочно, программа сама уберёт его из дела, вернёт стадию и сроки в работу и сообщит строкой «Исправлено» на «Сегодня». Сайт суда не ответил — поиск повторится через час. <b>Новый номер в суде первой инстанции</b> (с версии 431, коллектор 3.44): если дело вернулось на новое рассмотрение или заочное решение отменено, программа ищет новую карточку по УИД на сайте того же суда — кнопка в деле называется «Найти дело на сайтах судов». Прежняя карточка и поступившее раньше возврата не предлагаются. Нашлось одно дело, а номера и ссылки нового рассмотрения в карточке ещё нет — они записываются сами, на «Сегодня» — строка «Дело записано в суде первой инстанции: № …» с кнопкой «Отменить». Если в деле остались прежние номер и ссылка — строка «Похоже, у дела новый номер», решаете вы. Не ищется: арбитраж, апелляция на акты мировых судей вне Москвы и сами мировые судьи; если сайт суда просит код с картинки, программа даст ссылку.</p>
 <p><b>Данные для подачи в суд</b> (карточка дела → «Сайты судов» → «Данные для подачи»): всё, что спрашивают формы ГАС «Правосудие» и «Моего Арбитра», — по отдельным графам: фамилия, имя, отчество, индекс, серия и номер паспорта. Нажатие на строку копирует её — остаётся вставить в форму на сайте. Чего не хватает, сказано над списком.</p>
 <p id="help-mycases"><b>Найти мои дела</b> (с версии 528) — программа сама ищет на сайтах судов дела, которых в ней ещё нет:</p>
 <ol><li>«Суды и мониторинг» → «Найти мои дела». Фамилия уже вписана, суды ваших дел отмечены. Нужны ещё суды — откройте «Выбрать суды: округ, регион, район» (с версии 542): нажмите на округ, затем на регион — ваш раскрыт сразу. Галочка у региона отмечает все его суды, например всю Владимирскую область; галочка у города — все суды города. Быстрее найти суд — наберите город, район или область в поле над списком. Чем больше судов отмечено, тем дольше поиск. Выбор запомнится.</li>
@@ -36061,6 +36149,7 @@ ${typeof helpFig === 'function' ? helpFig('uchastok') : ''}
 <ul><li>Дела, которые уже есть в программе, не показываются — внизу написано, сколько их. Чужое дело однофамильца уберите кнопкой «Не моё»; вернуть его можно через «Показать скрытые».</li>
 <li>При следующем поиске появившиеся дела помечены «Новое».</li>
 <li>Жалоба в областном или кассационном суде записывается в карточку того же дела, если дело первой инстанции есть в программе. В карточке одно место для апелляции и одно для кассации: вторую жалобу по тому же делу программа не запишет и скажет об этом.</li>
+<li>Районный суд рассматривает и апелляции на решения и приговоры мировых судей — номера «11-…» и «10-…». Программа ищет и их (с версии 555): если дело мирового судьи уже есть, жалоба предлагается в его карточку.</li>
 <li>Жалобы на постановления по делам об административных правонарушениях районный суд ведёт отдельно, с номерами «12-…», — программа ищет и их (с версии 552). У такой строки пометка «жалоба на постановление». Постановление вынес инспектор или другой орган — заводите новое дело. Постановление мирового судьи, и дело о нём уже есть в программе — выберите в списке «Как жалобу в дело …»: жалоба встанет на своё место, а дело мирового судьи не изменится.</li>
 <li>«Не проверено» — сайт суда не ответил. Это не значит, что дел там нет: нажмите «Проверить их ещё раз» или посмотрите на сайте суда.</li>
 <li>Гражданские дела, дела по КАС и об административных правонарушениях ищутся по вашей фамилии. Уголовные дела и суды Москвы показывают только стороны, поэтому там программа ищет и ваших доверителей — людей с незавершёнными делами. Дело человека, которого в программе ещё нет, там не найдётся. Если суд не указал представителя в карточке дела, по фамилии оно тоже не найдётся.</li>
@@ -38257,10 +38346,11 @@ function msPlaceFind(reg, q) {
   const w = msNameKey(q).replace(/№/g, ' ').split(/[\s,.]+/).filter(Boolean);
   return msPlaces(reg).filter(p => { const n = msNameKey(p.name); return w.every(x => /^\d+$/.test(x) ? p.num === x : n.includes(x)); });
 }
+const msPlaceByCode = code => msPlaceMaps().code.get(code) || (code === MS_SPB_PLACE.code ? MS_SPB_PLACE : /^77MS\d{4}$/.test(code) ? msMosPlace({ caseUid: code }) : null);
 const MS_PICK = { caseId: '', code: '', reg: '', q: '', other: false }, MS_PICK_MAX = 30;
 function msTarget(c) {
   const l = msLinkOf(c); if (l) return { url: l.url, card: !!msCardId(l.url), place: null };
-  const mine = MS_PICK.caseId === c.id, p = mine && MS_PICK.code ? msPlaceMaps().code.get(MS_PICK.code) : mine && MS_PICK.other ? null : msPlaceOf(c); return p ? { url: p.site, card: false, place: p } : null;
+  const mine = MS_PICK.caseId === c.id, p = mine && MS_PICK.code ? msPlaceByCode(MS_PICK.code) : mine && MS_PICK.other ? null : msPlaceOf(c) || msPortalPlace(c); return p ? { url: p.site, card: false, place: p } : null;
 }
 async function msPickInit(c) {
   if (MS_PICK.caseId !== c.id) Object.assign(MS_PICK, { caseId: c.id, code: '', q: '', reg: '', other: false });
@@ -38268,6 +38358,8 @@ async function msPickInit(c) {
 }
 function msPickListHtml() {
   const reg = MS_PICK.reg; if (!reg) return '<p class="small muted">Выберите регион.</p>';
+  if (reg === '77') { const p = msMosPlace({ caseUid: '77MS' + ((/\d{1,3}/.exec(MS_PICK.q) || [''])[0]).padStart(4, '0') }); return p ? `<div class="list-rows set-list"><button type="button" class="list-btn ms-place" data-code="${p.code}" onclick="msPlacePick('${p.code}')"><span>${esc(p.name)}</span></button></div>` : '<p class="small muted">Впишите номер участка — для Москвы его достаточно.</p>'; }
+  if (reg === '78') return `<p class="small muted">Участок можно не выбирать: дела всех участков Петербурга — на одном портале.</p><div class="list-rows set-list"><button type="button" class="list-btn ms-place" data-code="${MS_SPB_PLACE.code}" onclick="msPlacePick('${MS_SPB_PLACE.code}')"><span>${MS_SPB_PLACE.name}</span></button></div>`;
   if (!MS_PLACES[reg]) return `<div class="info-box warning">${MS_OWN[reg] ? `У участков этого региона свой сайт — ${esc(MS_OWN[reg])}. Страницы оттуда программа пока не читает: впишите данные в форме дела.` : 'Участков этого региона в справочнике нет. Откройте сайт участка в браузере и сохраните страницу дела.'}</div>`;
   const l = msPlaceFind(reg, MS_PICK.q); if (!l.length) return '<p class="small muted">Такого участка нет. Попробуйте одно слово — город или район — и номер.</p>';
   return `<div class="list-rows set-list">${l.slice(0, MS_PICK_MAX).map(p => `<button type="button" class="list-btn ms-place" data-code="${p.code}" onclick="msPlacePick('${p.code}')"><span>${esc(p.name)}</span></button>`).join('')}</div>` + (l.length > MS_PICK_MAX ? `<p class="small muted">Показаны первые ${MS_PICK_MAX} из ${l.length}. Впишите номер участка или город.</p>` : '');
@@ -38278,7 +38370,7 @@ function msPickHtml() {
 function msPickDraw() { const b = document.getElementById('ms-places'); if (b) b.innerHTML = msPickListHtml(); }
 function msPickReg(v) { MS_PICK.reg = v; msPickDraw(); }
 function msPickQ(v) { MS_PICK.q = String(v || '').slice(0, 80); msPickDraw(); }
-async function msPlacePick(code) { if (!msPlaceMaps().code.has(code)) return; MS_PICK.code = code; MS_PICK.other = false; await openMsSheet(MS_PICK.caseId); }
+async function msPlacePick(code) { if (!msPlaceByCode(code)) return; MS_PICK.code = code; MS_PICK.other = false; await openMsSheet(MS_PICK.caseId); }
 async function msPlaceOther() { MS_PICK.code = ''; MS_PICK.other = true; await openMsSheet(MS_PICK.caseId); }
 
 // ▼▼▼ ui/courtsearch.js
@@ -38668,7 +38760,7 @@ function waitPillOpen() { const m = waitPillModel(); if (!m) return; if (m.pct <
 const MYC_KEY = 'crm_next_mycases', MYC_CHUNK = 2, MYC_MOS = 'https://mos-gorsud.ru/';
 if (typeof SYNC_SETTINGS_KEYS !== 'undefined' && !SYNC_SETTINGS_KEYS.includes(MYC_KEY)) SYNC_SETTINGS_KEYS.push(MYC_KEY);
 const MYC = { run: null, res: null, sites: [], busy: false, warned: '' };
-const MYC_Q = { ap: ['g2', 'p2', 'adm1', 'adm2'], cs: ['g33', 'p33', 'adm33'], '': ['g1', 'p1', 'adm', 'adm1'] };
+const MYC_Q = { ap: ['g2', 'p2', 'adm1', 'adm2'], cs: ['g33', 'p33', 'adm33'], '': ['g1', 'p1', 'adm', 'adm1', 'g2'] };
 const mycQ = (inst, k) => (inst === 'ap' && mycSubj(k) ? MYC_Q.ap.concat('g1', 'p1') : MYC_Q[inst] || MYC_Q['']), mycSubj = k => !/^(\d+|v)ap\./.test(k);
 const MYC_KIND = { g1: 'Гражданское', g2: 'Гражданское', g33: 'Гражданское', p1: 'КАС', p2: 'КАС', p33: 'КАС', adm: 'КоАП', adm1: 'КоАП', adm2: 'КоАП', adm33: 'КоАП', u1: 'Уголовное', u2: 'Уголовное' };
 const MYC_QNAME = { g1: 'гражданские', g2: 'гражданские', g33: 'гражданские', p1: 'административные (КАС)', p2: 'административные (КАС)', p33: 'административные (КАС)', adm: 'об административных правонарушениях', adm1: 'об административных правонарушениях', adm2: 'об административных правонарушениях', adm33: 'об административных правонарушениях', u1: 'уголовные', u2: 'уголовные', mos: '' };
@@ -38725,7 +38817,7 @@ function mycPlan(sites, name, people) {
   const out = [];
   for (const s of sites) { for (const q of s.q) out.push({ site: s.site, key: s.key, court: s.name, q, name, by: null, inst: s.inst });
     if (s.key === 'mos') for (const p of people.all) out.push({ site: s.site, key: s.key, court: s.name, q: 'mos', name: p.name, by: p });
-    else if (s.inst !== 'cs') for (const p of people.crim) for (const q of s.inst !== 'ap' ? ['u1'] : mycSubj(s.key) ? ['u2', 'u1'] : ['u2']) out.push({ site: s.site, key: s.key, court: s.name, q, name: p.name, by: p }); }
+    else if (s.inst !== 'cs') for (const p of people.crim) for (const q of s.inst !== 'ap' ? ['u1', 'u2'] : mycSubj(s.key) ? ['u2', 'u1'] : ['u2']) out.push({ site: s.site, key: s.key, court: s.name, q, name: p.name, by: p }); }
   return out.map((t, i) => Object.assign(t, { n: i, state: '', full: false, rows: [], err: '', tries: 0, parts: 0 }));
 }
 const mycHash = s => { let h = 5381; for (const ch of String(s)) h = ((h * 33) ^ ch.codePointAt(0)) >>> 0; return h.toString(36); };
@@ -39139,6 +39231,8 @@ async function arbAdd() {
 // ▼▼▼ ui/uidsearch.js
 const UID_OS = { '01': 'vs.adg', '02': 'vs.ralt', '03': 'vs.bkr', '04': 'vs.bur', '05': 'vs.dag', '06': 'vs.ing', '07': 'vs.kbr', '08': 'vs.kalm', '09': 'vs.kchr', '10': 'vs.kar', '11': 'vs.komi', '12': 'vs.mari', '13': 'vs.mor', '14': 'vs.jak', '15': 'vs.wlk', '16': 'vs.tat', '17': 'vs.tva', '18': 'vs.udm', '19': 'vs.hak', '20': 'vs.chn', '21': 'vs.chv', '22': 'kraevoy.alt', '23': 'kraevoi.krd', '24': 'kraevoy.krk', '25': 'kraevoy.prm', '26': 'kraevoy.stv', '27': 'kraevoy.hbr', '28': 'oblsud.amr', '29': 'oblsud.arh', '30': 'oblsud.ast', '31': 'oblsud.blg', '32': 'oblsud.brj', '33': 'oblsud.wld', '34': 'oblsud.vol', '35': 'oblsud.vld', '36': 'oblsud.vrn', '37': 'oblsud.iwn', '38': 'oblsud.irk', '39': 'oblsud.kln', '40': 'oblsud.klg', '41': 'oblsud.kam', '42': 'oblsud.kmr', '43': 'oblsud.kir', '44': 'oblsud.kst', '45': 'oblsud.krg', '46': 'oblsud.krs', '47': 'oblsud.lo', '48': 'oblsud.lpk', '49': 'oblsud.mag', '50': 'oblsud.mo', '51': 'oblsud.mrm', '52': 'oblsud.nnov', '53': 'oblsud.nvg', '54': 'oblsud.nsk', '55': 'oblsud.oms', '56': 'oblsud.orb', '57': 'oblsud.orl', '58': 'oblsud.pnz', '59': 'oblsud.perm', '60': 'oblsud.psk', '61': 'oblsud.ros', '62': 'oblsud.riz', '63': 'oblsud.sam', '64': 'oblsud.sar', '65': 'oblsud.sah', '66': 'oblsud.svd', '67': 'oblsud.sml', '68': 'oblsud.tmb', '69': 'oblsud.twr', '70': 'oblsud.tms', '71': 'oblsud.tula', '72': 'oblsud.tum', '73': 'oblsud.uln', '74': 'oblsud.chel', '75': 'oblsud.cht', '76': 'oblsud.jrs', '78': 'sankt-peterburgsky.spb', '79': 'os.brb', '83': 'sud.nao', '86': 'oblsud.hmao', '87': 'oblsud.chao', '89': 'oblsud.ynao', '90': 'oblsud.zpr', '91': 'vs.krm', '92': 'gs.sev', '93': 'vs.dnr', '94': 'vs.lnr', '96': 'oblsud.hrs' };
 const UID_KAS = { 1: '13 31 32 36 40 46 48 50 52 57 58 64 71', 2: '33 37 44 62 67 68 69 76 77 90 93 94 96', 3: '10 11 29 35 39 47 51 53 60 78 83', 4: '01 08 23 30 34 61 91 92', 5: '05 06 07 09 15 20 26', 6: '03 12 16 18 21 43 56 63 73', 7: '45 59 66 72 74 86 89', 8: '02 04 17 19 22 24 38 42 54 55 70 75', 9: '14 25 27 28 41 49 65 79 87' };
+const UID_OV = { '1zovs.spb': '10 11 35 47 53 60 78', '2zovs.msk': '31 32 33 36 37 40 44 46 48 50 52 57 62 67 68 69 71 76 77', 'yovs.ros': '01 05 06 07 08 09 15 20 23 26 30 34 61 90 91 92 93 94 96', 'covs.svd': '02 03 12 13 16 18 21 43 45 56 58 59 63 64 66 72 73 74 86 89', '1vovs.hbr': '14 27 28 65 79', '2vovs.cht': '04 17 19 22 24 38 42 54 55 70 75', 'baltovs.kln': '39', 'severnyfvs.mrm': '29 51 83', 'tihookeanskyfvs.prm': '25 41 49 87' };
+const uidOkrug = (region, reg) => ruNumOf(UID_OV, reg && reg !== '95' ? reg : region);
 const UID_TABLES = { 'Гражданское': [['g2'], ['g33']], 'КАС': [['p2'], ['p33']], 'Уголовное': [['u2'], ['u33']], 'КоАП': [['adm1', 'adm2'], ['adm33']] };
 const UID_FIRST = { 'Гражданское': 'g1', 'КАС': 'p1', 'Уголовное': 'u1', 'КоАП': 'adm' };
 const uidFirstQ = (kind, c) => { const n = uidNoKey(c.courtNo); return kind !== 'КоАП' ? [UID_FIRST[kind]] : /^12-/.test(n) ? ['adm1'] : n ? ['adm'] : ['adm', 'adm1']; };
@@ -39168,11 +39262,11 @@ const uidSides = c => { let h = 7; for (const ch of [c.client, c.opponent].map(x
 let UID_REG = '';
 const uidCourtWords = s => [...new Set(String(s || '').toLowerCase().replace(/ё/g, 'е').replace(/горсуд/g, 'городской суд').replace(/райсуд/g, 'районный суд').replace(/облсуд/g, 'областной суд').split(/[^а-я0-9]+/).filter(w => w.length > 1 && !/^(суд|суда|гор|город|города|обл|область|области|край|края|республика|республики|респ|по|им)$/.test(w))
   .map(w => (w.length > 4 ? w.replace(/(?:ского|цкого|ской|цкой|ский|цкий|ская|цкая)$/, m => m.slice(0, 2)).replace(/(?:ный|ной|ного|ый|ий|ой|ого|его|ая|а|у|ы|и|е|я|ь)$/, '') : w)))];
-function uidCourtByName(name) {
+function uidCourtByName(name, reg) {
   if (typeof ruCourts !== 'function') return null; const w = uidCourtWords(name); if (w.length < 2 || !w.some(x => /^(районн?|межрайонн?|городск|областн?|краев|верховн?|гарнизонн?|окружн?)$/.test(x))) return null;
   const all = uidCourtByName.memo || (uidCourtByName.memo = Object.keys(COURTS_RU).flatMap(r => ruCourts(r).filter(x => x.code).map(x => ({ x, w: uidCourtWords(x.name) }))));
-  let r = UID_REG; if (!r) { try { r = String(localStorage.getItem(RU_KEY) || ''); } catch (e) { r = ''; } }
-  let l = all.filter(y => w.every(k => y.w.includes(k))); const same = l.filter(y => y.w.length === w.length); if (same.length === 1) l = same; if (l.length > 1) l = l.filter(y => y.x.reg === r); return l.length === 1 ? l[0].x : null;
+  let r = reg || UID_REG; if (!r) { try { r = String(localStorage.getItem(RU_KEY) || ''); } catch (e) { r = ''; } }
+  let l = all.filter(y => (!reg || y.x.reg === reg) && w.every(k => y.w.includes(k))); const same = l.filter(y => y.w.length === w.length); if (same.length === 1) l = same; if (l.length > 1) l = l.filter(y => y.x.reg === r); return l.length === 1 ? l[0].x : null;
 }
 function uidMosSite(name, reg) {
   if (typeof feeMosFind !== 'function') return ''; let r = reg || UID_REG; if (!r) { try { r = String(localStorage.getItem(RU_KEY) || ''); } catch (e) { r = ''; } }
@@ -39194,6 +39288,20 @@ function uidNameIn(c, info, any) {
   if (any) return hit(cl) || hit(op); return cl ? hit(cl) && (man || !op || hit(op)) : hit(op);
 }
 const uidAlien = (c, info) => /[А-ЯЁ][а-яё-]+\s+[А-ЯЁ]\.|[А-ЯЁ][А-Яа-яё-]+\s+[А-ЯЁ][А-Яа-яё-]+\s+[А-ЯЁ][А-Яа-яё-]+(вич|вна|ВИЧ|ВНА)|[«"]/.test(String(info || '')) && !!(String(c.client || '') + String(c.opponent || '')).trim() && !uidNameIn(c, info, true);
+const UID_MS_MAX = 3, UID_MS_GEN = /^(судебн|участ|миров|судь|город|район|област|края$|краев|республик|межрайон|муниципал|внутригород|округ|автоном|посел|котор|создан)/;
+function uidMsWords(s) {
+  return String(s || '').toLowerCase().replace(/ё/g, 'е').replace(/[а-я-]+\s+(области|края)(?![а-я])|республики\s+[а-я-]+|[а-я]+\s+республики/g, ' ').split(/[^а-я-]+/).filter(w => w.length > 3 && !UID_MS_GEN.test(w))
+    .map(w => w.replace(/(ского|ском|ской|ский|ская|цкого|цкий|цкой|ого|его|ной|ный|ого|ых|ий|ый|ой|ая|а|я|у|е|ы|и|о|ь)$/, '').replace(/(ск|н)$/, '')).filter(w => w.length > 2);
+}
+const uidMsTown = s => uidMsWords((/(?:г\.|город[ауе]?(?=\s))\s*[^,(]+/i.exec(String(s || '')) || [''])[0]);
+function uidMsCourts(c, region) {
+  const named = uidCourtByName((c && (c.apCourt || c.courtApp)) || '', region); if (named && String(named.code || '').slice(2, 4) === 'RS') return [named];
+  const place = typeof msPlaceOf === 'function' ? msPlaceOf(c) : null, name = place ? place.name : String((c && c.court) || ''); if (!/участ|миров/i.test(name)) return [];
+  const memo = uidMsCourts.memo || (uidMsCourts.memo = new Map());
+  if (!memo.has(region)) memo.set(region, ruCourts(region).filter(x => String(x.code || '').slice(2, 4) === 'RS').map(x => { const m = x.name.split(/\sсуд(?=\s|$)/); return { x, main: uidMsWords(m[0]), town: uidMsTown(m[1]) }; }).filter(y => y.main.length));
+  const w = uidMsWords(name), tw = uidMsTown(name), hit = memo.get(region).filter(y => y.main.every(a => w.includes(a)) && (!tw.length || !y.town.length || y.town.some(a => w.includes(a))));
+  return hit.length <= UID_MS_MAX ? hit.map(y => y.x) : [];
+}
 function uidPlan(c) {
   c = c || {}; const out = { uid: '', items: [], notes: [], why: '' }, kind = String(c.kind || '').trim() || (typeof caseKindGuess === 'function' ? caseKindGuess(c.courtNo) : '');
   if (kind === 'Арбитраж') { out.why = 'Арбитражное дело: все инстанции — в одной карточке КАД, отдельно искать не нужно.'; return out; }
@@ -39202,16 +39310,23 @@ function uidPlan(c) {
     out.why = 'В деле не указан УИД. Впишите в форму дела суд (из списка) и номер дела — программа найдёт карточку и возьмёт УИД сама. Или впишите УИД со страницы дела на сайте суда.'; return out; }
   const p = uidParse(c.caseUid); if (!p) { out.why = 'УИД «' + String(c.caseUid).trim() + '» записан не так, как на сайте суда (например, 33RS0001-01-2026-000001-11).'; return out; }
   out.uid = p.uid;
-  if (typeof ruReg === 'function') p.region = ruReg(p.region);
+  const war = p.type === 'GV' || p.type === 'OV';
+  if (!war && typeof ruReg === 'function') p.region = ruReg(p.region);
   const add = (inst, host, qs) => qs.forEach(q => out.items.push({ inst, site: 'https://' + host + '.sudrf.ru/', q }));
   if (!c.linkApp) {
     if (p.region === '77' && ['RS', 'MS'].includes(p.type)) out.items.push({ inst: 'ap', site: UID_MOS, q: 'mos' });
-    else if (p.type === 'MS') out.notes.push('Апелляция: акт мирового судьи проверяет районный суд — по УИД его не определить, ссылку добавьте сами.');
-    else if (p.type !== 'RS') out.notes.push('Апелляция: ищется только для дел районных (городских) судов.');
+    else if (p.type === 'MS') { const l = typeof ruCourts === 'function' ? uidMsCourts(c, p.region) : []; for (const x of l) add('ap', x.host.replace(/\.sudrf\.ru$/, ''), t[0].slice(0, 1));
+      out.notes.push(l.length ? 'Апелляция на акт мирового судьи: ищется в суде «' + l.map(x => x.name).join('», «') + '». Другой суд — впишите его в дело: «Изменить» → «Апелляционный суд».' : 'Апелляция: акт мирового судьи проверяет районный суд — какой именно, программа не определила. Впишите его в дело («Изменить» → «Апелляционный суд») или добавьте ссылку сами.'); }
+    else if (p.type === 'GV') { const g = typeof ruFind === 'function' ? ruFind('', p.uid.slice(0, 8)) : null, h = typeof ruNumOf === 'function' ? uidOkrug(p.region, g && g.reg) : ''; if (h) add('ap', h, t[0]); else out.notes.push('Апелляция: окружной военный суд по этому УИД программе не известен, ссылку добавьте сами.'); }
+    else if (['OS', 'OV'].includes(p.type) && kind === 'КоАП') out.notes.push('Апелляция: по делам об административных правонарушениях после областного или окружного военного суда — сразу кассация.');
+    else if (p.type === 'OV') add('ap', 'vap', t[0]);
+    else if (p.type === 'OS') { const n = typeof RU_AP === 'object' ? ruNumOf(RU_AP, p.region) : ''; if (n) add('ap', n + 'ap', t[0]); else out.notes.push('Апелляция: апелляционный суд региона ' + p.region + ' программе не известен.'); }
+    else if (p.type !== 'RS') out.notes.push('Апелляция: по этому УИД суд не определить, ссылку добавьте сами.');
     else if (!UID_OS[p.region]) out.notes.push('Апелляция: суд региона ' + p.region + ' программе не известен.');
     else add('ap', UID_OS[p.region], t[0]);
   }
-  if (!c.linkCass) { const n = Object.keys(UID_KAS).find(k => UID_KAS[k].split(' ').includes(p.region)); if (n) add('cs', n + 'kas', t[1]); else out.notes.push('Кассация: суд региона ' + p.region + ' программе не известен.'); }
+  if (!c.linkCass && war) add('cs', 'vkas', t[1]);
+  else if (!c.linkCass) { const n = Object.keys(UID_KAS).find(k => UID_KAS[k].split(' ').includes(p.region)); if (n) add('cs', n + 'kas', t[1]); else out.notes.push('Кассация: суд региона ' + p.region + ' программе не известен.'); }
   if (!c.linkCass && p.type === 'MS' && ['Гражданское', 'Уголовное', ''].includes(c.kind || '')) out.notes.push('Кассация по делу мирового судьи: жалобу рассматривает президиум суда региона — программа его не ищет, ссылку добавьте сами. В кассационном суде общей юрисдикции проверяются только прежние жалобы.');
   { const n = uidFirst(c); if (n && p.type !== 'MS' && UID_FIRST[kind]) out.items.unshift(...(n.mos ? ['mos'] : uidFirstQ(kind, c)).map(q => ({ inst: 'i1', site: n.site, q }))); }
   if (!out.items.length && !out.notes.length) out.why = 'Ссылки на апелляцию и кассацию в деле уже есть.';
@@ -40858,7 +40973,7 @@ async function caseLinkRead(again) {
   if (CLK.dup || !how) { caseLinkDraw(); return CLK.dup ? 'dup' : ''; }
   if (how === 'arb') return fail('Эту страницу арбитражного суда программа не читает. Найдите дело на kad.arbitr.ru и вставьте адрес оттуда — или впишите доверителя сами.');
   const inst = typeof caseLinkInst === 'function' ? caseLinkInst(url) : '';
-  if (inst) return fail('Это страница ' + (inst === 'cs' ? 'кассационного' : 'областного (краевого)') + ' суда. Если дело начинали в районном суде или у мирового судьи, вставьте адрес оттуда. Или впишите доверителя сами.');
+  if (inst) return fail('Это страница ' + (inst === 'cs' ? 'кассационного' : 'областного, краевого или окружного военного') + ' суда. Если дело начинали в районном, гарнизонном суде или у мирового судьи, вставьте адрес оттуда. Или впишите доверителя сами.');
   if (how === 'kad' && !caseLinkKadOk()) return fail('Дела с kad.arbitr.ru читают приложения «Санегор» для Android и Windows. Здесь впишите доверителя сами.');
   if (how === 'ms') { CLK.state = 'ms'; caseLinkDraw(); return 'ms'; }
   if (how === 'site' && !caseLinkColl()) { caseLinkDraw(); return ''; }
@@ -40889,8 +41004,10 @@ async function caseLinkMsFile(el) {
   const f = el && el.files && el.files[0], me = CLK.n, url = CLK.url, x = await msFileGet(f); if (!x || caseLinkStale(me)) return '';
   const fail = t => { if (caseLinkStale(me)) return ''; CLK.state = 'err'; CLK.err = t; caseLinkDraw(); return 'err'; }; if (x.error) return fail(x.error);
   const p = msParse(x.html, x.url); if (p.kind !== 'card') return fail(p.kind === 'act' ? 'Это текст судебного акта. Сначала заведите дело по странице самого дела, акт добавите потом.' : msKindWhy(p));
+  if (p.card.material) return fail('Это материал № ' + p.card.number + ', а не само дело.' + (p.card.material !== 'да' ? ' Нажмите на странице суда на номер ' + p.card.material + ' и сохраните открывшуюся страницу.' : ' Откройте на сайте само дело и сохраните его страницу.'));
   if (msCardId(url) && msCardId(p.url) && msCardId(url) !== msCardId(p.url)) return fail('Сохранена страница другого дела — № ' + (p.card.number || 'не указан') + '. Проверьте ссылку или сохраните нужную страницу.');
   if (p.url && new URL(url).hostname.toLowerCase() !== new URL(p.url).hostname.toLowerCase()) return fail('Сохранена страница другого судебного участка. Проверьте ссылку или сохраните нужную страницу.');
+  { const n = u => (msMosOk(u) ? (new URL(u).pathname.match(/^\/(\d{1,3})(?=\/|$)/) || [])[1] || '' : ''); if (n(url) && n(p.url) && Number(n(url)) !== Number(n(p.url))) return fail('Сохранена страница участка № ' + Number(n(p.url)) + ', а ссылка ведёт на участок № ' + Number(n(url)) + '. Проверьте ссылку или сохраните нужную страницу.'); }
   const li = document.getElementById('cx-main-link'); let own = url; if (li && msCardId(p.url) && !msCardId(url)) { li.value = p.url; CLK.url = own = p.url; }
   CLK.ms = { url: own, p, at: x.at }; return caseLinkCard(p.card, me, fail);
 }
