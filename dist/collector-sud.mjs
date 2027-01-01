@@ -140,7 +140,7 @@ import tls from 'node:tls';
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
 
-const COLLECTOR_VER = '3.67';
+const COLLECTOR_VER = '3.68';
 // v3.27 (аудит сборки 188, R6): сетевые послабления (самоподписанные и просроченные сертификаты, устаревший TLS у многих *.sudrf.ru) —
 // ТОЛЬКО у запросов к сайтам судов ГАС «Правосудие» и только через отдельный транспорт (courtDispatcher). Процесс целиком их больше не
 // получает: личный сервер (с кодом), хранилище (с IAM-токеном), Telegram, API Assist, СУДиДЕЛО и загрузка обновлений проверяют сертификаты.
@@ -3197,7 +3197,7 @@ async function matCheck(body, context) {
 // Запись состояния — «лицо|сайт»: { ok, tried, err, b: { картотека: 1 }, base: { карточка: 1 }, rows: [новое] }. Первое полное чтение картотеки — тихая
 // база: новым считается только поступившее с даты начала. Сбой, код с картинки и недочитанный список базу не создают и удачной проверкой не считаются.
 const PW_LIST = 'collector/persons.json', PW_STATE = 'collector/persons-state.json', PW_MAX = 5, PW_SITES = 10, PW_Q = 7, PW_KEEP = 100, PW_BACK = 90;
-const PW_DAY_MS = 20 * 3600000, PW_RETRY_MS = 2 * 3600000;
+const PW_DAY_MS = 20 * 3600000, PW_RETRY_MS = 2 * 3600000, PW_ROUND_MS = 72 * 3600000, PW_SLOW = 'не хватило времени';
 const pwKey = () => crypto.createHash('sha256').update('sanegor-persons|' + String(ENV.SECRET || ''), 'utf8').digest();
 function pwSeal(o, file) {
   const iv = crypto.randomBytes(12), c = crypto.createCipheriv('aes-256-gcm', pwKey(), iv); c.setAAD(Buffer.from(file)); const data = Buffer.concat([c.update(JSON.stringify(o), 'utf8'), c.final()]);
@@ -3216,7 +3216,9 @@ function pwName(v) {
   return (l[0] || '').replace(/[^А-Яа-яЁёA-Za-z]/g, '').length >= 3 ? l[0].slice(0, 80) : '';
 }
 const pwNorm = s => String(s || '').toLowerCase().replace(/ё/g, 'е').replace(/[^а-яa-z0-9]+/g, ' ').trim();
-// строка действительно об этом лице: сайт, не понявший запрос, отдаёт весь архив. Стороны не показаны (КАС) — строка остаётся
+// имя видно среди сторон. Представителя и третье лицо сайт находит, но в списке не показывает — по одной строке дело не отбрасывается (v3.68)
+// pwAlien: ни одной строки с именем, и есть дела старше заданной даты или их больше 500 — сайт запрос не понял и отдал свой архив
+const pwAlien = (it, r, back) => r.rows.length > 0 && !r.rows.some(x => pwHas(it, x)) && (r.total > 500 || r.rows.some(x => x.date && x.date < back));
 const pwHas = (it, r) => { const w = pwNorm(pwName(it.name)).split(' ')[0]; return !(r.sides || []).length || r.sides.length >= 40 || pwNorm(r.sides.join(' ')).includes(w); };
 const pwSiteOk = (site, q) => /^https:/.test(site) && (q === 'mos' ? hostOf(site) === 'mos-gorsud.ru' : pskFind(q) ? hostOf(site) === 'mirsud.pskov.ru' : Object.prototype.hasOwnProperty.call(MC_NAME, q) && hostKind(site) === 'sudrf');
 function pwClean(list) {
@@ -3230,32 +3232,41 @@ function pwClean(list) {
 }
 const pwK = (it, s) => it.id + '|' + hostOf(s.site);
 const pwOn = (it, day) => !it.off && it.from <= day && (!it.till || day <= it.till);
-const pwDue = (e, now) => { const T = v => Date.parse(v || '') || 0; return !e || (now - T(e.ok) >= PW_DAY_MS && now - T(e.tried) >= (e.cap ? PW_DAY_MS : PW_RETRY_MS)); };
+const pwDue = (e, now) => { const T = v => Date.parse(v || '') || 0; return !e || !!e.cont || (now - T(e.ok) >= PW_DAY_MS && now - T(e.tried) >= (e.cap ? PW_DAY_MS : PW_RETRY_MS)); };
 // одно лицо на одном сайте: { запись, новое }
+// v3.68 (O-538): todo — картотеки, которые в этом круге ещё не прочитаны (и страница, с которой продолжить), qd — прочитанные и когда; cont — остановились
+// только из-за времени, продолжить можно сразу. Удачной проверка становится, когда прочитаны все картотеки; её время — самое раннее из них
 async function pwAsk(it, s, prev, till) {
-  const now = new Date().toISOString(), e = { ok: '', ...(prev || {}), tried: now, err: '', cap: 0, b: { ...((prev && prev.b) || {}) }, base: { ...((prev && prev.base) || {}) }, rows: ((prev && prev.rows) || []).slice() }, fresh = [], back = new Date(Date.parse(it.from + 'T00:00:00Z') - PW_BACK * 86400000).toISOString().slice(0, 10);
-  let items = s.qs.map(q => ({ site: s.site, q, name: it.name })), all = true;
+  const now = new Date().toISOString(), e = { ok: '', ...(prev || {}), tried: now, err: '', cap: 0, cont: 0, v: 2, b: { ...((prev && prev.v === 2 && prev.b) || {}) }, base: { ...((prev && prev.base) || {}) }, rows: ((prev && prev.rows) || []).slice() }, fresh = [], back = new Date(Date.parse(it.from + 'T00:00:00Z') - PW_BACK * 86400000).toISOString().slice(0, 10);
+  const t0 = Date.now(), key = x => x.q + (x.srv > 1 ? x.srv : ''), old = Object.values((prev && prev.qd) || {}).sort()[0], go = !!(prev && (prev.todo || []).length) && !(old && t0 - Date.parse(old) > PW_ROUND_MS);
+  const qd = go ? { ...prev.qd } : {}, todo = go ? prev.todo.filter(x => s.qs.includes(x.q)).map(x => ({ ...x })) : []; for (const q of s.qs) if (!qd[q] && !todo.some(x => key(x) === q)) todo.push({ q, srv: 1, page: 1, vn: '', at: '' });
+  e.todo = todo; e.qd = qd; let all = true, moved = false, slow = false, items = todo.slice();
   // портал Москвы дату поступления не показывает: первая проверка позже начала наблюдения — дело с номером этого года показывается, а не пропускается
   const noDate = x => it.from < mskDay() && ((/[\/-](20\d\d)(?!\d)/.exec(String(x.no || '')) || [])[1] || '') >= it.from.slice(0, 4);
   try {
     for (let step = 0; step < 2 && items.length; step++) {
-      const a = await myCases({ name: it.name, from: back, items }, { name: pwName, max: PW_Q * 4, ms: Math.max(4000, till - Date.now()) }); if (!a.ok) throw new Error(a.error); const more = [];
+      const a = await myCases({ name: it.name, from: back, items: items.map(x => ({ site: s.site, q: x.q, name: it.name, srv: x.srv, page: x.page, vn: x.vn })) }, { name: pwName, max: PW_Q * 4, ms: Math.max(4000, till - Date.now()) }); if (!a.ok) throw new Error(a.error); const more = [];
       for (const r of a.results) {
-        const q = r.q + (r.srv > 1 ? r.srv : ''), first = !e.b[q], full = r.full && (r.state === 'found' || r.state === 'none');
-        if (!full) { all = false; e.err = r.err || 'список прочитан не полностью'; if (r.state === 'captcha') e.cap = 1; }
-        if (full || !first) for (const x of r.rows) {
-          const k = q + '|' + x.id; if (e.base[k] || !pwHas(it, x)) continue; if (first && !(x.date ? x.date >= it.from : noDate(x))) { e.base[k] = 1; continue; }
+        const q = key(r), first = !e.b[q], alien = pwAlien(it, r, back), full = !alien && r.full && (r.state === 'found' || r.state === 'none'), w = todo.find(x => key(x) === q), part = !full && !alien && r.err === PW_SLOW && !r.gap && r.next && r.next.page > r.page;
+        if (!full) { all = false; e.err = alien ? 'сайт суда не отобрал дела по имени — поищите на сайте сами' : r.err || 'список прочитан не полностью'; if (r.state === 'captcha') e.cap = 1; if (r.err === PW_SLOW || till - Date.now() < 3500) slow = true; }
+        if (full || part || (!first && !alien)) for (const x of r.rows) {
+          const k = q + '|' + x.id; if (e.base[k]) continue; if (first && !(x.date ? x.date >= it.from : noDate(x))) { e.base[k] = 1; continue; }
           // больше сотни неразобранных: лишнее не считается известным и не теряется молча
           if (e.rows.length >= PW_KEEP) { all = false; e.err = 'новых дел больше ' + PW_KEEP + ' — показаны не все, уточните имя'; continue; }
           e.base[k] = 1;
           const row = { k, q: r.q, no: x.no, date: x.date, cat: x.cat, sides: x.sides.slice(0, 12), judge: x.judge, res: x.res, court: x.court || '', url: x.url, at: now }; e.rows.push(row); fresh.push(row);
         }
-        if (full) e.b[q] = 1;
-        if (!step) for (const srv of r.srvs || []) more.push({ site: s.site, q: r.q, name: it.name, srv: Number(srv) });
+        if (full) { e.b[q] = 1; qd[q] = w.at || now; todo.splice(todo.indexOf(w), 1); moved = true; }
+        else if (part) { Object.assign(w, { page: r.next.page, vn: r.next.vn || '', at: w.at || now }); moved = true; }
+        // продолжение с середины не прочиталось по другой причине — картотека читается заново с первой страницы
+        else if (r.err !== PW_SLOW && !slow) Object.assign(w, { page: 1, vn: '', at: '' });
+        if (r.srv <= 1) for (const srv of r.srvs || []) { const n = { q: r.q, srv: Number(srv), page: 1, vn: '', at: '' }; if (!qd[key(n)] && !todo.some(x => key(x) === key(n))) { todo.push(n); more.push(n); } }
       }
       items = more; if (more.length) await sleep(Number(process.env.MC_PAUSE_MS) || 1200);
     }
-    if (all) e.ok = new Date().toISOString();
+    if (all && !todo.length) { e.ok = Object.values(qd).sort()[0] || now; e.qd = {}; }
+    // сайт отвечает медленно, но чтение продвинулось (или времени изначально было мало) — продолжение с этого места
+    else if (slow && !e.cap && todo.length) { const n = Object.keys(qd).length; e.cont = moved || till - t0 < 60000 ? 1 : 0; e.err = `сайт суда отвечает медленно: прочитано картотек ${n} из ${n + todo.length}, остальные — при следующей проверке`; }
   } catch (x) { e.err = errText(x); }
   return { e, fresh };
 }
@@ -3272,7 +3283,7 @@ async function pwRun(iam, ms, pick, say) {
   const st = (await pwRead(PW_STATE, iam)) || {}, was = st.items || {}, day = mskDay(), at = k => (was[k] && was[k].tried) || '', due = list.filter(it => pwOn(it, day)).flatMap(it => it.sites.map(s => ({ it, s, k: pwK(it, s) }))).filter(x => pick(x, was[x.k])).sort((a, b) => at(a.k).localeCompare(at(b.k)));
   const hosts = new Map(), done = {}, news = []; for (const x of due) { const h = hostOf(x.s.site).replace(/--/g, '.'); hosts.set(h, (hosts.get(h) || []).concat(x)); } const queue = [...hosts.values()];
   await Promise.all(Array.from({ length: Math.min(3, queue.length) }, async () => { while (queue.length) for (const x of queue.shift()) {
-    if (till - Date.now() < (Number(process.env.PW_MIN_MS) || 20000)) { out.left++; continue; } const { e, fresh } = await pwAsk(x.it, x.s, was[x.k], till); done[x.k] = e; if (e.err) out.failed++; else out.checked++;
+    if (till - Date.now() < (Number(process.env.PW_MIN_MS) || 20000)) { out.left++; continue; } const { e, fresh } = await pwAsk(x.it, x.s, was[x.k], till); done[x.k] = e; if (e.err) out.failed++; else out.checked++; if (e.cont) out.left++;
     for (const r of fresh) news.push({ no: r.no, host: hostOf(x.s.site) }); await sleep(Number(process.env.MC_PAUSE_MS) || 1200);
   } }));
   out.fresh = news.length; const canSay = say && ENV.TG_TOKEN && ENV.TG_CHAT; let tg = (st.tg || []); if (Object.keys(done).length) tg = (await pwSave(iam, done, old => (canSay ? old.concat(news).slice(-50) : old))).tg;
@@ -3303,7 +3314,7 @@ async function pwAction(body, context) {
     await s3put(PW_LIST, pwSeal({ rev, list, del }, PW_LIST), iam); if (was) await pwSave(iam, {}, list.length ? null : () => []); return { ok: true, rev, count: list.length, ver: COLLECTOR_VER };
   }
   if (body.action === 'personcheck') {
-    const id = String(body.id || ''), now = Date.now(), r = await pwRun(iam, Math.min(100000, Math.max(5000, fnLeft(context) - 20000)), (x, e) => (id ? x.it.id === id && (!body.since || !e || (Date.parse(e.tried) || 0) < Number(body.since)) : pwDue(e, now)), false);
+    const id = String(body.id || ''), now = Date.now(), r = await pwRun(iam, Math.min(100000, Math.max(5000, fnLeft(context) - 20000)), (x, e) => (id ? x.it.id === id && (!body.since || !e || !!e.cont || (Date.parse(e.tried) || 0) < Number(body.since)) : pwDue(e, now)), false);
     return { ...(await pwState(iam)), run: { ...r, since: Number(body.since) || now } };
   }
   return pwState(iam);
