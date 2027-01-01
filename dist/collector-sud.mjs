@@ -140,7 +140,7 @@ import tls from 'node:tls';
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
 
-const COLLECTOR_VER = '3.66';
+const COLLECTOR_VER = '3.67';
 // v3.27 (аудит сборки 188, R6): сетевые послабления (самоподписанные и просроченные сертификаты, устаревший TLS у многих *.sudrf.ru) —
 // ТОЛЬКО у запросов к сайтам судов ГАС «Правосудие» и только через отдельный транспорт (courtDispatcher). Процесс целиком их больше не
 // получает: личный сервер (с кодом), хранилище (с IAM-токеном), Telegram, API Assist, СУДиДЕЛО и загрузка обновлений проверяют сертификаты.
@@ -1943,13 +1943,13 @@ const mcName = v => { const n = String(v || '').replace(/\s+/g, ' ').trim().slic
 // Запрос: { name, from: ГГГГ-ММ-ДД или '', items: [{ site, q, name?, srv?, page?, vn? }] }; q = 'mos' — все суды Москвы; name у строки — вместо общего. Ответ по каждой картотеке: state — found | none (сайт сам ответил
 // «не обнаружено») | captcha | unknown | error; full — прочитано всё, что сайт насчитал; next — откуда продолжить, если не хватило времени;
 // gap — пропущенное на уже прочитанных страницах (после продолжения список всё равно не полный); srvs — другие серверы картотеки, их программа спрашивает отдельно. Один суд — один запрос в каждый момент
-async function myCases(body) {
-  const name = mcName(body.name), from = String(body.from || ''), raw = Array.isArray(body.items) ? body.items : [], nameOf = it => (it.name === undefined ? name : mcName(it.name));
+async function myCases(body, own) {
+  const clean = (own && own.name) || mcName, name = clean(body.name), from = String(body.from || ''), raw = Array.isArray(body.items) ? body.items : [], nameOf = it => (it.name === undefined ? name : clean(it.name));
   if (raw.some(it => it && !nameOf(it)) || (!raw.length && !name)) return { ok: false, error: 'фамилия — русскими буквами, от 3 знаков' };
   if (from && !(/^\d{4}-\d{2}-\d{2}$/.test(from) && Date.parse(from) > 0)) return { ok: false, error: 'дата не распознана' };
   const all = raw.filter(x => x && (x.q === 'mos' ? hostOf(x.site) === 'mos-gorsud.ru' : pskFind(x.q) ? hostOf(x.site) === 'mirsud.pskov.ru' : Object.prototype.hasOwnProperty.call(MC_NAME, x.q) && hostKind(String(x.site || '')) === 'sudrf') && /^https:/.test(String(x.site)));
   if (!all.length) return { ok: false, error: 'нет сайтов судов: *.sudrf.ru или mos-gorsud.ru' };
-  const items = all.slice(0, MC_MAX), till = Date.now() + (Number(process.env.MC_BUDGET_MS) || MC_BUDGET_MS), left = () => till - Date.now(), out = new Array(items.length);
+  const items = all.slice(0, (own && own.max) || MC_MAX), till = Date.now() + ((own && own.ms) || Number(process.env.MC_BUDGET_MS) || MC_BUDGET_MS), left = () => till - Date.now(), out = new Array(items.length);
   const pause = Number(process.env.MC_PAUSE_MS) || 1200;
   const seenPages = new Map();
   const get = async url => { if (seenPages.has(url)) return seenPages.get(url); for (let i = 0; ; i++) {
@@ -3191,6 +3191,124 @@ async function matCheck(body, context) {
   await matSave(iam, { [k]: r }, null); return { ok: true, key: k, item: r, ver: COLLECTOR_VER };
 }
 
+// ── v3.67 (O-376): наблюдение за лицом на сайтах судов ──
+// Решение пользователя 01.01.2027: имена — «в вашем облаке»: два файла бакета, зашифрованные ключом от кода этой функции. В журнал и Telegram имена не
+// попадают. Список присылает программа (personput), найденное забирает она же (personstate); раз в сутки проверяет таймер.
+// Запись состояния — «лицо|сайт»: { ok, tried, err, b: { картотека: 1 }, base: { карточка: 1 }, rows: [новое] }. Первое полное чтение картотеки — тихая
+// база: новым считается только поступившее с даты начала. Сбой, код с картинки и недочитанный список базу не создают и удачной проверкой не считаются.
+const PW_LIST = 'collector/persons.json', PW_STATE = 'collector/persons-state.json', PW_MAX = 5, PW_SITES = 10, PW_Q = 7, PW_KEEP = 100, PW_BACK = 90;
+const PW_DAY_MS = 20 * 3600000, PW_RETRY_MS = 2 * 3600000;
+const pwKey = () => crypto.createHash('sha256').update('sanegor-persons|' + String(ENV.SECRET || ''), 'utf8').digest();
+function pwSeal(o, file) {
+  const iv = crypto.randomBytes(12), c = crypto.createCipheriv('aes-256-gcm', pwKey(), iv); c.setAAD(Buffer.from(file)); const data = Buffer.concat([c.update(JSON.stringify(o), 'utf8'), c.final()]);
+  return JSON.stringify({ v: 1, iv: iv.toString('base64'), tag: c.getAuthTag().toString('base64'), data: data.toString('base64') });
+}
+function pwOpen(raw, file) {
+  const j = JSON.parse(raw), B = x => Buffer.from(String(x || ''), 'base64'), d = crypto.createDecipheriv('aes-256-gcm', pwKey(), B(j.iv), { authTagLength: 16 }); d.setAAD(Buffer.from(file)); d.setAuthTag(B(j.tag));
+  return JSON.parse(Buffer.concat([d.update(B(j.data)), d.final()]).toString('utf8'));
+}
+// сбой бакета — ошибка: иначе пустым затёрлось бы прежнее. Не расшифровалось (сменили код функции) — начинается заново, программа пришлёт список ещё раз
+async function pwRead(file, iam) { const raw = await s3get(file, iam); if (!raw) return null; try { return pwOpen(raw, file); } catch (e) { console.log('наблюдение за лицами: файл не расшифрован, начинается новый'); return null; } }
+// сайт ищет название целыми словами: «Ромашка» находит, «ООО Ромашка» — нет (проверено 01.01.2027). Форма и кавычки убираются, берётся самая длинная часть
+const PW_FORM = /(^|\s)(общество с ограниченной ответственностью|(публичное |непубличное |открытое |закрытое )?акционерное общество|товарищество собственников (жилья|недвижимости)|индивидуальный предприниматель|ООО|ОАО|ЗАО|ПАО|НАО|АО|ИП|ПКО|МКК|МФК|ТСЖ|ТСН|СНТ|ДНТ|ГСК|ЖСК|МУП|ГУП|ФГУП|МБУ|ГБУ|КПК|АНО|НКО)(?=\s|$)/gi;
+function pwName(v) {
+  const s = String(v || '').replace(/\s+/g, ' ').trim().slice(0, 200), l = s.split(/["«»“”„']+/).map(x => x.replace(PW_FORM, ' ').replace(PW_FORM, ' ').replace(/[^А-Яа-яЁёA-Za-z0-9 .\-]+/g, ' ').replace(/\s+/g, ' ').replace(/^[ .\-]+|[ .\-]+$/g, '')).sort((a, b) => b.length - a.length);
+  return (l[0] || '').replace(/[^А-Яа-яЁёA-Za-z]/g, '').length >= 3 ? l[0].slice(0, 80) : '';
+}
+const pwNorm = s => String(s || '').toLowerCase().replace(/ё/g, 'е').replace(/[^а-яa-z0-9]+/g, ' ').trim();
+// строка действительно об этом лице: сайт, не понявший запрос, отдаёт весь архив. Стороны не показаны (КАС) — строка остаётся
+const pwHas = (it, r) => { const w = pwNorm(pwName(it.name)).split(' ')[0]; return !(r.sides || []).length || r.sides.length >= 40 || pwNorm(r.sides.join(' ')).includes(w); };
+const pwSiteOk = (site, q) => /^https:/.test(site) && (q === 'mos' ? hostOf(site) === 'mos-gorsud.ru' : pskFind(q) ? hostOf(site) === 'mirsud.pskov.ru' : Object.prototype.hasOwnProperty.call(MC_NAME, q) && hostKind(site) === 'sudrf');
+function pwClean(list) {
+  const out = [];
+  for (const x of Array.isArray(list) ? list : []) {
+    const id = String((x && x.id) || ''), name = String((x && x.name) || '').replace(/\s+/g, ' ').trim().slice(0, 200); if (!/^[A-Za-zА-Яа-я0-9_-]{1,40}$/.test(id) || !pwName(name) || out.some(y => y.id === id) || out.length >= PW_MAX) continue;
+    const sites = []; for (const s of Array.isArray(x.sites) ? x.sites : []) { const site = String((s && s.site) || ''), qs = [...new Set((Array.isArray(s && s.qs) ? s.qs : []).map(String))].filter(q => pwSiteOk(site, q)).slice(0, PW_Q); if (qs.length && sites.length < PW_SITES && !sites.some(y => hostOf(y.site) === hostOf(site))) sites.push({ site: new URL(site).origin + '/', qs }); }
+    if (sites.length) out.push({ id, name, sites, from: matIso(x.from) || mskDay(), till: matIso(x.till), off: !!x.off });
+  }
+  return out;
+}
+const pwK = (it, s) => it.id + '|' + hostOf(s.site);
+const pwOn = (it, day) => !it.off && it.from <= day && (!it.till || day <= it.till);
+const pwDue = (e, now) => { const T = v => Date.parse(v || '') || 0; return !e || (now - T(e.ok) >= PW_DAY_MS && now - T(e.tried) >= (e.cap ? PW_DAY_MS : PW_RETRY_MS)); };
+// одно лицо на одном сайте: { запись, новое }
+async function pwAsk(it, s, prev, till) {
+  const now = new Date().toISOString(), e = { ok: '', ...(prev || {}), tried: now, err: '', cap: 0, b: { ...((prev && prev.b) || {}) }, base: { ...((prev && prev.base) || {}) }, rows: ((prev && prev.rows) || []).slice() }, fresh = [], back = new Date(Date.parse(it.from + 'T00:00:00Z') - PW_BACK * 86400000).toISOString().slice(0, 10);
+  let items = s.qs.map(q => ({ site: s.site, q, name: it.name })), all = true;
+  // портал Москвы дату поступления не показывает: первая проверка позже начала наблюдения — дело с номером этого года показывается, а не пропускается
+  const noDate = x => it.from < mskDay() && ((/[\/-](20\d\d)(?!\d)/.exec(String(x.no || '')) || [])[1] || '') >= it.from.slice(0, 4);
+  try {
+    for (let step = 0; step < 2 && items.length; step++) {
+      const a = await myCases({ name: it.name, from: back, items }, { name: pwName, max: PW_Q * 4, ms: Math.max(4000, till - Date.now()) }); if (!a.ok) throw new Error(a.error); const more = [];
+      for (const r of a.results) {
+        const q = r.q + (r.srv > 1 ? r.srv : ''), first = !e.b[q], full = r.full && (r.state === 'found' || r.state === 'none');
+        if (!full) { all = false; e.err = r.err || 'список прочитан не полностью'; if (r.state === 'captcha') e.cap = 1; }
+        if (full || !first) for (const x of r.rows) {
+          const k = q + '|' + x.id; if (e.base[k] || !pwHas(it, x)) continue; if (first && !(x.date ? x.date >= it.from : noDate(x))) { e.base[k] = 1; continue; }
+          // больше сотни неразобранных: лишнее не считается известным и не теряется молча
+          if (e.rows.length >= PW_KEEP) { all = false; e.err = 'новых дел больше ' + PW_KEEP + ' — показаны не все, уточните имя'; continue; }
+          e.base[k] = 1;
+          const row = { k, q: r.q, no: x.no, date: x.date, cat: x.cat, sides: x.sides.slice(0, 12), judge: x.judge, res: x.res, court: x.court || '', url: x.url, at: now }; e.rows.push(row); fresh.push(row);
+        }
+        if (full) e.b[q] = 1;
+        if (!step) for (const srv of r.srvs || []) more.push({ site: s.site, q: r.q, name: it.name, srv: Number(srv) });
+      }
+      items = more; if (more.length) await sleep(Number(process.env.MC_PAUSE_MS) || 1200);
+    }
+    if (all) e.ok = new Date().toISOString();
+  } catch (x) { e.err = errText(x); }
+  return { e, fresh };
+}
+// запись — поверх свежего состояния: таймер и проверка из программы могут идти вместе. Снятые лица и суды из состояния уходят
+async function pwSave(iam, done, tg) {
+  const st = (await pwRead(PW_STATE, iam)) || {}, list = ((await pwRead(PW_LIST, iam)) || {}).list || [], items = st.items || {};
+  for (const [k, e] of Object.entries(done)) { const w = items[k]; items[k] = !w ? e : { ...(w.tried > e.tried ? w : e), ok: [w.ok || '', e.ok || ''].sort().pop(), b: { ...w.b, ...e.b }, base: { ...w.base, ...e.base }, rows: (w.rows || []).concat(e.rows.filter(x => !(w.rows || []).some(y => y.k === x.k))) }; }
+  const keep = new Set(list.flatMap(it => it.sites.map(s => pwK(it, s)))); for (const k of Object.keys(items)) if (!keep.has(k)) delete items[k];
+  const next = { items, tg: tg ? tg(st.tg || []) : st.tg || [] }; await s3put(PW_STATE, pwSeal(next, PW_STATE), iam); return next;
+}
+// pick — какие записи брать; say — сообщать ли в Telegram (проверку из программы пользователь видит сам)
+async function pwRun(iam, ms, pick, say) {
+  const till = Date.now() + ms, out = { checked: 0, failed: 0, fresh: 0, left: 0 }, list = ((await pwRead(PW_LIST, iam)) || {}).list || []; if (!list.length) return out;
+  const st = (await pwRead(PW_STATE, iam)) || {}, was = st.items || {}, day = mskDay(), at = k => (was[k] && was[k].tried) || '', due = list.filter(it => pwOn(it, day)).flatMap(it => it.sites.map(s => ({ it, s, k: pwK(it, s) }))).filter(x => pick(x, was[x.k])).sort((a, b) => at(a.k).localeCompare(at(b.k)));
+  const hosts = new Map(), done = {}, news = []; for (const x of due) { const h = hostOf(x.s.site).replace(/--/g, '.'); hosts.set(h, (hosts.get(h) || []).concat(x)); } const queue = [...hosts.values()];
+  await Promise.all(Array.from({ length: Math.min(3, queue.length) }, async () => { while (queue.length) for (const x of queue.shift()) {
+    if (till - Date.now() < (Number(process.env.PW_MIN_MS) || 20000)) { out.left++; continue; } const { e, fresh } = await pwAsk(x.it, x.s, was[x.k], till); done[x.k] = e; if (e.err) out.failed++; else out.checked++;
+    for (const r of fresh) news.push({ no: r.no, host: hostOf(x.s.site) }); await sleep(Number(process.env.MC_PAUSE_MS) || 1200);
+  } }));
+  out.fresh = news.length; const canSay = say && ENV.TG_TOKEN && ENV.TG_CHAT; let tg = (st.tg || []); if (Object.keys(done).length) tg = (await pwSave(iam, done, old => (canSay ? old.concat(news).slice(-50) : old))).tg;
+  // не ушло — останется в очереди до следующего запуска
+  if (canSay && tg.length) { const sent = tg.length; await tgSend('Наблюдение на сайтах судов: новых дел ' + sent + '\n' + tg.slice(0, 15).map(x => `• № ${x.no} (${x.host})`).join('\n') + (sent > 15 ? `\n… и ещё ${sent - 15}` : '') + '\nПодробности — в программе: «Суды и мониторинг» → «Наблюдение за лицом»'); await pwSave(iam, {}, old => old.slice(sent)); }
+  return out;
+}
+async function pwTimer(context, ms) {
+  try { if (!ENV.BUCKET || ms < (Number(process.env.PW_MIN_MS) || 20000)) return; const now = Date.now(), r = await pwRun(await iamToken(context), ms, (x, e) => pwDue(e, now), true); if (r.checked || r.failed) console.log(`Наблюдение за лицами: проверено ${r.checked}, не удалось ${r.failed}, новых ${r.fresh}, осталось ${r.left}`); }
+  catch (e) { console.log('наблюдение за лицами не выполнено: ' + errText(e)); }
+}
+async function pwState(iam) {
+  const l = await pwRead(PW_LIST, iam), st = (await pwRead(PW_STATE, iam)) || {}, items = {};
+  for (const [k, e] of Object.entries(st.items || {})) items[k] = { ok: e.ok, tried: e.tried, err: e.err, cap: e.cap ? 1 : 0, known: Object.keys(e.base || {}).length, rows: e.rows || [] };
+  return { ok: true, rev: (l && Number(l.rev)) || 0, count: l ? l.list.length : 0, items, ver: COLLECTOR_VER };
+}
+async function pwAction(body, context) {
+  const iam = await iamToken(context);
+  if (body.action === 'personput') {
+    const rev = Number(body.rev) || 0, was = await pwRead(PW_LIST, iam), ids = v => (Array.isArray(v) ? v : []).map(String).filter(x => /^[A-Za-zА-Яа-я0-9_-]{1,40}$/.test(x));
+    // удалённые лица (только коды, без имён) помнятся: список с устройства, которое об удалении ещё не знает, имя не вернёт
+    const del = [...new Set(ids(was && was.del).concat(ids(body.del)))].slice(-300), gone = l => l.filter(x => !del.includes(x.id)), list = pwClean(gone(Array.isArray(body.list) ? body.list.filter(x => x && typeof x === 'object').map(x => ({ ...x, id: String(x.id || '') })) : []));
+    // другое устройство уже прислало более новый список
+    if (was && Number(was.rev) > rev) {
+      const left = gone(was.list); if (left.length !== was.list.length) { await s3put(PW_LIST, pwSeal({ rev: Number(was.rev), list: left, del }, PW_LIST), iam); await pwSave(iam, {}, null); }
+      return { ok: true, stale: true, rev: Number(was.rev), count: left.length, ver: COLLECTOR_VER };
+    }
+    await s3put(PW_LIST, pwSeal({ rev, list, del }, PW_LIST), iam); if (was) await pwSave(iam, {}, list.length ? null : () => []); return { ok: true, rev, count: list.length, ver: COLLECTOR_VER };
+  }
+  if (body.action === 'personcheck') {
+    const id = String(body.id || ''), now = Date.now(), r = await pwRun(iam, Math.min(100000, Math.max(5000, fnLeft(context) - 20000)), (x, e) => (id ? x.it.id === id && (!body.since || !e || (Date.parse(e.tried) || 0) < Number(body.since)) : pwDue(e, now)), false);
+    return { ...(await pwState(iam)), run: { ...r, since: Number(body.since) || now } };
+  }
+  return pwState(iam);
+}
+
 // v3.15: проверка доставки на личный сервер. Возвращает только несекретное: адрес сервера, длину кода, были ли пробелы по краям,
 // совпадает ли код с кодом программы (программа присылает SHA-256 своего кода в body.hash), и ответ сервера на ping.
 async function bridgeCheck(body) {
@@ -3257,6 +3375,8 @@ export async function handler(event, context) {
       // v3.45 (O-380): материалы по УИД — что найдено и проверка одного дела сейчас
       if (d.action === 'matstate') return fnResp(200, { ok: true, items: await matState(await iamToken(context)), ver: COLLECTOR_VER });
       if (d.action === 'matcheck') return fnResp(200, await matCheck(d.body, context));
+      // v3.67 (O-376): наблюдение за лицом
+      if (/^person(put|state|check)$/.test(d.action)) return fnResp(200, await pwAction(d.body, context));
       // v3.33 (O-178): контакты суда
       if (d.action === 'courtinfo') return fnResp(200, await courtInfo(d.body, context));
       // v3.34 (O-276): реквизиты госпошлины
@@ -3269,7 +3389,10 @@ export async function handler(event, context) {
     }
     // v3.45 (O-380): материалы — до сбора дел, коротко: после него времени может не остаться
     const began = Date.now(); await matWatchRun(context, Math.min(75000, fnLeft(context) * 0.15));
+    // v3.67 (O-376): лица — немного до сбора дел и остаток времени после него
+    await pwTimer(context, Math.min(60000, fnLeft(context) * 0.12));
     const done = await cloudCollect(context, 'timer');
+    await pwTimer(context, Math.min(120000, began + (Number(ENV.BUDGET_MS) || 480000) - Date.now() - 20000, fnLeft(context) - 30000));
     // v3.34 (O-276): ежемесячный опрос реквизитов госпошлины — после сбора дел
     await courtFeePoll(context, began + (Number(ENV.BUDGET_MS) || 480000));
     return fnResp(200, done);
