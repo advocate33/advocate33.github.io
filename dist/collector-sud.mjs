@@ -24,6 +24,7 @@
 //
 //  Требуется Node.js 18+ (https://nodejs.org, версия LTS). Зависимостей нет.
 //
+//  v3.69 (O-540): обход сайтов судов — не изменилось ли строение страниц (отдельный таймер; включает программа).
 //  v3.66 (аудит 649): дополнительное решение не сдвигает дату решения; «Отменён — Приговор» — не вынесение; строка списка без ссылки — «прочитано не всё».
 //  v3.65: мировые судьи Псковской области (mirsud.pskov.ru): карточка дела, заседания, тексты решений, поиск по УИД и номеру (O-180).
 //  Мировые судьи Чечни (*.mirsud-chr.ru), Ставропольского края (stavmirsud.ru), ХМАО (mirsud86.ru) и ЯНАО (mirsud.yanao.ru): карточка дела по ссылке.
@@ -140,7 +141,7 @@ import tls from 'node:tls';
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
 
-const COLLECTOR_VER = '3.68';
+const COLLECTOR_VER = '3.69';
 // v3.27 (аудит сборки 188, R6): сетевые послабления (самоподписанные и просроченные сертификаты, устаревший TLS у многих *.sudrf.ru) —
 // ТОЛЬКО у запросов к сайтам судов ГАС «Правосудие» и только через отдельный транспорт (courtDispatcher). Процесс целиком их больше не
 // получает: личный сервер (с кодом), хранилище (с IAM-токеном), Telegram, API Assist, СУДиДЕЛО и загрузка обновлений проверяют сертификаты.
@@ -415,7 +416,8 @@ function flowTableRows(html) {
   }
   // v3.52: сайт суда нового образца («Движение дела» — тоже только вкладка): таблица узнаётся по своим столбцам
   for (const m of src.matchAll(/<table\b(?:(?!<table\b)[\s\S])*?<\/table>/gi)) {
-    const rows = rowsOf(m[0]); if (rows.length && rows[0].length > 2 && rows[0].some(x => /^наименование события$/i.test(x)) && rows[0].some(x => /^дата(?: события)?$/i.test(x))) return rows;
+    const rows = rowsOf(m[0]); if (rows.length > 1 && rows[0].length === 1 && /^слушания/i.test(String(rows[0][0]).trim())) rows.shift(); // v3.69: кассационный суд
+    if (rows.length && rows[0].length > 2 && rows[0].some(x => /^наименование события$/i.test(x)) && rows[0].some(x => /^дата(?: события)?$/i.test(x))) return rows;
   }
   return [];
 }
@@ -1474,14 +1476,17 @@ const JD_NAME_RE = /^[А-ЯЁ][а-яё-]+\s+[А-ЯЁ]\.\s*[А-ЯЁ]\.?$/;
 // v3.29 (Д-57): судья — фамилия и инициалы («Петрова Е. В.» и «Петрова Елена Викторовна» — одно лицо; «Петрова А. С.» — другое)
 function jdKey(s) { const w = String(s || '').replace(/[ёЁ]/g, 'е').trim().split(/[\s.]+/).filter(Boolean); return { fam: jdNorm(w[0]), ini: w.slice(1, 3).map(x => x[0].toLowerCase()).join('') }; }
 function jdSame(a, b) { return !!a.fam && a.fam === b.fam && (!a.ini || !b.ini || a.ini.startsWith(b.ini) || b.ini.startsWith(a.ini)); }
-function catClean(s) { return String(s || '').split(/(?:^|[\s:;,(])(?:истец|ответчик|заявитель|должник|взыскатель|лицо|потерпевш|обвиняем|подсудим|третье|сторон)/i)[0].replace(/[А-ЯЁ][а-яё-]+\s+[А-ЯЁ]\.\s*([А-ЯЁ]\.?)?/g, '…').replace(/\s+/g, ' ').trim(); }
+function catClean(s) { return String(s || '').replace(/[А-ЯЁ][А-ЯЁа-яё-]+\s+[А-ЯЁ][А-ЯЁа-яё]+\s+[А-ЯЁ][А-ЯЁа-яё]*(?:вич|вна|чна|ьич|мич|оглы|кызы|ВИЧ|ВНА|ЧНА|ЬИЧ|МИЧ|ОГЛЫ|КЫЗЫ)(?![А-ЯЁа-яё])/g, '…').split(/(?:^|[\s:;,(])(?:истец|ответчик|заявитель|должник|взыскатель|лицо|потерпевш|обвиняем|подсудим|третье|сторон)/i)[0].replace(/[А-ЯЁ][а-яё-]+\s+[А-ЯЁ]\.\s*([А-ЯЁ]\.?)?/g, '…').replace(/\s+/g, ' ').trim(); }
 // строки списка дел на день: { time, no, cat, judge, room } — только строки с номером дела
 function parseDayList(html) {
-  const out = [];
+  const out = []; let col = null;
   for (const cells of rowsOf(html)) {
+    // v3.69 (аудит 650): столбец «Судья» — по шапке таблицы, для строк той же ширины
+    const hj = cells.findIndex(x => /^судья\s*:?$/i.test(x)); if (hj >= 0 && cells.some(x => /^(номер дела|№ дела)/i.test(x))) { col = { len: cells.length, j: hj }; continue; }
+    const own = col && cells.length === col.len ? cells[col.j] : null, named = own && own.length < 80 && /^[А-ЯЁ][а-яё-]+(\s+[А-ЯЁ][а-яё-]*\.?){1,3}/.test(own) ? own : '';
     const joined = cells.join(' | '), no = (joined.match(/\b(\d{1,2}[а-яa-z]{0,2}-\d{1,6}\/\d{4}|[А-ЯA-Z]\d{2}-\d{1,7}\/\d{4})\b/i) || [])[1]; if (!no) continue;
     // v3.29 (Д-57): все ячейки вида «Фамилия И. О.» (судья и, в уголовных списках, лицо) — судья выбирается при сравнении
-    const names = cells.map(x => String(x).trim()).filter(x => JD_NAME_RE.test(x)), tm = joined.match(RE_TIME), judge = names[names.length - 1] || '';
+    const names = own !== null ? (named ? [named] : []) : cells.map(x => String(x).trim()).filter(x => JD_NAME_RE.test(x)), tm = joined.match(RE_TIME), judge = names[names.length - 1] || '';
     // v3.29 (Д-51): первая ячейка — «№ п/п»; зал — ячейка «зал …» или число не в первой ячейке
     const room = (cells.find(x => /^(зал|каб)/i.test(String(x).trim())) || cells.slice(1).find(x => /^\d{1,4}$/.test(String(x).trim())) || '').trim();
     // v3.29 (недостаток 4): из «категории» убираются стороны чужих дел — они уходят в открытую часть сервера и на экран
@@ -2442,8 +2447,9 @@ function weeklyDue(list, old, dayISO) {
 // Разбор события функции: таймер-триггер или HTTP (тело бывает в base64)
 function decodeFnEvent(event) {
   const ev = event || {};
+  // v3.69: таймер с меткой «obhod» сбор дел не запускает
   if (Array.isArray(ev.messages) && ev.messages.length && !ev.httpMethod)
-    return { kind: 'timer', action: 'collect', secret: '', body: {} };
+    return { kind: 'timer', action: ev.messages.some(m => m && m.details && m.details.payload === OB_PAY) ? OB_PAY : 'collect', secret: '', body: {} };
   let raw = ev.body || '';
   if (ev.isBase64Encoded && raw) { try { raw = Buffer.from(raw, 'base64').toString('utf8'); } catch (e) { raw = ''; } }
   let body = {};
@@ -3322,6 +3328,165 @@ async function pwAction(body, context) {
 
 // v3.15: проверка доставки на личный сервер. Возвращает только несекретное: адрес сервера, длину кода, были ли пробелы по краям,
 // совпадает ли код с кодом программы (программа присылает SHA-256 своего кода в body.hash), и ответ сервера на ping.
+// ── v3.69 (O-540): обход сайтов судов — не изменилось ли строение страниц ──
+// Поручение пользователя 01.01.2027: «Обход тогда сделай круглосуточно, чтобы в свободное время потихоньку облако опрашивало все суды РФ», «ориентируя ходчика на
+// уже прошедшее заседание». Запускает отдельный таймер с меткой «obhod»: сбор дел, материалы, лица и госпошлина идут своим таймером и в свои часы.
+// За запуск — несколько судов, не больше двух потоков, пауза 1,5 с. Список дел на прошедший рабочий день и одна карточка; сравнение с прошлым разом у того же суда.
+// В бакете — только признаки: какие подписи есть на странице и какие из них не прочитаны. Имён, номеров дел и адресов карточек нет. Код с картинки и отказ
+// сайта не обходятся. Не ответивший сайт — «не ответил», а не перемена. Включает программа (obhodput); без списка судов таймер ничего не делает.
+const OB_LIST = 'collector/obhod-list.json', OB_STATE = 'collector/obhod.json', OB_PAY = 'obhod', OB_PART = 6, OB_ROUND_MS = 7 * 86400000 - 7200000, OB_DAY_MS = 20 * 3600000, OB_KEEP = 150;
+const obPause = () => Number(process.env.OB_PAUSE_MS) || 1500;
+// подпись на странице: буква — что ищем и какое поле коллектор обязан прочитать, если подпись заполнена
+const OB_LAB = { s: [/^(председательствующий судья|судья|судья-докладчик|докладчик)\s*:?$/i, 'judge'], k: [/^категория( дела)?\s*:?$/i, 'category'], p: [/^(дата поступления|дата регистрации)\s*:?$/i, 'registered'], d: [/^(дата рассмотрения|дата вынесения)/i, ''],
+  r: [/^результат рассмотрения( дела)?\s*:?$/i, ''], u: [/^(уникальный идентификатор дела|уид)/i, 'uid'], f: [/^наименование события/i, 'flow'], v: [/^(вид лица|процессуальный статус лица)/i, 'sides'], z: [/^(место проведения|зал)/i, ''], o: [/^основание/i, ''] };
+// от дела не зависят: есть у любого рассмотренного. Остальные у другого дела могут отсутствовать законно — по ним судят только по многим судам сразу
+const OB_FIRM = 'pfv';
+const OB_OFF = new Set(['01.01', '23.02', '08.03', '01.05', '09.05', '12.06', '04.11', '31.12']);
+// прошедшие рабочие дни, начиная с пятого назад: раньше итог и судья на сайте бывают ещё не внесены
+function obDays(now) {
+  const out = []; let skip = 4;
+  for (let t = now + 3 * 3600000 - 86400000, i = 0; out.length < 5 && i < 40; i++, t -= 86400000) {
+    const d = new Date(t), w = d.getUTCDay(), dm = pad2(d.getUTCDate()) + '.' + pad2(d.getUTCMonth() + 1);
+    if (w === 0 || w === 6 || OB_OFF.has(dm) || (d.getUTCMonth() === 0 && d.getUTCDate() < 12)) continue;
+    if (skip-- > 0) continue; out.push(dm + '.' + d.getUTCFullYear());
+  }
+  return out;
+}
+const obMix = c => { let h = 2166136261; for (const ch of 'obhod' + c) h = Math.imul(h ^ ch.charCodeAt(0), 16777619) >>> 0; return Math.imul(h ^ (h >>> 15), 2246822519) >>> 0; };
+async function obGet(u, till) {
+  for (let i = 0; ; i++) {
+    if (till - Date.now() < 5000) throw Object.assign(new Error('время запуска вышло'), { late: 1 });
+    await sleep(obPause()); let p = null, e = null; try { p = await fetchPageSmart(u, Math.min(30000, Math.max(5000, till - Date.now()))); } catch (x) { e = x; }
+    if (p && !courtBusy(p) && p.status !== 429) return p;
+    if (i) { if (e) throw e; return p; } await sleep((p && p.status === 429 ? 20000 : 4000) * (obPause() < 1000 ? 0.001 : 1));
+  }
+}
+// признаки одной карточки: l — подписи на странице, b — подпись заполнена, а поле не прочитано; odd — карточка не узнана совсем
+function obCard(html) {
+  const c = parseCaseCard(html) || {}, rows = rowsOf(visibleHtml(html)), f = parseFlow(html) || [], hid = /информация скрыта/i.test(html);
+  const has = { judge: !!c.judge, category: !!c.category, registered: !!c.registered, uid: !!parseUid(html), flow: !!(f.rows || f).length, sides: !!(c.parties || []).length }; let l = '', b = '';
+  for (const [k, [re, need]] of Object.entries(OB_LAB)) {
+    const i = rows.findIndex(y => y.some(z => re.test(String(z).trim()))); if (i < 0) continue; l += k; const row = rows[i];
+    // таблица (движение, стороны) заполнена, если под заголовком есть строка той же ширины; пара «подпись — значение» — если значение есть
+    const filled = row.length !== 2 ? !!(rows[i + 1] && rows[i + 1].length === row.length && rows[i + 1].filter(z => String(z).trim()).length > 1) : String(row[1] || '').trim().length > 1;
+    if (need && filled && !has[need] && !(hid && k === 'v')) b += k;
+  }
+  return { l, b, odd: !l && !c.number && !has.flow };
+}
+async function obSudrf(x, was, now, till) {
+  const o = 'https://' + x.host, r = { a: now }; let miss = 0, odd = 0, code = 0, none = 0;
+  for (const d of obDays(now)) {
+    let p; try { p = await obGet(`${o}/modules.php?name=sud_delo&srv_num=1&H_date=${d}`, till); } catch (e) { if (e && e.late) throw e; if (++miss > 1) break; continue; }
+    if (courtBusy(p) || p.status >= 400) { if (++miss > 1) break; continue; }
+    const list = parseDayList(p.text), urls = []; for (const m of p.text.matchAll(/href\s*=\s*["']([^"']*name_op=case[^"']*)["']/gi)) { try { const u = new URL(decodeEntities(m[1]), p.url || o); if (hostIn(u.hostname, 'sudrf.ru') && !urls.includes(u.href)) urls.push(u.href); } catch (e) { /* битая ссылка на странице суда */ } }
+    if (!urls.length) { if (pageBlocked(p.text)) { code++; break; }
+      // дела в списке есть, а ссылок на карточки нет: у суда, который раньше читался, — другое строение страницы
+      if (list.length > 2 && was && was.g) { odd++; continue; } if (list.length || /не назначено|нет (дел|данных)|не найдено/i.test(stripTags(p.text))) none++; else odd++; continue; }
+    // ссылки на дела есть, а в списке не разобрано ни одного дела; одна-две ссылки — может быть дело с необычным номером
+    if (!list.length) { if (urls.length < 3) { none++; continue; } return { ...r, k: 'list', l: '', b: 'q' }; }
+    // дело того же вида, что в прошлый раз, иначе гражданское дело первой инстанции, иначе первое
+    const kind = u => (u.match(/delo_id=(\d+)/) || [])[1] || '', same = was && was.k ? urls.filter(u => kind(u) === was.k) : [], k = same.length ? was.k : urls.some(u => kind(u) === '1540005') ? '1540005' : kind(urls[0]), pick = urls.filter(u => kind(u) === k);
+    let got = null;
+    for (const u of pick.slice(0, 2)) {
+      let q; try { q = await obGet(u, till); } catch (e) { if (e && e.late) throw e; break; } if (pageBlocked(q.text)) { code++; break; } if (courtBusy(q) || q.status !== 200) break;
+      const c = obCard(q.text);
+      // непрочитанное подтверждает второе дело того же суда: у одного дела страница бывает с изъяном
+      if (!got) { got = { ...c, one: 1 }; if (!c.b && !c.odd) break; continue; }
+      got = { l: got.l + [...c.l].filter(y => !got.l.includes(y)).join(''), b: [...got.b].filter(y => c.b.includes(y)).join(''), odd: got.odd && c.odd, one: 0 }; break;
+    }
+    if (code) break; if (!got) { miss++; break; }
+    if (got.odd) { odd += 9; break; }
+    return { ...r, k, l: got.l + (list.some(y => y.judge) ? 'n' : ''), b: got.b && got.one ? '' : got.b, ...(got.b && got.one ? { q: 1, u: got.b } : {}) };
+  }
+  return { ...r, w: code ? 'code' : odd ? 'odd' : miss ? 'net' : none ? 'none' : 'net' };
+}
+// Москва: своего списка на день портал так не отдаёт — дело берётся по случайному номеру прошлого года (весь год дела уже рассматриваются)
+async function obMos(x, now, till) {
+  const r = { a: now }, y = new Date(now + 3 * 3600000 - 100 * 86400000).getUTCFullYear(); let odd = 0, code = 0, miss = 0;
+  for (let i = 0; i < 4; i++) {
+    const no = '02-' + String(50 + crypto.randomInt(1200)).padStart(4, '0') + '/' + y, u = `${MOS_SITE}/search?formType=fullForm&courtAlias=${x.alias}&caseNumber=${encodeURIComponent(no)}`;
+    let p; try { p = await obGet(u, till); } catch (e) { if (e && e.late) throw e; if (++miss > 1) break; continue; }
+    if (courtBusy(p) || p.status >= 400) { if (++miss > 1) break; continue; }
+    const q = mosCasesPage(p.text, u, 1); if (q.state === 'captcha') { code++; break; } if (q.state === 'none') continue; if (!q.rows.length) { odd++; continue; }
+    let c0; try { c0 = await obGet(q.rows[0].url, till); } catch (e) { if (e && e.late) throw e; miss++; break; }
+    if (pageBlocked(c0.text)) { code++; break; } if (courtBusy(c0) || c0.status !== 200) { miss++; break; }
+    const c = parseCaseCard(c0.text) || {}, f = parseFlow(c0.text) || [], z = (parseCasePage(c0.text) || {}).hearings || [];
+    const l = (c.judge ? 's' : '') + (c.category ? 'k' : '') + (parseUid(c0.text) ? 'u' : '') + ((f.rows || f).length || z.length ? 'f' : '') + ((c.parties || []).length || q.rows[0].sides.length ? 'v' : '');
+    if (!l) { odd++; continue; } return { ...r, k: 'mos', l, b: '' };
+  }
+  return { ...r, w: code ? 'code' : odd ? 'odd' : miss ? 'net' : 'none' };
+}
+const obReg = code => (/^mos:/.test(code) ? 'mos' : code.slice(0, 2));
+// новая запись суда из прежней и нынешнего чтения; cmp — чем отличается от прошлого раза (только дела одного вида)
+function obMerge(was, r) {
+  if (r.w) return { e: { ...(was || {}), a: r.a, w: r.w, n: ((was && was.n) || 0) + 1, p: r.w === 'odd' ? ((was && was.p) || 0) + 1 : r.w === 'none' ? 0 : (was && was.p) || 0 }, cmp: null };
+  const e = { a: r.a, g: r.a, k: r.k, l: r.l, b: r.b };
+  // на день в суде одно дело, и поле не читается: подтверждением служит третий день подряд
+  if (r.q) { const u = was && was.q ? [...r.u].filter(y => String(was.u || '').includes(y)).join('') : ''; if (u && was.q > 1) e.b = u; else { e.q = u ? was.q + 1 : 1; e.u = u || r.u; } }
+  // список на день не разобран: подписи карточки остаются прежними
+  if (r.k === 'list') { e.k = (was && was.k) || ''; e.l = (was && was.l) || ''; return { e, cmp: null }; }
+  const same = was && was.l && was.k === r.k; return { e, cmp: same ? { t: r.a, x: [...was.l].filter(y => !r.l.includes(y)).join(''), y: [...r.l].filter(y => !was.l.includes(y)).join('') } : null };
+}
+// Что считать переменой. 1) Подпись есть, а поле не читается у двух дел одного суда. 2) Страница суда не узнана в двух обходах подряд, а прежде читалась.
+// 3) Подпись пропала у многих судов сразу. Пропажа у отдельных судов — другое дело: столько же судов её и приобретают, поэтому считается перевес пропаж
+// над появлениями в последних 150 сравнениях (четыре среднеквадратичных отклонения, не меньше 16 судов). 4) Подпись, не зависящая от дела, пропала
+// в одном регионе: у четырёх судов и больше, и не меньше чем у половины сравненных
+function obAlarms(st, now) {
+  const out = [], add = (k, what, codes, reg) => out.push({ k, what, n: codes.length, courts: codes.slice(0, 30), ...(reg ? { reg } : {}) }), C = Object.entries(st.c || {}), cmp = st.cmp || [];
+  const by = {}; for (const [code, e] of C) for (const ch of e.b || '') (by[ch] = by[ch] || []).push(code); for (const [ch, v] of Object.entries(by)) add('bad:' + ch, ch, v);
+  const odd = C.filter(([, e]) => e.g && e.w === 'odd' && e.p > 1).map(([code]) => code); if (odd.length) add('odd', 'odd', odd);
+  const last = cmp.slice(-OB_KEEP);
+  for (const ch of Object.keys(OB_LAB).concat('n')) {
+    const x = last.filter(y => y.x.includes(ch)), y = last.filter(z => z.y.includes(ch)).length; if (x.length - y >= 16 && x.length - y >= 4 * Math.sqrt(x.length + y)) { add('lost:' + ch, ch, x.map(z => z.c)); continue; }
+    if (!OB_FIRM.includes(ch)) continue; const regs = {}; for (const z of cmp) if (now - z.t < 9 * 86400000) (regs[obReg(z.c)] = regs[obReg(z.c)] || []).push(z);
+    for (const [reg, v] of Object.entries(regs)) { const p = [...new Set(v.filter(z => z.x.includes(ch)).map(z => z.c))]; if (p.length >= 4 && p.length * 2 >= new Set(v.map(z => z.c)).size) add('lost:' + ch + ':' + reg, ch, p, reg); }
+  }
+  return out;
+}
+const obClean = list => [...new Set((Array.isArray(list) ? list : []).map(x => String(x || '').toLowerCase().trim()))].map(x => x.match(/^([0-9a-z]{2,10}) ([a-z0-9][a-z0-9.-]{1,60})$/)).filter(m => m && !/\.\.|\.$/.test(m[2])).slice(0, 3000).map(m => m[1].toUpperCase() + ' ' + m[2]);
+async function obRead(key, iam) { const raw = await s3get(key, iam); return raw ? jsonOf(raw) || null : null; }
+// кого спросить сейчас: суды из дел пользователя — каждый день и первыми; сомнительные — на следующий день; остальные — раз в неделю; не ответившие — ещё два раза через день
+function obPick(list, c, own, now) {
+  const age = x => now - ((c[x.code] || {}).a || 0), rank = x => { const e = c[x.code]; if (own.has(x.host)) return age(x) >= OB_DAY_MS ? 0 : 9; if (!e) return 2; if ((e.q || (e.w === 'odd' && e.p < 3)) && age(x) >= OB_DAY_MS) return 1; if (e.w && e.w !== 'none' && e.n < 3 && age(x) >= OB_DAY_MS) return 3; return age(x) >= OB_ROUND_MS ? 2 : 9; };
+  const all = list.map(x => ({ x, r: rank(x) })).filter(y => y.r < 9).sort((a, b) => a.r - b.r || ((c[a.x.code] || {}).a || 0) - ((c[b.x.code] || {}).a || 0) || obMix(a.x.code) - obMix(b.x.code)).map(y => y.x);
+  return all;
+}
+const obCourts = list => list.map(s => { const [code, h] = s.split(' '); return { code, host: h + '.sudrf.ru' }; }).filter(x => !/^9[0-5]/.test(x.code)).concat(Object.keys(MOS_COURTS).map(a => ({ code: 'mos:' + a, alias: a, host: 'mos-gorsud.ru' })));
+async function obTimer(context) {
+  const t0 = Date.now(), iam = await iamToken(context), conf = await obRead(OB_LIST, iam); if (!conf || !conf.on || !(conf.courts || []).length) return { ok: true, off: 1 };
+  // испорченное состояние не затирается молча: копия остаётся рядом
+  const raw = await s3get(OB_STATE, iam), old = raw ? jsonOf(raw) : null; if (raw && !(old && typeof old === 'object')) { console.log('обход: прежнее состояние не читается, начинается новое'); await s3put(OB_STATE + '.bad', String(raw), iam); }
+  let st = old && typeof old === 'object' ? old : {}; if (st.busy && t0 - st.busy < 10 * 60000) return { ok: true, busy: 1 };
+  st = { v: 1, c: {}, cmp: [], ...st, busy: t0 }; const save = () => s3put(OB_STATE, JSON.stringify(st), iam);
+  const list = obCourts(obClean(conf.courts)), own = new Set();
+  try { const pack = sanitizeLinksPack(await obRead(LINKS_KEY, iam)); for (const c of (pack && pack.cases) || []) for (const l of c.links) if (hostKind(l.url) === 'sudrf') own.add(hostOf(l.url).replace(/--/g, '.')); } catch (e) { console.log('обход: перечень дел не прочитан: ' + errText(e)); }
+  const part = Number(process.env.OB_PART) || OB_PART, due = obPick(list, st.c, own, t0), q = due.slice(0, part), till = t0 + Math.min(Number(process.env.OB_MS) || 150000, fnLeft(context) - 30000); let n = 0;
+  if (q.length) await save();
+  // портал Москвы — один сайт на 35 судов: в один момент к нему идёт один запрос
+  const mos = q.filter(x => x.alias), rest = q.filter(x => !x.alias), work = async (take) => { for (let x; (x = take());) {
+    const from = Date.now(); if (till - from < 20000) return; let r; try { r = x.alias ? await obMos(x, Date.now(), till) : await obSudrf(x, st.c[x.code], Date.now(), till); } catch (e) {
+      // времени запуска оставалось мало — это не «сайт не ответил»: суд спрашивается первым в следующий раз
+      if (e && e.late && till - from < 90000) return;
+      r = { a: Date.now(), w: 'net' }; if (!(e && e.late)) console.log('обход ' + x.code + ': ' + errText(e)); }
+    const m = obMerge(st.c[x.code], r); st.c[x.code] = m.e; if (m.cmp) st.cmp.push({ c: x.code, ...m.cmp }); n++;
+  } };
+  await Promise.all([work(() => mos.shift() || rest.shift()), work(() => rest.shift())]);
+  const ids = new Set(list.map(x => x.code)); for (const k of Object.keys(st.c)) if (!ids.has(k)) delete st.c[k]; st.cmp = st.cmp.slice(-600);
+  const ym = mskDay().slice(0, 7); if (!st.m || st.m.ym !== ym) st.m = { ym, s: 0, n: 0 }; st.m.s = Math.round((st.m.s + (Date.now() - t0) / 1000) * 10) / 10; st.m.n++;
+  st.busy = 0; st.tick = new Date().toISOString(); await save(); if (n) console.log('Обход сайтов судов: проверено ' + n + ', на очереди ' + Math.max(0, due.length - n)); return { ok: true, n };
+}
+async function obState(context) {
+  const iam = await iamToken(context), conf = await obRead(OB_LIST, iam), st = (await obRead(OB_STATE, iam)) || {}, now = Date.now(), list = conf ? obCourts(obClean(conf.courts)) : [], C = list.map(x => st.c && st.c[x.code]).filter(Boolean);
+  const cnt = f => C.filter(f).length;
+  return { ok: true, ver: COLLECTOR_VER, on: !!(conf && conf.on), timer: !!(conf && conf.timer), since: (conf && conf.at) || '', tick: st.tick || '', total: list.length, seen: C.length, week: cnt(e => now - e.a < 8 * 86400000), read: cnt(e => !!e.g), net: cnt(e => e.w === 'net'), code: cnt(e => e.w === 'code'), none: cnt(e => e.w === 'none'), odd: cnt(e => e.w === 'odd'),
+    never: list.filter(x => { const e = st.c && st.c[x.code]; return e && !e.g && e.n > 2; }).map(x => x.code).slice(0, 60), month: st.m || null, mem: Number(context && context.memoryLimitInMB) || 0, alarms: obAlarms(st, now) };
+}
+async function obPut(body, context) {
+  const iam = await iamToken(context), was = (await obRead(OB_LIST, iam)) || {}, got = obClean(body && body.courts), courts = got.length ? got : obClean(was.courts), on = !!(body && body.on);
+  if (on && !courts.length) return { ok: false, error: 'список судов пуст', ver: COLLECTOR_VER };
+  await s3put(OB_LIST, JSON.stringify({ v: 1, on, timer: !!(was.timer || (body && body.timer)), at: on && (!was.on || (body && body.timer)) ? new Date().toISOString() : was.at || '', courts }), iam); return obState(context);
+}
+
 async function bridgeCheck(body) {
   const rawUrl = String(ENV.BRIDGE_URL || ''), rawSecret = String(ENV.BRIDGE_SECRET || ''), cfg = fnCfg();
   const out = { ok: true, collectorVer: COLLECTOR_VER, bridgeUrl: cfg.bridge, urlHadSpaces: rawUrl !== cfg.bridge, secretSet: !!cfg.secret, secretLen: cfg.secret.length, secretHadSpaces: rawSecret !== cfg.secret,
@@ -3388,6 +3553,9 @@ export async function handler(event, context) {
       if (d.action === 'matcheck') return fnResp(200, await matCheck(d.body, context));
       // v3.67 (O-376): наблюдение за лицом
       if (/^person(put|state|check)$/.test(d.action)) return fnResp(200, await pwAction(d.body, context));
+      // v3.69 (O-540): обход сайтов судов
+      if (d.action === 'obhodput') return fnResp(200, await obPut(d.body, context));
+      if (d.action === 'obhodstate') return fnResp(200, await obState(context));
       // v3.33 (O-178): контакты суда
       if (d.action === 'courtinfo') return fnResp(200, await courtInfo(d.body, context));
       // v3.34 (O-276): реквизиты госпошлины
@@ -3398,6 +3566,7 @@ export async function handler(event, context) {
       if (d.action === 'egrname') return fnResp(200, await egrName(d.body));
       return fnResp(400, { ok: false, error: 'unknown_action' });
     }
+    if (d.action === OB_PAY) return fnResp(200, await obTimer(context));
     // v3.45 (O-380): материалы — до сбора дел, коротко: после него времени может не остаться
     const began = Date.now(); await matWatchRun(context, Math.min(75000, fnLeft(context) * 0.15));
     // v3.67 (O-376): лица — немного до сбора дел и остаток времени после него
